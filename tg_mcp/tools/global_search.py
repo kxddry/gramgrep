@@ -19,6 +19,7 @@ from tg_mcp.tools.chat_tools import (
     _is_all_accounts,
     _matches_chat_type,
     _msg_in_topics,
+    _unavailable_accounts,
 )
 from tg_mcp.tools.context import AppContext
 from tg_mcp.tools.serializers import (
@@ -244,9 +245,12 @@ async def my_chats(
     runtimes = await _get_ready_runtimes(ctx) if multi else [await acquire_client(ctx, account)]
     owner = "all" if multi else runtimes[0][0]
     scope = ("my_chats", owner, filters)
-    offsets: dict[str, Offset] = (
-        ctx.cursors.load(scope, cursor) if cursor else {label: Offset() for label, _, _ in runtimes}
-    )
+    if cursor:
+        offsets: dict[str, Offset] = ctx.cursors.load(scope, cursor)
+    else:
+        # Keep a starting position even for accounts offline on the first page.
+        labels = ctx.config.account_map() if multi else (owner,)
+        offsets = {label: Offset() for label in labels}
     active = [rt for rt in runtimes if rt[0] in offsets]
     if not active:
         raise TgMcpError("ACCOUNT_UNAVAILABLE", "No remaining account is ready.")
@@ -258,9 +262,8 @@ async def my_chats(
         return_exceptions=True,
     )
     pages = {}
-    unavailable = offsets.keys() - {label for label, _, _ in active}
-    errors = {label: "ACCOUNT_UNAVAILABLE" for label in unavailable}
-    remaining = {label: offsets[label] for label in unavailable}
+    errors = _unavailable_accounts(offsets, active)
+    remaining = {label: offsets[label] for label in errors}
     retries = {}
     first_error = None
     hits = []

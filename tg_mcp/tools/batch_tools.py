@@ -6,10 +6,12 @@ import json
 import re
 import time
 from collections.abc import Awaitable, Callable
+from functools import cache
 from typing import Any
 
 from mcp.server.mcpserver import Image
 from mcp.types import TextContent
+from pydantic import ConfigDict, ValidationError, validate_call
 
 from tg_mcp.models import CallTimer, TgMcpError, ok_response
 from tg_mcp.security import require_tool_enabled
@@ -31,11 +33,10 @@ _MAX_MAX_BYTES = 200_000
 _MAX_BATCH_IMAGES = 2
 _TIMEOUT_GUARD_SEC = 3.0
 
-_STEP_ID_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
-_EXACT_REF_RE = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*(?:(?:\.[A-Za-z0-9_\-]+)|(?:\[\-?\d+\]))*)$")
-_INLINE_TEMPLATE_RE = re.compile(
-    r"\{\$([A-Za-z_][A-Za-z0-9_.\[\]\-]*)\}|\$\{([A-Za-z_][A-Za-z0-9_.\[\]\-]*)\}"
-)
+_STEP_ID = r"[A-Za-z0-9_]{1,64}"
+_REF_PATH = _STEP_ID + r"(?:\.[A-Za-z0-9_-]+|\[-?\d+\])*"
+_EXACT_REF_RE = re.compile(rf"^\$({_REF_PATH})$")
+_INLINE_TEMPLATE_RE = re.compile(rf"\{{\$({_REF_PATH})\}}|\$\{{({_REF_PATH})\}}")
 _PATH_TOKEN_RE = re.compile(r"[^.\[\]]+")
 
 _ALLOWED_MEDIA_ACTIONS: frozenset[str] = frozenset({"info", "transcribe", "sheet"})
@@ -224,6 +225,11 @@ def _validate_where(where: Any, *, step_id: str) -> None:
                     "INVALID_ARGUMENT",
                     f"Step '{step_id}': where['{field}'].in must be a list.",
                 )
+            if "exists" in cond and not isinstance(cond["exists"], bool):
+                raise TgMcpError(
+                    "INVALID_ARGUMENT",
+                    f"Step '{step_id}': where['{field}'].exists must be a boolean.",
+                )
 
 
 def _matches_where(item: dict[str, Any], where: dict[str, Any]) -> bool:
@@ -232,9 +238,8 @@ def _matches_where(item: dict[str, Any], where: dict[str, Any]) -> bool:
         if isinstance(cond, dict):
             for op, op_val in cond.items():
                 if op == "exists":
-                    want_exists = bool(op_val)
                     has_value = found and val is not None
-                    if has_value != want_exists:
+                    if has_value != op_val:
                         return False
                 elif op == "ne":
                     if found and _strict_eq(val, op_val):
@@ -343,6 +348,20 @@ def _apply_select(data: Any, select: list[str] | None) -> Any:
     return data
 
 
+def _step_result(
+    data: Any, meta: dict[str, Any], where: dict[str, Any] | None, select: list[str] | None
+) -> Any:
+    result = _apply_select(_apply_where_to_result(data, where), select)
+    if isinstance(result, dict):
+        # A projection must not turn a failed read into an apparently empty inbox.
+        if data.get("errors"):
+            result["errors"] = data["errors"]
+        for key in ("account_errors", "account_retry_after_sec", "skipped_accounts"):
+            if meta.get(key):
+                result[key] = meta[key]
+    return result
+
+
 def _resolve_path(
     path_expr: str,
     env: dict[str, Any],
@@ -405,6 +424,9 @@ def _resolve_value(
         if exact is not None:
             root_ok, val_ok, resolved = _resolve_path(exact.group(1), env, item=item, index=index)
             if not root_ok:
+                # Keep literal prices such as "$100" searchable unless a numeric step owns the name.
+                if re.fullmatch(r"\$\d+(?:\.\d+)?", val):
+                    return val
                 raise TgMcpError(
                     "BATCH_REF_ERROR", f"Reference '{val}' points to an unknown step or variable."
                 )
@@ -495,7 +517,7 @@ def _validate_steps(ctx: AppContext, steps: Any) -> list[dict[str, Any]]:
         if not isinstance(raw_step, dict):
             raise TgMcpError("INVALID_ARGUMENT", f"Step at index {idx} must be an object.")
         step_id = raw_step.get("id")
-        if not isinstance(step_id, str) or not _STEP_ID_RE.match(step_id):
+        if not isinstance(step_id, str) or not re.fullmatch(_STEP_ID, step_id):
             raise TgMcpError(
                 "INVALID_ARGUMENT",
                 f"Step at index {idx} requires an alphanumeric/underscore 'id' (got {step_id!r}).",
@@ -556,11 +578,9 @@ def _validate_steps(ctx: AppContext, steps: Any) -> list[dict[str, Any]]:
                 )
             select = [s.strip() for s in select]
 
-        continue_on_error = raw_step.get("continue_on_error")
-        if continue_on_error is None:
-            eff_continue = for_each is not None
-        else:
-            eff_continue = bool(continue_on_error)
+        continue_on_error = raw_step.get("continue_on_error", for_each is not None)
+        if not isinstance(continue_on_error, bool):
+            raise TgMcpError("INVALID_ARGUMENT", f"Step '{step_id}': 'continue_on_error' must be a boolean.")
 
         validated.append(
             {
@@ -571,7 +591,7 @@ def _validate_steps(ctx: AppContext, steps: Any) -> list[dict[str, Any]]:
                 "limit": eff_limit,
                 "where": where,
                 "select": select,
-                "continue_on_error": eff_continue,
+                "continue_on_error": continue_on_error,
             }
         )
 
@@ -588,6 +608,13 @@ def _remaining_timeout_sec(ctx: AppContext, timer: CallTimer) -> float | None:
     return timeout_sec - (time.monotonic() - timer.started_monotonic)
 
 
+@cache
+def _validated_subtool(tool: str) -> Callable[..., Awaitable[Any]]:
+    # References can resolve to arbitrary data. Check the handler's signature after substitution.
+    impl, _ = _TOOL_DISPATCH[tool]
+    return validate_call(config=ConfigDict(strict=True, arbitrary_types_allowed=True))(impl)
+
+
 async def _invoke_subtool(
     ctx: AppContext,
     *,
@@ -598,7 +625,6 @@ async def _invoke_subtool(
 ) -> tuple[Any, dict[str, Any], list[Image]]:
     _check_tool_and_action(ctx, tool=tool, args=args, step_id=step_id, is_static=False)
 
-    impl_fn, _ = _TOOL_DISPATCH[tool]
     call_args = dict(args)
     if tool == "media":
         call_args["action"] = str(call_args.get("action", "info")).strip().lower()
@@ -606,9 +632,13 @@ async def _invoke_subtool(
         call_args["action"] = "list"
 
     try:
-        raw_out = await impl_fn(ctx, timer=timer, **call_args)
+        raw_out = await _validated_subtool(tool)(ctx, timer=timer, **call_args)
     except TgMcpError:
         raise
+    except ValidationError as exc:
+        error = exc.errors(include_input=False)[0]
+        field = error["loc"][0] if error["loc"] else "args"
+        raise TgMcpError("INVALID_ARGUMENT", f"Step '{step_id}' ({tool}): {field}: {error['msg']}") from None
     except TypeError as exc:
         raise TgMcpError("INVALID_ARGUMENT", f"Step '{step_id}' ({tool}): {exc}") from exc
     except Exception as exc:
@@ -835,8 +865,7 @@ async def tg_batch_impl(
                 raise
 
             _collect_images(sub_images)
-            processed = _apply_where_to_result(sub_data, where)
-            processed = _apply_select(processed, select)
+            processed = _step_result(sub_data, sub_meta, where, select)
             results[step_id] = processed
             env[step_id] = processed
             steps_completed += 1
@@ -915,8 +944,7 @@ async def tg_batch_impl(
                     raise
 
                 _collect_images(sub_images)
-                processed = _apply_where_to_result(sub_data, result_where)
-                processed = _apply_select(processed, select)
+                processed = _step_result(sub_data, sub_meta, result_where, select)
                 if (
                     isinstance(processed, dict)
                     and sub_meta.get("account")

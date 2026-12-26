@@ -99,7 +99,7 @@ async def test_search_rate_and_filter_only_page(tmp_path):
 
 
 async def test_fanout_cursor_preserves_each_accounts_unreturned_hits(tmp_path):
-    srv, ctx, client = make_env(tmp_path)
+    srv, ctx, client = make_env(tmp_path, account_labels=("acc0", "acc1"))
     clients = [client, FakeTelegramClient()]
     for idx, cl in enumerate(clients):
         peer = t.User(idx + 10, first_name=f"Peer {idx}", access_hash=1)
@@ -286,7 +286,7 @@ async def test_ranked_search_replays_partial_page_until_server_rate_is_consumed(
 
 @pytest.mark.parametrize("failure", ["disconnect", "timeout", "flood"])
 async def test_fanout_cursor_preserves_unavailable_account_position(tmp_path, failure):
-    srv, ctx, _ = make_env(tmp_path)
+    srv, ctx, _ = make_env(tmp_path, account_labels=("acc0", "acc1"))
     ready = [True, True]
     problem = False
 

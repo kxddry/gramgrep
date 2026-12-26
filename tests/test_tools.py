@@ -519,6 +519,7 @@ class FakePool:
 def make_env(
     tmp_path: Path,
     *,
+    account_labels: tuple[str, ...] = ("main",),
     exposed_spec: str = "all",
     allowed_chats: tuple[str, ...] = (),
     allowed_roots: tuple[Path, ...] | None = None,
@@ -534,8 +535,8 @@ def make_env(
     audit_path = tmp_path / "audit.jsonl"
 
     cfg = AppConfig(
-        accounts=(AccountConfig(label="main", api_id=12345, api_hash="abc"),),
-        default_account="main",
+        accounts=tuple(AccountConfig(label=label, api_id=12345, api_hash="abc") for label in account_labels),
+        default_account=account_labels[0],
         security=SecurityConfig(
             exposed_tools=exposed,
             allow_media_download=allow_dl,
@@ -558,7 +559,7 @@ def make_env(
         tool_timeout_sec=tool_timeout_sec,
     )
     client = FakeTelegramClient()
-    pool = FakePool(client)
+    pool = FakePool(client, cfg.default_account)
     mirror = MirrorStore(db_path)
     bus = EventBus()
     floodgate = FloodGate()

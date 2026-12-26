@@ -1836,7 +1836,7 @@ async def test_tg_chats_folder_completeness_input_peer_self_and_cursor_paginatio
 
 
 async def test_account_all_fanout_for_chats_search_and_aliases(tmp_path: Path) -> None:
-    srv, ctx, client_p = make_env(tmp_path)
+    srv, ctx, client_p = make_env(tmp_path, account_labels=("personal", "agency"))
     client_a = FakeTelegramClient()
     client_a.me = types.User(id=1000, first_name="Agency", username="agency_acc")
     now = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)

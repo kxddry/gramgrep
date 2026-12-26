@@ -1,6 +1,6 @@
 # Telegram MCP tool guide
 
-tg-mcp is a self-hosted Telegram MCP server for AI agents. Use these tools to search and read chats and forum topics, inspect attachments and voice transcripts, query the local SQLite FTS5 mirror, and opt in to actions. Settings live in `~/.config/tg-mcp/.env` (Windows: `%USERPROFILE%\.config\tg-mcp\.env`); see [the configuration template](../.env.example).
+Start with `health` to see which Telegram accounts and tools are available. For a live question, find a message with `search`, read its neighbors with `messages` and open attachments with `media`. Use `sql` for questions about the local index. The [configuration template](../.env.example) lists all settings.
 
 [Install](../README.md#install) · [Live reads](#live-reads) · [Media](#inspect-media) · [Mirror queries](#mirror-and-batching) · [Actions](#optional-actions) · [Updates](updating.md)
 
@@ -39,7 +39,9 @@ Examples use unprefixed tool names and illustrative peers. `account` selects a c
 - `search(query="contract",account="all",exclude_channels=true,unmuted_only=true,folder="Team",from_date="2026-01-01")` accepts `chat_type` and `to_date` as well. Repeat the same query and filters with `cursor=meta.next_cursor`. Check `meta.account_errors` for partial results and respect `meta.account_retry_after_sec` before continuing. `public_posts` supports `check_only=true` and never authorizes Stars charges.
 - `people(action="contacts",limit=300)` supports up to 1000 contacts per page. Follow `meta.next_cursor` until exhausted.
 
-The SDK rejects unknown top-level arguments and invalid types. Tool handlers return `{ok,data|error,meta}`. Check `truncated`, per-item errors and `retry_after_sec` before interpreting partial results. A timeout during a write can follow a successful Telegram operation. Check current state before retrying.
+For `account="all"`, check `meta.account_errors` on chat lists, single-chat histories and my-chats searches. Partial results from offline accounts carry `truncated=true` and the error code `ACCOUNT_UNAVAILABLE` for each missing account. When that account reconnects, resume the search with the same filters and cursor. If no remaining account is ready, the call fails.
+
+The SDK rejects unknown top-level arguments and can coerce some input types. Use JSON numbers and booleans. Tool handlers return `{ok,data|error,meta}`. Check `truncated`, per-item errors and `retry_after_sec` before interpreting partial results. A timeout during a write can follow a successful Telegram operation. Check current state before retrying.
 
 ## Inspect media
 
@@ -138,6 +140,8 @@ For incremental reads use `messages(chats=[123456789,{"chat":-1001234567890,"top
   ]
 }
 ```
+
+Use JSON booleans for flags in a batch. Each step validates its arguments after resolving references. A step named `"1"` can pass its first SQL cell to another step as `$1.rows[0][0]`. Check `data.errors` for failed steps and each result for `errors`, `account_errors` and `skipped_accounts`. Field selection preserves nonempty errors.
 
 ## Optional actions
 

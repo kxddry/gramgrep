@@ -171,7 +171,7 @@ def _make_dialog(
         types.PeerUser(user_id=cid) if isinstance(entity, types.User) else types.PeerChannel(channel_id=cid)
     )
     notify = types.PeerNotifySettings(
-        mute_until=int((datetime.now(UTC) + timedelta(days=30)).timestamp()) if muted else 0
+        mute_until=datetime.now(UTC) + timedelta(days=30) if muted else datetime.fromtimestamp(0, UTC)
     )
     tl_dlg = types.Dialog(
         peer=peer,
@@ -538,6 +538,131 @@ async def test_tg_messages_batch_policy_isolation_and_floodgate_partial_return(t
 # ---------------------------------------------------------------------------
 # 3. Safe Declarative Code Mode (tg_batch_impl)
 # ---------------------------------------------------------------------------
+
+
+async def test_batch_numeric_step_references_and_templates(tmp_path: Path) -> None:
+    ctx, _ = _make_multi_env(tmp_path)
+    try:
+        raw = await tg_batch_impl(
+            ctx,
+            steps=[
+                {"id": "1", "tool": "sql", "args": {"sql": "SELECT 42"}},
+                {
+                    "id": "810000001",
+                    "tool": "sql",
+                    "args": {"sql": "SELECT ?", "params": ["$1.rows[0][0]"]},
+                },
+                {
+                    "id": "r",
+                    "tool": "sql",
+                    "for_each": "$810000001.rows",
+                    "args": {
+                        "sql": "SELECT ?, ?, ?",
+                        "params": ["$item[0]", "value {$1.rows[0][0]}", "value ${810000001.rows[0][0]}"],
+                    },
+                },
+            ],
+        )
+        assert isinstance(raw, str)
+        assert json.loads(raw)["data"]["results"]["r"][0]["rows"] == [[42, "value 42", "value 42"]]
+    finally:
+        ctx.mirror.close()
+
+
+@pytest.mark.parametrize("price", ["$100", "$100.50"])
+async def test_batch_search_keeps_literal_prices_without_a_matching_step(tmp_path: Path, price: str) -> None:
+    ctx, clients = _make_multi_env(tmp_path)
+    cl = clients["personal"]
+    alice = _make_user(101, "Alice")
+    cl.entities[101] = alice
+    cl.messages_by_chat[101] = [_make_msg(42, 101, f"Budget is {price}", sender=alice)]
+    try:
+        raw = await tg_batch_impl(ctx, steps=[{"id": "p", "tool": "search", "args": {"query": price}}])
+        assert isinstance(raw, str)
+        assert json.loads(raw)["data"]["results"]["p"]["results"][0]["id"] == 42
+    finally:
+        ctx.mirror.close()
+
+
+async def test_batch_checks_resolved_arguments_before_reading_or_syncing(tmp_path: Path) -> None:
+    ctx, clients = _make_multi_env(tmp_path)
+    cl = clients["personal"]
+    alice = _make_user(101, "Alice")
+    cl.entities[101] = alice
+    cl.messages_by_chat[101] = [_make_msg(219, 101, "Budget", sender=alice)]
+    try:
+        raw = await tg_batch_impl(
+            ctx,
+            steps=[
+                {"id": "flags", "tool": "sql", "args": {"sql": "SELECT 'false'"}},
+                {
+                    "id": "read",
+                    "tool": "messages",
+                    "for_each": "$flags.rows",
+                    "args": {"chat": 101, "ids": [219], "sync_to_db": "$item[0]"},
+                },
+                {
+                    "id": "invalid",
+                    "tool": "messages",
+                    "args": {"chat": 101, "limit": "oops"},
+                    "continue_on_error": True,
+                },
+                {
+                    "id": "valid",
+                    "tool": "messages",
+                    "args": {"chat": 101, "ids": [219], "sync_to_db": False},
+                },
+            ],
+        )
+        assert isinstance(raw, str)
+        data = json.loads(raw)["data"]
+        assert data["results"]["read"] == []
+        assert data["results"]["valid"]["messages"][0]["id"] == 219
+        assert ctx.mirror.find_message_chats("personal", [219]) == {}
+        assert [(e["step_id"], e["code"]) for e in data["errors"]] == [
+            ("read", "INVALID_ARGUMENT"),
+            ("invalid", "INVALID_ARGUMENT"),
+        ]
+        assert data["errors"][0]["index"] == 0
+        assert "sync_to_db" in data["errors"][0]["message"]
+        assert "limit" in data["errors"][1]["message"]
+    finally:
+        ctx.mirror.close()
+
+
+@pytest.mark.parametrize("option", [{"continue_on_error": "false"}, {"where": {"id": {"exists": "false"}}}])
+async def test_batch_rejects_string_step_flags(tmp_path: Path, option: dict[str, Any]) -> None:
+    ctx, _ = _make_multi_env(tmp_path)
+    try:
+        with pytest.raises(TgMcpError) as error:
+            await tg_batch_impl(ctx, steps=[{"id": "c", "tool": "chats", **option}])
+        assert error.value.code == "INVALID_ARGUMENT"
+    finally:
+        ctx.mirror.close()
+
+
+async def test_batch_select_keeps_item_and_account_errors(tmp_path: Path, monkeypatch) -> None:
+    ctx, clients = _make_multi_env(tmp_path, account_labels=("personal", "work"))
+
+    def unavailable(*args, **kwargs):
+        raise TgMcpError("ACCOUNT_UNAVAILABLE", "Offline")
+
+    monkeypatch.setattr(clients["work"], "iter_dialogs", unavailable)
+    try:
+        raw = await tg_batch_impl(
+            ctx,
+            steps=[
+                {"id": "m", "tool": "messages", "args": {"chats": [101, 102]}, "select": ["chats"]},
+                {"id": "c", "tool": "chats", "args": {"account": "all"}, "select": ["chats"]},
+            ],
+        )
+        assert isinstance(raw, str)
+        results = json.loads(raw)["data"]["results"]
+        assert results["m"]["chats"] == []
+        assert [e["code"] for e in results["m"]["errors"]] == ["NOT_FOUND", "NOT_FOUND"]
+        assert results["c"]["account_errors"] == {"work": "ACCOUNT_UNAVAILABLE"}
+    finally:
+        ctx.mirror.close()
 
 
 async def test_tg_batch_three_account_morning_triage_pipeline(tmp_path: Path) -> None:

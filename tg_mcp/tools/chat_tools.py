@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from types import SimpleNamespace
@@ -168,6 +169,11 @@ async def _get_ready_runtimes(ctx: AppContext) -> list[tuple[str, Any, Any]]:
         return [(rt.label, rt.client, rt) for rt in runtimes]
     label, client, rt = await acquire_client(ctx, None)
     return [(label, client, rt)]
+
+
+def _unavailable_accounts(labels: Iterable[str], runtimes: list[tuple[str, Any, Any]]) -> dict[str, str]:
+    ready = {label for label, _, _ in runtimes}
+    return {label: "ACCOUNT_UNAVAILABLE" for label in labels if label not in ready}
 
 
 async def _resolve_input_peer(client: Any, entity: Any) -> Any:
@@ -896,7 +902,7 @@ async def tg_chats_impl(
         all_folders: list[dict[str, Any]] = []
         total_scanned = 0
         any_truncated = False
-        account_errors: dict[str, str] = {}
+        account_errors = _unavailable_accounts(ctx.config.account_map(), runtimes)
         unverified_all: dict[str, list[int]] = {}
         first_error: Exception | None = None
         folder_not_found_count = 0
@@ -959,7 +965,7 @@ async def tg_chats_impl(
             account="all",
             returned=len(all_chats),
             scanned=total_scanned,
-            truncated=any_truncated,
+            truncated=any_truncated or bool(account_errors),
             extra_meta=extra_meta_all,
         )
 

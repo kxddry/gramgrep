@@ -26,6 +26,7 @@ from tg_mcp.tools.chat_tools import (
     _resolve_input_peer,
     _rethrow_if_rate_limit,
     _sync_chats_to_mirror,
+    _unavailable_accounts,
 )
 from tg_mcp.tools.context import AppContext
 from tg_mcp.tools.history import special_history
@@ -1351,7 +1352,7 @@ async def tg_messages_impl(
         merged_messages: list[dict[str, Any]] = []
         matched_accounts: list[dict[str, Any]] = []
         skipped_accounts: list[str] = []
-        account_errors: dict[str, str] = {}
+        account_errors = _unavailable_accounts(ctx.config.account_map(), runtimes)
         first_error: Exception | None = None
         first_not_found: Exception | None = None
         retry_after_max: float | None = None
@@ -1436,7 +1437,7 @@ async def tg_messages_impl(
             account="all",
             returned=len(merged_messages),
             scanned=total_scanned,
-            truncated=any_truncated,
+            truncated=any_truncated or bool(account_errors),
             extra_meta=extra_meta_all,
         )
 
