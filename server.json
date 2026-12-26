@@ -1,12 +1,12 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.kxddry/gramgrep",
-  "title": "Gramgrep — Telegram MCP Server",
-  "description": "Gramgrep: Telegram MCP server. Local FTS5 search, transcripts, attachments, read-only by default.",
-  "version": "2.0.0",
-  "websiteUrl": "https://ivakudry.me/gramgrep",
+  "name": "io.github.kxddry/tg-mcp",
+  "title": "tg-mcp",
+  "description": "Self-hosted Telegram MCP server for chat history, files and voice notes. Read-only by default.",
+  "version": "2.1.0",
+  "websiteUrl": "https://ivakudry.me/tg-mcp",
   "repository": {
-    "url": "https://github.com/kxddry/gramgrep",
+    "url": "https://github.com/kxddry/tg-mcp",
     "source": "github",
     "id": "1497011017"
   }

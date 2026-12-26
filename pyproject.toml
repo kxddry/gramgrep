@@ -1,7 +1,7 @@
 [project]
-name = "gramgrep"
-version = "2.0.0"
-description = "Gramgrep is a self-hosted Telegram MCP server for AI agents: grep chats locally with SQLite FTS5, read voice notes, video frames and documents, and save tokens with batch reads. Read-only by default."
+name = "tg-mcp"
+version = "2.1.0"
+description = "Self-hosted Telegram MCP server. Find messages across accounts, read the surrounding conversation and inspect attachments. Read-only by default."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -10,9 +10,7 @@ authors = [
     { name = "Ivan Kudryavtsev" },
 ]
 keywords = [
-    "gramgrep",
     "telegram",
-    "telegram-search",
     "telegram-mcp",
     "telegram-mcp-server",
     "mcp",
@@ -69,12 +67,12 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://ivakudry.me/gramgrep"
-Documentation = "https://github.com/kxddry/gramgrep/blob/main/docs/guide.md"
-Changelog = "https://github.com/kxddry/gramgrep/blob/main/CHANGELOG.md"
-Repository = "https://github.com/kxddry/gramgrep"
-Issues = "https://github.com/kxddry/gramgrep/issues"
-Security = "https://github.com/kxddry/gramgrep/blob/main/SECURITY.md"
+Homepage = "https://ivakudry.me/tg-mcp"
+Documentation = "https://github.com/kxddry/tg-mcp/blob/main/docs/guide.md"
+Changelog = "https://github.com/kxddry/tg-mcp/blob/main/CHANGELOG.md"
+Repository = "https://github.com/kxddry/tg-mcp"
+Issues = "https://github.com/kxddry/tg-mcp/issues"
+Security = "https://github.com/kxddry/tg-mcp/blob/main/SECURITY.md"
 
 [dependency-groups]
 dev = [
@@ -86,7 +84,7 @@ dev = [
 ]
 
 [project.scripts]
-gramgrep = "gramgrep.cli:main"
+tg-mcp = "tg_mcp.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.0,<0.14"]
@@ -94,7 +92,7 @@ build-backend = "uv_build"
 
 [tool.uv.build-backend]
 module-root = ""
-module-name = "gramgrep"
+module-name = "tg_mcp"
 source-include = [
     ".dockerignore", ".env.example", ".python-version", "Dockerfile", "install.sh", "install.ps1",
     "CHANGELOG.md", "SECURITY.md", "SPEC.md", "llms.txt", "server.json", "docs/*.md", "docs/assets/*",
