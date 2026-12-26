@@ -138,3 +138,52 @@ async def test_interrupted_setup_never_publishes_partial_credentials(home, monke
     else:
         assert not env_file.exists()
     assert not list(home.glob("*/.env"))
+
+
+def test_migration_reuses_original_files_after_explicit_selection(home, capsys, monkeypatch):
+    legacy = home.with_name("gramgrep")
+    legacy.mkdir(parents=True)
+    env, session, mirror, watch = _setup_healthy_env(legacy)
+    with env.open("a") as f:
+        f.write("MCP_TRANSPORT=stdio\n")
+    files = [env, session, mirror, watch]
+    before = [p.read_bytes() for p in files]
+    login = AsyncMock()
+    monkeypatch.setattr(cli_setup, "run_init", login)
+    monkeypatch.chdir(legacy.parent)
+    assert cli_setup.run_setup_cli([]) == 1
+    message = capsys.readouterr().out
+    assert "tg-mcp setup --env-file" in message and "gramgrep" in message
+    assert "never_leak" not in message and not home.exists()
+
+    cli.main(["setup", "--env-file", "gramgrep/.env", "--client", "t3-code"])
+    output = capsys.readouterr().out
+    snippet, _ = json.JSONDecoder().raw_decode(output[output.index("{") :])
+    server = snippet["mcpServers"]["telegram"]
+    assert server["args"] == ["--transport", "stdio", "--env-file", str(env.resolve())]
+    assert Path(server["command"]).stem == "tg-mcp"
+    assert "never_leak" not in output and not home.exists()
+    assert [p.read_bytes() for p in files] == before
+    login.assert_not_awaited()
+
+
+def test_explicit_config_never_falls_back_to_login(home, monkeypatch, capsys):
+    home.mkdir(parents=True)
+    _setup_healthy_env(home)
+    login = AsyncMock()
+    monkeypatch.setattr(cli_setup, "run_init", login)
+    missing = home.parent / "missing.env"
+    assert cli_setup.run_setup_cli(["--env-file", str(missing)]) == 1
+    assert "existing configuration" in capsys.readouterr().out
+    assert not missing.exists()
+    login.assert_not_awaited()
+
+
+@pytest.mark.parametrize("command", [[], ["serve"], ["serve", "--transport", "stdio"]])
+def test_unconfigured_server_gives_setup_instructions(home, monkeypatch, command, capsys):
+    monkeypatch.chdir(home.parent.parent)
+    monkeypatch.setattr(cli, "configure_logging", lambda _: None)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(command)
+    assert "tg-mcp setup" in str(exc.value) and "--env-file" in str(exc.value)
+    assert not capsys.readouterr().out

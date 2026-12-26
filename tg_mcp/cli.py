@@ -14,7 +14,7 @@ from typing import Any
 import uvicorn
 
 from tg_mcp import __version__, lifecycle
-from tg_mcp.config import AppConfig, load_config
+from tg_mcp.config import AppConfig, NoAccountsConfiguredError, load_config
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +122,13 @@ def apply_cli_overrides(cfg: AppConfig, args: argparse.Namespace) -> AppConfig:
 def _run_serve(args: argparse.Namespace) -> None:
     configure_logging(args.log_level)
 
-    cfg = load_config(env_file=args.env_file)
+    try:
+        cfg = load_config(env_file=args.env_file)
+    except NoAccountsConfiguredError:
+        raise SystemExit(
+            "No Telegram accounts configured. Run 'tg-mcp setup' in a terminal to sign in. "
+            "If you already signed in, pass --env-file PATH to your existing .env file."
+        ) from None
     cfg = apply_cli_overrides(cfg, args)
 
     transport = cfg.http.transport.lower()

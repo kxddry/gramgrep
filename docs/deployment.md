@@ -8,12 +8,17 @@
 git clone https://github.com/kxddry/tg-mcp.git
 cd tg-mcp
 uv sync --locked
-uv run tg-mcp init --account personal
-uv run tg-mcp doctor --offline
 uv run tg-mcp setup
 ```
 
-`setup` checks the installation, signs in if needed and registers a client. Skip client changes during `setup` if you only want a config snippet: `uv run tg-mcp config --mode stdio --client cursor --env-file ~/.config/tg-mcp/.env`.
+`setup` signs in once and checks `~/.config/tg-mcp/.env` offline. Pick a client to register it or press Enter at the picker to print settings only. To repeat the checks or print a Cursor configuration, use the same file.
+
+```bash
+uv run tg-mcp doctor --offline --env-file ~/.config/tg-mcp/.env
+uv run tg-mcp config --mode stdio --client cursor --env-file ~/.config/tg-mcp/.env
+```
+
+Already ran `tg-mcp init`? Its default file is `./.env` in the directory where you ran it. Run `uv run tg-mcp setup --env-file ./.env` there and keep passing that file to `serve`, `doctor` and `config`. If you installed Gramgrep 2.0, [switch the client first](updating.md#from-gramgrep-200).
 
 Prefix the following commands with `uv run` inside the checkout, or use `.venv/bin/tg-mcp` on POSIX and `.venv\Scripts\tg-mcp.exe` on Windows. Install `ffmpeg` and `ffprobe` on the host for video grids, single frames and speech extraction. Docker includes both. Use an FFmpeg build with the `scdet` and `metadata` filters. Voice note waveforms also use `fd:` input and `astats`. On small hosts, budget for one FFmpeg subprocess alongside the server. Check `health().data.process.rss_mb` for the server and your service manager for the full process group. The derived JPEG cache has an 8 MiB limit.
 
@@ -24,8 +29,8 @@ For manual setup, copy [the configuration template](../.env.example) to a privat
 During sign-in or `init`, answer **y** to `Share one HTTP server across several clients?` to generate a Bearer token. For an existing installation, set a private random `TELEGRAM_MCP_HTTP_TOKEN`. An empty token leaves the endpoint unauthenticated.
 
 ```bash
-tg-mcp config --mode http --client t3-code --env-file .env
-tg-mcp serve --transport http --host 127.0.0.1 --port 8765 --env-file .env
+tg-mcp config --mode http --client t3-code --env-file ~/.config/tg-mcp/.env
+tg-mcp serve --transport http --host 127.0.0.1 --port 8765 --env-file ~/.config/tg-mcp/.env
 ```
 
 Use the generated configuration with the token from your environment file. Client snippets contain a placeholder. The default endpoint is `http://127.0.0.1:8765/mcp`. The process probe at `/healthz` checks liveness. Use the authenticated `health` tool for account connectivity, mirror progress and version status.

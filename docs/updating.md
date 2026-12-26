@@ -1,6 +1,6 @@
 # Updating tg-mcp
 
-Stable releases use `vMAJOR.MINOR.PATCH` tags in [kxddry/tg-mcp](https://github.com/kxddry/tg-mcp/tags). The server can check for updates. The operator decides when to install them.
+Check the name of the command you use. For `tg-mcp` 1.7, follow the [normal update](#install-from-13-onward). For `gramgrep` 2.0.0, [switch installations](#from-gramgrep-200). If both are installed, check which executable your client or service starts before continuing.
 
 ## Check the running server
 
@@ -38,9 +38,34 @@ printf 'Database backup in %s\n' "$backup"
 
 This example copies only the databases. Keep backup directories outside all transfer roots. Check for `ok` from each integrity check.
 
+## From Gramgrep 2.0.0
+
+The 2.0.0 tag contains a different package and launcher. Keep the existing configuration in place so relative session names still resolve. Use the same OS user throughout.
+
+1. Disconnect stdio clients, turn off automatic restarts and stop the old server. For a standalone HTTP process use `gramgrep stop`. For a managed service use its manager. [Back up](#before-installing) the **Gramgrep** profile, usually `~/.config/gramgrep`, including `.env`, `clients.json`, sessions and data. Save the original client entry and working directory.
+2. Install [tg-mcp without signing in](../README.md#install-options) using `--no-setup` or `-NoSetup`. If you also have tg-mcp 1.x, update that installation first with its server stopped. Check `tg-mcp --version` for 2.1.0 or later. Leave the old launcher installed for rollback.
+3. Keep your old environment file. If you used custom paths, check the session directory, databases, audit log and allowed roots. Resolve relative paths against the original working directory. Check the actual database paths and sizes even when the offline check passes, since a missing database can be initialized on first use.
+
+```bash
+tg-mcp doctor --offline --env-file "$HOME/.config/gramgrep/.env"
+```
+
+4. For a client registered by the old wizard, remove its old entry with the old launcher and connect it with the new one. Replace `codex` with your client ID. Use the same file with future `setup --disconnect` calls before uninstalling. A registration record belongs to the executable and profile that created it.
+
+```bash
+gramgrep setup --disconnect codex
+tg-mcp setup --env-file "$HOME/.config/gramgrep/.env" --connect codex
+```
+
+   For a manual stdio entry, change its executable and preserve the absolute `--env-file` argument. For direct HTTP clients, keep their existing URL and token, and switch the server command. The new launcher can print settings with `tg-mcp config --mode stdio --client codex --env-file "$HOME/.config/gramgrep/.env"`. Check for duplicate entries under other names.
+
+5. Start only one server per session, reconnect and check `health()` for version, accounts, tools and mirror coverage. The 2.0 webhook headers still work. For a checkout, use the current [Git origin](https://github.com/kxddry/tg-mcp) and run `uv sync --locked` after switching to the new tag.
+
+To roll back, stop tg-mcp, remove its client entry using the same profile, restore the matching backup and reconnect the old launcher. Preserve any newer data separately. Never mix SQLite sidecars from different snapshots.
+
 ## Install from 1.3 onward
 
-Use the same OS user and tool directories as the original installation.
+Use the same OS user and tool directories as the original installation. Skip the 2.0.0 tag, which was distributed as a separate package.
 
 If you installed the **Windows preview**, rerun the [PowerShell installer](../README.md#install) once to switch to stable. It verifies the preview's source, executable and version before replacing it. Your configuration, session and mirror stay in place.
 

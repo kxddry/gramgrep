@@ -162,9 +162,6 @@ def _setup(console: Console, client: str | None, env_file: Path, *, connect: boo
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
     directory = env_file.parent
     _step(console, 1, "Telegram")
-    if any(p.is_symlink() or p.is_junction() for p in (directory, env_file)):
-        console.print(f"      Check the linked configuration at {env_file}.", style="red")
-        return 1
     if env_file.exists() and not env_file.is_file():
         console.print(f"      Expected a regular file at {env_file}.", style="red")
         return 1
@@ -254,8 +251,13 @@ def _setup(console: Console, client: str | None, env_file: Path, *, connect: boo
 def run_setup_cli(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="tg-mcp setup",
-        description="Sign in once, check ~/.config/tg-mcp offline and print the client settings.",
+        description="Sign in, check your Telegram sessions offline and connect a client.",
         allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        help="Reuse an existing configuration in place (default: ~/.config/tg-mcp/.env).",
     )
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--client", choices=(*SUPPORTED_CLIENTS, "all"), help="Skip the client picker.")
@@ -269,13 +271,16 @@ def run_setup_cli(argv: list[str]) -> int:
         parser.error("--connect needs a single client ID")
     color = sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.getenv("TERM") != "dumb"
     console = Console(color_system="auto" if color else None, markup=False, emoji=False, highlight=False)
-    env_file = Path.home() / ".config" / "tg-mcp" / ".env"
+    default_file = Path.home() / ".config" / "tg-mcp" / ".env"
+    env_file = args.env_file.expanduser().absolute() if args.env_file else default_file
     try:
         if args.list_clients:
             with registration.registry() as driver:
                 _show_clients(console, driver.clients(registration.server_spec(env_file, "stdio")))
             console.print("          T3 Code   t3-code   native MCP")
             return 0
+        if any(p.is_symlink() or p.is_junction() for p in (env_file.parent, env_file)):
+            raise registration.RegistrationError(f"Check the linked configuration at {env_file}.")
         if args.disconnect is not None:
             results = registration.disconnect(env_file, args.disconnect)
             if not results:
@@ -283,6 +288,22 @@ def run_setup_cli(argv: list[str]) -> int:
             for name, result in results:
                 console.print(f"      {name}  /  {result}")
             return int(any(status not in {"removed", "absent", "unmanaged"} for _, status in results))
+        if args.env_file and not env_file.is_file():
+            raise registration.RegistrationError(f"Expected an existing configuration at {env_file}.")
+        if not args.env_file and not default_file.exists():
+            previous = default_file.parent.with_name("gramgrep") / ".env"
+            if previous.is_file():
+                console.print(
+                    "      Found a Gramgrep 2.0 configuration. Stop the old server before switching."
+                )
+                console.print(
+                    "      https://github.com/kxddry/tg-mcp/blob/main/docs/updating.md#from-gramgrep-200"
+                )
+                console.print(f"      tg-mcp setup --env-file {_shell_quote(str(previous))}", soft_wrap=True)
+                console.print(
+                    f"      For a new session, run tg-mcp init --env-file {_shell_quote(str(default_file))}"
+                )
+                return 1
         return _setup(console, args.connect or args.client, env_file, connect=args.connect is not None)
     except registration.RegistrationError as exc:
         console.print(f"      {exc}", style="red")

@@ -9,6 +9,7 @@ The command, Python package and configuration directory are back to `tg-mcp`, `t
 - **From tg-mcp 1.x**. [Back up your data](https://github.com/kxddry/tg-mcp/blob/v2.1.0/docs/updating.md#before-installing) and disconnect stdio clients. On 1.7, run `tg-mcp update --apply`. Your sessions and client settings stay in place.
 - **From Gramgrep 2.0.0**. Stop the old server and follow the [migration guide](https://github.com/kxddry/tg-mcp/blob/v2.1.0/docs/updating.md#from-gramgrep-200). Install tg-mcp separately and point it at the existing configuration. Keep the old installation for rollback. Never run two servers on the same Telegram session.
 - Webhook receivers can use `X-TG-MCP-*` again. The same events also carry the 2.0 header names for existing receivers.
+- `tg-mcp setup --env-file PATH` checks an existing profile and connects a client without another login. Starting a server without an account now prints setup instructions.
 
 ## 2.0.0 (2026-12-26)
 

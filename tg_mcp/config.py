@@ -39,6 +39,10 @@ _LEGACY_TOOL_MAP: dict[str, set[str]] = {
 }
 
 
+class NoAccountsConfiguredError(ValueError):
+    """The selected file and environment do not define any Telegram sessions."""
+
+
 @dataclass(frozen=True, slots=True)
 class AccountConfig:
     label: str
@@ -417,7 +421,7 @@ def load_config(
 
     accounts = _discover_accounts(merged, session_dir)
     if not accounts:
-        raise ValueError(
+        raise NoAccountsConfiguredError(
             "No Telegram accounts configured. Set TELEGRAM_SESSION_NAME[_LABEL] or TELEGRAM_SESSION_STRING[_LABEL]."
         )
 
