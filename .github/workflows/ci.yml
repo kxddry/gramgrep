@@ -58,6 +58,13 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
       - run: cargo +stable build --locked --bin tdotme
+      - name: Install FFmpeg for media tests
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
+          ffprobe -version
       - run: cargo +stable test --locked
       - name: Test Unix installer with local fixtures
         if: runner.os != 'Windows'

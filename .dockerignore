@@ -1,9 +1,6 @@
 **
 !Cargo.toml
 !Cargo.lock
-!src/
-!src/**
+!src/**/*.rs
+!src/mirror/schema.sql
 !CHANGELOG.md
-!README.md
-!LICENSE
-!server.json
