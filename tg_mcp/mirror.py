@@ -1388,7 +1388,9 @@ class MirrorStore:
                 "origin": "telegram" if alternate else row["origin"],
                 "text": alternate or row["text"],
                 "created_at": row["created_at"],
-                "segments": [] if alternate else parse_segments_json(row["segments_json"]),
+                "segments": []
+                if alternate
+                else parse_segments_json(row["segments_json"], model=row["model"]),
                 "source_id": clean_source_id or None,
             }
 
@@ -1411,7 +1413,7 @@ class MirrorStore:
         clean_text = sanitize_text(text).strip()
         if not clean_text:
             return
-        segments_json = serialize_segments(segments)
+        segments_json = serialize_segments(segments, model=clean_model)
         clean_source_id = (sanitize_name(source_id) if isinstance(source_id, str) else "") or None
         now = created_at or _utc_now()
         with self._lock:

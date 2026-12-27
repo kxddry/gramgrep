@@ -84,7 +84,8 @@ async def test_explicit_timed_model_and_unsupported_provider(stt):
     assert not uploads and not any(n == "download_media" for n, _ in c.calls)
     ctx.config = replace(ctx.config, transcribe=replace(cfg, timed_model="gpt-4o-transcribe-diarize"))
     timed = (await call_json(s, "media", TIMED))["data"]
-    assert timed["model"] == "gpt-4o-transcribe-diarize" and timed["segments"] == [FIRST, SECOND]
+    assert timed["model"] == "gpt-4o-transcribe-diarize"
+    assert timed["segments"] == [dict(FIRST, speaker="A"), dict(SECOND, speaker="B")]
     assert uploads[-1][0] == {
         "model": "gpt-4o-transcribe-diarize",
         "response_format": "diarized_json",

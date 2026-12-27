@@ -6,7 +6,9 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-from tg_mcp.security import sanitize_text
+from tg_mcp.security import sanitize_name, sanitize_text
+
+DIARIZE_MODEL = "gpt-4o-transcribe-diarize"
 
 # Resource bounds to protect CPU, memory, and SQLite storage from malformed or oversized STT payloads.
 MAX_RAW_SEGMENTS = 5_000
@@ -28,8 +30,8 @@ def _parse_raw_seconds(value: object) -> float | None:
     return float(value)
 
 
-def normalize_segments(raw: object, *, offset: float = 0.0) -> list[dict[str, Any]]:
-    """Normalize provider speech segments into a bounded, sorted list of {start, end, text} dicts.
+def normalize_segments(raw: object, *, offset: float = 0.0, model: str = "") -> list[dict[str, Any]]:
+    """Keep bounded, sorted speech segments with optional diarization labels.
 
     Invalid entries (non-mappings, missing/non-numeric/bool/NaN/Inf/negative/oversized timestamps,
     inverted end < start, missing/non-string/empty/overlong text) are dropped without fabricating
@@ -62,13 +64,16 @@ def normalize_segments(raw: object, *, offset: float = 0.0) -> list[dict[str, An
         if not clean_text or len(clean_text) > MAX_SEGMENT_TEXT_CHARS:
             continue
 
-        valid.append(
-            {
-                "start": round(start_raw + offset, 3) or 0.0,
-                "end": round(end_raw + offset, 3) or 0.0,
-                "text": clean_text,
-            }
-        )
+        segment = {
+            "start": round(start_raw + offset, 3) or 0.0,
+            "end": round(end_raw + offset, 3) or 0.0,
+            "text": clean_text,
+        }
+        speaker = item.get("speaker")
+        if model == DIARIZE_MODEL and isinstance(speaker, str) and len(speaker) <= MAX_RAW_SEGMENT_TEXT_CHARS:
+            if label := sanitize_name(speaker):
+                segment["speaker"] = label
+        valid.append(segment)
 
     valid.sort(key=lambda seg: (seg["start"], seg["end"]))
 
@@ -90,15 +95,15 @@ def normalize_segments(raw: object, *, offset: float = 0.0) -> list[dict[str, An
     return bounded
 
 
-def serialize_segments(raw: object) -> str | None:
+def serialize_segments(raw: object, *, model: str = "") -> str | None:
     """Normalize segments and encode as compact JSON, or None when no valid segments remain."""
-    segments = normalize_segments(raw)
+    segments = normalize_segments(raw, model=model)
     if not segments:
         return None
     return json.dumps(segments, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def parse_segments_json(raw: object) -> list[dict[str, Any]]:
+def parse_segments_json(raw: object, *, model: str = "") -> list[dict[str, Any]]:
     """Decode and validate stored segments_json, returning [] on empty or malformed data."""
     if not isinstance(raw, str) or len(raw) > MAX_STORED_SEGMENTS_JSON_CHARS:
         return []
@@ -109,4 +114,4 @@ def parse_segments_json(raw: object) -> list[dict[str, Any]]:
         decoded = json.loads(stripped)
     except (ValueError, RecursionError):
         return []
-    return normalize_segments(decoded)
+    return normalize_segments(decoded, model=model)

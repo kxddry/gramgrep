@@ -33,7 +33,7 @@ from tg_mcp.models import CallTimer, RateLimitSnapshot, TgMcpError, ok_response,
 from tg_mcp.motion_cache import Preview
 from tg_mcp.motion_selection import Inspection
 from tg_mcp.security import PathSandbox, require_tool_enabled, sanitize_name, sanitize_text
-from tg_mcp.speech import normalize_segments
+from tg_mcp.speech import DIARIZE_MODEL, normalize_segments
 from tg_mcp.tools.context import AppContext
 from tg_mcp.tools.serializers import (
     acquire_client,
@@ -467,6 +467,9 @@ def _pick_audio_ext(info: dict[str, Any] | None) -> str:
     ext = ".ogg"
     mime = (info or {}).get("mime", "")
     fname = (info or {}).get("filename")
+    if mime.partition(";")[0].lower() in {"audio/ogg", "application/ogg"}:
+        # Telegram voice notes can carry an .oga or .opus filename.
+        return ".ogg"
     if fname and "." in fname:
         ext = _safe_ext(Path(fname).suffix) or ext
     elif "mp4" in mime:
@@ -1045,15 +1048,16 @@ def _build_transcript_payload(
 
 def _speech_params(ctx: AppContext, timestamps: bool) -> dict[str, str]:
     cfg = ctx.config.transcribe
-    if not timestamps:
-        return {"model": cfg.model}
-    model = cfg.timestamp_model
+    model = cfg.timestamp_model if timestamps else cfg.model
     if not model:
         raise TgMcpError(
             "TIMESTAMPS_UNAVAILABLE", "Configure TELEGRAM_TRANSCRIBE_TIMED_MODEL for timed speech."
         )
-    if model == "gpt-4o-transcribe-diarize":
+    if model == DIARIZE_MODEL:
+        # Even ordinary requests require chunking for audio longer than 30s.
         return {"model": model, "response_format": "diarized_json", "chunking_strategy": "auto"}
+    if not timestamps:
+        return {"model": model}
     return {"model": model, "response_format": "verbose_json", "timestamp_granularities[]": "segment"}
 
 
@@ -1109,7 +1113,9 @@ async def _transcribe_local_file(
                 value = payload.get("text") if isinstance(payload, dict) else None
                 transcript = sanitize_text(value) if isinstance(value, str) else ""
                 if isinstance(payload, dict):
-                    segments = normalize_segments(payload.get("segments"), offset=audio_offset)
+                    segments = normalize_segments(
+                        payload.get("segments"), offset=audio_offset, model=data["model"]
+                    )
             elif not ctype or ctype.startswith("text/plain"):
                 transcript = sanitize_text(resp.text)
             else:

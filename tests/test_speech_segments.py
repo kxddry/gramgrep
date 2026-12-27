@@ -81,6 +81,21 @@ def test_normalize_segments_sorts_strips_extra_fields_and_sanitizes() -> None:
     assert all(isinstance(seg["start"], float) and isinstance(seg["end"], float) for seg in result)
 
 
+def test_diarized_speaker_labels_are_optional_sanitized_and_bounded() -> None:
+    segment = {"start": 0.0, "end": 1.0, "text": "Hi"}
+    labels = ["  A\u202e\x00\n", 42, " ", "B" * 2048]
+    raw = [dict(segment, speaker=label) for label in labels]
+    model = "gpt-4o-transcribe-diarize"
+    encoded = serialize_segments(raw, model=model)
+    assert parse_segments_json(encoded, model=model) == [
+        dict(segment, speaker="A"),
+        segment,
+        segment,
+        dict(segment, speaker="B" * 200),
+    ]
+    assert parse_segments_json(encoded, model="whisper-1") == [segment] * len(raw)
+
+
 def test_normalize_segments_drops_invalid_entries_without_fabricating_timecodes() -> None:
     raw = [
         None,
