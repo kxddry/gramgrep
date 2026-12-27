@@ -430,3 +430,66 @@ fn topic_creation_owns_the_service_message_id() {
         json!({"type":"topic_create","title":"News"})
     );
 }
+
+#[test]
+fn cross_chat_reply_id_cannot_identify_a_local_topic() {
+    let mut m = message();
+    let mut h = t::MessageReplyHeader::from_bytes(&0u32.to_bytes()).unwrap();
+    h.forum_topic = true;
+    h.reply_to_msg_id = Some(7);
+    h.reply_to_peer_id = Some(t::PeerChannel { channel_id: 82 }.into());
+    m.reply_to = Some(h.clone().into());
+    assert_eq!(topic_in(&m.clone().into(), true), None);
+    assert_eq!(topic(&m.clone().into()), None);
+    h.reply_to_top_id = Some(9);
+    m.reply_to = Some(h.clone().into());
+    let row = raw(&m.clone().into());
+    assert_eq!(row["topic_id"], 9);
+    assert_eq!(row["reply_to"], 7);
+    assert_eq!(row["reply_to_peer_id"], -1000000000082_i64);
+    h.reply_to_top_id = None;
+    h.reply_to_peer_id = Some(m.peer_id.clone());
+    m.reply_to = Some(h.into());
+    assert_eq!(topic_in(&m.into(), true), Some(7));
+}
+
+#[test]
+fn broadcast_identity_preserves_signature_and_explicit_author() {
+    let mut m = message();
+    m.post = true;
+    m.post_author = Some("Editor".into());
+    let row = raw(&m.clone().into());
+    assert_eq!(row["sender_id"], -1000000000081_i64);
+    assert_eq!(row["post_author"], "Editor");
+    m.from_id = Some(t::PeerUser { user_id: 14 }.into());
+    assert_eq!(raw(&m.clone().into())["sender_id"], 14);
+    m.post = false;
+    m.from_id = None;
+    assert_eq!(raw(&m.into())["sender_id"], Value::Null);
+}
+
+#[tokio::test]
+async fn username_falls_back_to_an_active_collectible_only() {
+    let ac = crate::Account::offline("default", 20);
+    let bytes = [0u32.to_bytes(), 0u32.to_bytes(), 12i64.to_bytes()].concat();
+    let mut u = t::User::from_bytes(&bytes).unwrap();
+    u.usernames = Some(
+        ["inactive", "expired", "active"]
+            .into_iter()
+            .map(|s| {
+                t::Username {
+                    active: s != "inactive",
+                    expired: s == "expired",
+                    editable: false,
+                    deletable: false,
+                    username: s.to_string(),
+                }
+                .into()
+            })
+            .collect(),
+    );
+    let user = grammers_client::peer::User::from_raw(&ac.client, u.into());
+    let row = peer(&Peer::User(user));
+    assert_eq!(row["username"], "active");
+    assert_eq!(row["title"], "active");
+}

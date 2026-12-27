@@ -1,12 +1,9 @@
 use super::*;
-use grammers_client::{message::Message, parsers, peer::Peer};
-use std::collections::{HashMap, HashSet};
+use delivery::RESTRICTED;
+use grammers_client::{message::Message, peer::Peer};
+use std::{collections::HashSet, time::Instant};
 
 const MAX_TARGETS: usize = 100;
-const UNCONFIRMED: &str =
-    "SEND_UNCONFIRMED: delivery unknown. Check the destination before retrying.";
-const RESTRICTED: &str = "FORWARD_RESTRICTED: Telegram has disabled forwarding for this content";
-
 fn targets(args: &Value, action: &str) -> Result<Vec<i32>> {
     let extra: &[&str] = match action {
         "forward" => &[
@@ -112,54 +109,6 @@ fn forwardable(msg: &Message) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn send_error(err: anyhow::Error) -> anyhow::Error {
-    match err.downcast_ref::<InvocationError>() {
-        None => err, // local rate/audit rejection, never dispatched
-        Some(e) if e.is("CHAT_FORWARDS_RESTRICTED") => anyhow::anyhow!(RESTRICTED),
-        Some(InvocationError::Rpc(rpc))
-            if (300..500).contains(&rpc.code)
-                && !rpc.is("RANDOM_ID_DUPLICATE")
-                && !rpc.is("*TIMEOUT")
-                && !rpc.is("*TIMED_OUT") =>
-        {
-            err
-        }
-        _ => with_detail(anyhow::anyhow!(UNCONFIRMED), json!({"delivery":"unknown"})),
-    }
-}
-
-/// New-message updates can include unrelated sends. Only random IDs from this
-/// request establish the order, including for albums with shuffled updates.
-pub(super) fn confirmed(result: &e::Updates, random_ids: &[i64]) -> Result<Vec<i32>> {
-    if let e::Updates::UpdateShortSentMessage(s) = result
-        && random_ids.len() == 1
-        && s.id > 0
-    {
-        return Ok(vec![s.id]);
-    }
-    let mut matched = HashMap::new();
-    let mut ambiguous = false;
-    for update in updates(result) {
-        if let e::Update::MessageId(m) = update
-            && random_ids.contains(&m.random_id)
-            && (m.id <= 0 || matched.insert(m.random_id, m.id).is_some())
-        {
-            ambiguous = true;
-        }
-    }
-    let ids: Vec<_> = random_ids
-        .iter()
-        .filter_map(|r| matched.get(r).copied())
-        .collect();
-    if ambiguous || ids.is_empty() || ids.iter().collect::<HashSet<_>>().len() != random_ids.len() {
-        return Err(with_detail(
-            anyhow::anyhow!(UNCONFIRMED),
-            json!({"delivery":"unknown","forwarded_ids":ids,"expected":random_ids.len()}),
-        ));
-    }
-    Ok(ids)
-}
-
 async fn dispatch_forward(
     op: &Mutation<'_>,
     src: Target,
@@ -220,8 +169,9 @@ async fn dispatch_forward(
     if src.cid != dest.cid {
         op.app.charge(&op.account.label, "write", Some(dest.cid))?;
     }
-    let result = op.apply(&request).await.map_err(send_error)?;
-    let forwarded = confirmed(&result, &request.random_id)?;
+    let result = op.apply(&request).await?;
+    let forwarded =
+        delivery::confirm(&result, &request.random_id, dest, delivery::Kind::Forward)?.ids;
     Ok(Output::new(json!({
         "action": "forward", "chat_id":src.cid, "msg_ids":request.id,
         "to_chat":dest.cid, "to_topic_id":dest.topic, "hide_author":request.drop_author,
@@ -230,30 +180,17 @@ async fn dispatch_forward(
 }
 
 fn edit_body(args: &Value) -> Result<(String, Vec<e::MessageEntity>)> {
-    let text = args["text"]
-        .as_str()
-        .context("INVALID_ARGUMENT: edit requires text")?;
-    let body = match args["parse_mode"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "" | "none" | "plain" => (text.to_owned(), vec![]),
-        "html" => parsers::parse_html_message(text),
-        "md" | "markdown" => parsers::parse_markdown_message(text),
-        _ => bail!("INVALID_ARGUMENT: use plain, html or md"),
-    };
+    let (text, entities) = crate::compose::format_body(args)?;
     ensure!(
-        !body.0.is_empty(),
+        !text.is_empty(),
         "INVALID_ARGUMENT: edit requires non-empty text"
     );
-    Ok(body)
+    Ok((text, entities.unwrap_or_default()))
 }
 
 async fn edit(op: &Mutation<'_>, src: Target, mid: i32, args: &Value) -> Result<()> {
     let (text, entities) = edit_body(args)?;
+    let started = Instant::now();
     let result = op
         .apply(&rpc::EditMessage {
             peer: src.peer.into(),
@@ -293,7 +230,7 @@ async fn edit(op: &Mutation<'_>, src: Target, mid: i32, args: &Value) -> Result<
             cache(
                 op.app
                     .mirror
-                    .live_edit(&op.account.label, src.cid, mid, Some(&row)),
+                    .upsert_snapshot(&op.account.label, &[row], started),
             );
         }
     }
@@ -332,6 +269,7 @@ pub(super) async fn run(
     if action == "forward" {
         return dispatch_forward(&op, src, args, ids).await;
     }
+    let started = Instant::now();
     let mut messages = fetch(&op, src, &ids).await?;
     let msg = &mut messages[0];
     let mut data = json!({"action":action,"chat_id":src.cid,"msg_ids":ids});
@@ -366,13 +304,10 @@ pub(super) async fn run(
             })
             .await?;
             data["pinned"] = json!(pinned);
-            let mut row = record::message(msg);
-            row["is_pinned"] = json!(pinned);
-            row["pinned"] = json!(pinned);
-            cache(app.mirror.upsert_messages(&account.label, &[row]));
+            cache(app.mirror.set_pinned(&account.label, src.cid, &ids, pinned));
         }
         "click_button" => buttons::click(&op, src, msg, args, &mut data).await?,
-        "vote_poll" => buttons::vote(&op, src, msg, &args["options"], &mut data).await?,
+        "vote_poll" => buttons::vote(&op, src, msg, &args["options"], &mut data, started).await?,
         _ => bail!("INVALID_ARGUMENT: unsupported message action"),
     }
     Ok(Output::new(data))
@@ -381,20 +316,6 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn ids(items: &[(i64, i32)]) -> e::Updates {
-        t::Updates {
-            updates: items
-                .iter()
-                .map(|&(random_id, id)| t::UpdateMessageId { random_id, id }.into())
-                .collect(),
-            users: vec![],
-            chats: vec![],
-            date: 0,
-            seq: 0,
-        }
-        .into()
-    }
 
     #[test]
     fn exact_unique_positive_ids_only() {
@@ -431,47 +352,6 @@ mod tests {
             )
             .is_ok()
         );
-    }
-
-    #[test]
-    fn confirmations_follow_request_order_and_fail_closed() {
-        assert_eq!(
-            confirmed(&ids(&[(42, 75), (31, 101), (17, 100)]), &[17, 31]).unwrap(),
-            [100, 101]
-        );
-        for updates in [
-            ids(&[]),
-            ids(&[(17, 100), (32, 101)]),
-            ids(&[(17, 100), (31, 100)]),
-            ids(&[(17, 100), (31, 0)]),
-            ids(&[(17, 100), (17, 111), (31, 101)]),
-        ] {
-            let error = crate::failure(&confirmed(&updates, &[17, 31]).unwrap_err());
-            assert_eq!(error["error"]["code"], "SEND_UNCONFIRMED");
-            assert_eq!(error["error"]["detail"]["delivery"], "unknown");
-            assert_eq!(error["error"]["detail"]["expected"], 2);
-        }
-    }
-
-    #[test]
-    fn disconnected_and_duplicate_random_id_are_not_retried() {
-        for (code, name, expected) in [
-            (400, "RANDOM_ID_DUPLICATE", "SEND_UNCONFIRMED"),
-            (500, "TIMEOUT", "SEND_UNCONFIRMED"),
-            (400, "CHAT_FORWARDS_RESTRICTED", "FORWARD_RESTRICTED"),
-            (420, "FLOOD_WAIT", "FLOOD_WAIT"),
-        ] {
-            let rpc = grammers_client::sender::RpcError {
-                code,
-                name: name.into(),
-                value: None,
-                caused_by: None,
-            };
-            let err = send_error(InvocationError::Rpc(rpc).into());
-            assert_eq!(crate::failure(&err)["error"]["code"], expected);
-        }
-        let err = send_error(InvocationError::Dropped("offline").into());
-        assert_eq!(crate::failure(&err)["error"]["code"], "SEND_UNCONFIRMED");
     }
 
     #[test]

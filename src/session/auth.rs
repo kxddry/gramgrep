@@ -7,12 +7,16 @@ use grammers_client::{
     client::PasswordToken,
     peer::User,
     sender::SenderPoolFatHandle,
-    tl::{enums as e, functions as f},
+    tl::{enums as e, functions as f, types as t},
 };
-use grammers_session::updates::UpdatesLike;
+use grammers_session::{
+    Session,
+    types::{UpdateState, UpdatesState},
+    updates::UpdatesLike,
+};
 use qrcode::{QrCode, render::unicode::Dense1x2};
 use std::{io::IsTerminal, time::Duration};
-use tokio::{sync::mpsc::Receiver, time::timeout};
+use tokio::{sync::mpsc::Receiver, task::JoinSet, time::timeout};
 
 async fn secret(prompt: &'static str) -> Result<String> {
     let value = tokio::task::spawn_blocking(move || rpassword::prompt_password(prompt))
@@ -22,7 +26,21 @@ async fn secret(prompt: &'static str) -> Result<String> {
     Ok(value)
 }
 
-async fn password(client: &Client, token: PasswordToken) -> Result<User> {
+fn password_token(info: t::account::Password) -> Result<PasswordToken> {
+    // check_password unwraps these fields and panics on an unknown algorithm.
+    ensure!(
+        info.has_password
+            && matches!(info.current_algo, Some(ref algo) if !matches!(algo, e::PasswordKdfAlgo::Unknown))
+            && info.srp_id.is_some()
+            && info.srp_b.as_ref().is_some_and(|b| !b.is_empty()),
+        "LOGIN_FAILED: unsupported or incomplete two-step verification challenge"
+    );
+    Ok(PasswordToken::new(info))
+}
+
+async fn password(client: &Client) -> Result<User> {
+    let info = client.invoke(&f::account::GetPassword {}).await?;
+    let token = password_token(info.into())?;
     let value = secret("Telegram two-step verification password: ").await?;
     client
         .check_password(token, value)
@@ -33,23 +51,110 @@ async fn password(client: &Client, token: PasswordToken) -> Result<User> {
         })
 }
 
-async fn by_phone(client: &Client, phone: &str, hash: &str) -> Result<User> {
+async fn migrate(handle: &SenderPoolFatHandle, dc: i32) -> Result<(), InvocationError> {
+    let old = handle.session.home_dc_id()?;
+    if dc == old || handle.session.dc_option(dc)?.is_none() {
+        return Err(InvocationError::InvalidDc);
+    }
+    // The pool marks a sender as home when connecting, so switch before
+    // importing the token or requesting the phone code on the new DC.
+    if !handle.disconnect_from_dc(old) {
+        return Err(InvocationError::Dropped("login sender stopped"));
+    }
+    handle.session.set_home_dc_id(dc).await?;
+    Ok(())
+}
+
+async fn by_phone(
+    client: &Client,
+    handle: &SenderPoolFatHandle,
+    phone: &str,
+    hash: &str,
+) -> Result<e::auth::Authorization> {
+    let phone = phone.trim();
     ensure!(
-        !phone.trim().is_empty(),
+        !phone.is_empty(),
         "LOGIN_FAILED: a phone number is required"
     );
-    let token = client.request_login_code(phone.trim(), hash).await?;
-    let code = secret("Telegram verification code: ").await?;
-    match client.sign_in(&token, code.trim()).await {
-        Ok(me) => Ok(me),
-        Err(SignInError::PasswordRequired(token)) => password(client, token).await,
-        Err(SignInError::InvalidCode) => {
+    // grammers 0.12's request_login_code panics on sentCodeSuccess and
+    // sentCodePaymentRequired. LoginToken's fields are private.
+    let request = f::auth::SendCode {
+        phone_number: phone.to_owned(),
+        api_id: handle.api_id,
+        api_hash: hash.to_owned(),
+        settings: t::CodeSettings {
+            allow_flashcall: false,
+            current_number: false,
+            allow_app_hash: false,
+            allow_missed_call: false,
+            allow_firebase: false,
+            unknown_number: false,
+            logout_tokens: None,
+            token: None,
+            app_sandbox: None,
+        }
+        .into(),
+    };
+    let sent = match client.invoke(&request).await {
+        Err(InvocationError::Rpc(err)) if err.code == 303 => {
+            let dc = err
+                .value
+                .and_then(|dc| i32::try_from(dc).ok())
+                .context("LOGIN_FAILED: invalid datacenter migration")?;
+            migrate(handle, dc).await?;
+            client.invoke(&request).await?
+        }
+        result => result?,
+    };
+    finish_phone(client, request.phone_number, sent).await
+}
+
+async fn finish_phone(
+    client: &Client,
+    phone_number: String,
+    sent: e::auth::SentCode,
+) -> Result<e::auth::Authorization> {
+    let sent = match sent {
+        e::auth::SentCode::Success(success) => return Ok(success.authorization),
+        e::auth::SentCode::PaymentRequired(_) => {
+            bail!("LOGIN_FAILED: Telegram requires payment for this code. Try QR login")
+        }
+        e::auth::SentCode::Code(sent) => sent,
+    };
+    let (phone_code, email_verification) = match sent.r#type {
+        e::auth::SentCodeType::SetUpEmailRequired(_) => {
+            bail!("LOGIN_FAILED: set up email in an official Telegram client first")
+        }
+        e::auth::SentCodeType::EmailCode(_) => {
+            let code = secret("Telegram email verification code: ").await?;
+            (
+                None,
+                Some(
+                    t::EmailVerificationCode {
+                        code: code.trim().to_owned(),
+                    }
+                    .into(),
+                ),
+            )
+        }
+        _ => {
+            let code = secret("Telegram verification code: ").await?;
+            (Some(code.trim().to_owned()), None)
+        }
+    };
+    match client
+        .invoke(&f::auth::SignIn {
+            phone_number,
+            phone_code_hash: sent.phone_code_hash,
+            phone_code,
+            email_verification,
+        })
+        .await
+    {
+        Err(err) if err.is("PHONE_CODE_*") || err.is("EMAIL_VERIFY_CODE_INVALID") => {
             bail!("LOGIN_FAILED: invalid or expired verification code")
         }
-        Err(SignInError::SignUpRequired) => {
-            bail!("LOGIN_FAILED: sign up in an official Telegram client first")
-        }
-        Err(_) => bail!("LOGIN_FAILED: Telegram could not complete sign-in"),
+        result => Ok(result?),
     }
 }
 
@@ -72,7 +177,7 @@ async fn scan(rx: &mut Receiver<UpdatesLike>, token: &[u8], expires: i32) -> Res
     let seconds = (i64::from(expires) - chrono::Utc::now().timestamp()).max(1) as u64;
     let event = timeout(Duration::from_secs(seconds), async {
         while let Some(u) = rx.recv().await {
-            if accepted(&u) {
+            if accepted(&u) || matches!(u, UpdatesLike::ConnectionClosed) {
                 return true;
             }
         }
@@ -98,9 +203,7 @@ async fn qr_token(
         })
         .await?;
     if let e::auth::LoginToken::MigrateTo(migration) = reply {
-        let old = handle.session.home_dc_id()?;
-        handle.disconnect_from_dc(old);
-        handle.session.set_home_dc_id(migration.dc_id).await?;
+        migrate(handle, migration.dc_id).await?;
         client
             .invoke(&f::auth::ImportLoginToken {
                 token: migration.token,
@@ -116,7 +219,7 @@ async fn by_qr(
     handle: &SenderPoolFatHandle,
     mut rx: Receiver<UpdatesLike>,
     hash: &str,
-) -> Result<User> {
+) -> Result<e::auth::Authorization> {
     ensure!(
         std::io::stderr().is_terminal(),
         "LOGIN_FAILED: show the QR code in a private terminal"
@@ -124,16 +227,7 @@ async fn by_qr(
     loop {
         match qr_token(client, handle, hash).await {
             Ok(e::auth::LoginToken::Token(t)) => scan(&mut rx, &t.token, t.expires).await?,
-            Ok(e::auth::LoginToken::Success(s)) => {
-                let e::auth::Authorization::Authorization(auth) = s.authorization else {
-                    bail!("LOGIN_FAILED: sign up in an official Telegram client first");
-                };
-                return Ok(User::from_raw(client, auth.user));
-            }
-            Err(err) if err.is("SESSION_PASSWORD_NEEDED") => {
-                let info = client.invoke(&f::account::GetPassword {}).await?;
-                return password(client, PasswordToken::new(info.into())).await;
-            }
+            Ok(e::auth::LoginToken::Success(s)) => return Ok(s.authorization),
             Err(err) if err.is("AUTH_TOKEN_EXPIRED") => continue,
             Err(err) => return Err(err.into()),
             Ok(e::auth::LoginToken::MigrateTo(_)) => {
@@ -147,21 +241,52 @@ pub async fn login(cfg: &Config, label: &str, phone: Option<&str>) -> Result<()>
     check_label(cfg, label)?;
     let api_id = cfg.api_id(label)?;
     let mut session = NativeSession::open(cfg.session_path(label), true).await?;
+    let mut tasks = JoinSet::new();
     if session.has_auth_key()? {
-        let (client, _, _) = start(&session, api_id, false);
+        let (client, _, _) = start(&session, api_id, false, &mut tasks);
         if client.is_authorized().await? {
             identity(cfg, label, &session, client.get_me().await?).await?;
+            tasks.shutdown().await;
             return Ok(());
         }
-        client.disconnect();
-        session = session.fresh().await?;
+        tasks.shutdown().await;
     }
 
     let hash = cfg.api_hash(label)?;
-    let (client, handle, updates) = start(&session, api_id, false);
-    let user = match phone {
-        Some(number) => by_phone(&client, number, hash).await?,
-        None => by_qr(&client, &handle, updates, hash).await?,
+    session = session.fresh().await?;
+    let (client, handle, updates) = start(&session, api_id, false, &mut tasks);
+    let result = match phone {
+        Some(number) => by_phone(&client, &handle, number, hash).await,
+        None => by_qr(&client, &handle, updates, hash).await,
+    };
+    let user = match result {
+        Ok(e::auth::Authorization::Authorization(auth)) => {
+            // Match grammers' complete_login for both raw login paths. Without
+            // a starting position, updates before the first serve can be lost.
+            if let Ok(e::updates::State::State(s)) = client.invoke(&f::updates::GetState {}).await {
+                session
+                    .set_update_state(UpdateState::All(UpdatesState {
+                        pts: s.pts,
+                        qts: s.qts,
+                        date: s.date,
+                        seq: s.seq,
+                        channels: Vec::new(),
+                    }))
+                    .await?;
+            }
+            User::from_raw(&client, auth.user)
+        }
+        Ok(e::auth::Authorization::SignUpRequired(_)) => {
+            bail!("LOGIN_FAILED: sign up in an official Telegram client first")
+        }
+        Err(err)
+            if err
+                .downcast_ref::<InvocationError>()
+                .is_some_and(|e| e.is("SESSION_PASSWORD_NEEDED")) =>
+        {
+            password(&client).await?
+        }
+        Err(err) => return Err(err),
     };
     if let Err(err) = identity(cfg, label, &session, user).await {
         // Revoke only a new authorization we cannot safely keep.
@@ -170,5 +295,89 @@ pub async fn login(cfg: &Config, label: &str, phone: Option<&str>) -> Result<()>
         }
         return Err(err);
     }
+    tasks.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use grammers_client::SenderPool;
+    use grammers_session::storages::MemorySession;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn migration_changes_home_only_for_known_dc_with_live_pool() -> Result<()> {
+        let session = Arc::new(MemorySession::default());
+        let pool = SenderPool::new(session.clone(), 1);
+        let old = session.home_dc_id()?;
+        let target = if old == 4 { 2 } else { 4 };
+        assert!(migrate(&pool.handle, i32::MAX).await.is_err());
+        assert_eq!(session.home_dc_id()?, old);
+        // The disconnect is only queued. No runner or network is needed.
+        migrate(&pool.handle, target).await?;
+        assert_eq!(session.home_dc_id()?, target);
+        assert!(migrate(&pool.handle, target).await.is_err());
+        drop(pool.runner);
+        assert!(migrate(&pool.handle, old).await.is_err());
+        assert_eq!(session.home_dc_id()?, target);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn immediate_phone_results_need_no_code_or_payment() -> Result<()> {
+        let client = crate::Account::offline("test", 7).client;
+        let success = t::auth::SentCodeSuccess {
+            authorization: t::auth::Authorization {
+                setup_password_required: false,
+                otherwise_relogin_days: None,
+                tmp_sessions: None,
+                future_auth_token: None,
+                user: t::UserEmpty { id: 7 }.into(),
+            }
+            .into(),
+        };
+        let result = finish_phone(&client, String::new(), success.into()).await?;
+        assert!(matches!(result, e::auth::Authorization::Authorization(a) if a.user.id() == 7));
+        let payment = t::auth::SentCodePaymentRequired {
+            store_product: String::new(),
+            phone_code_hash: "sensitive".into(),
+            support_email_address: String::new(),
+            support_email_subject: String::new(),
+            premium_days: 0,
+            currency: String::new(),
+            amount: 0,
+        };
+        let err = finish_phone(&client, String::new(), payment.into())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("payment"));
+        assert!(!format!("{err:#}").contains("sensitive"));
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_or_unknown_password_challenges_fail_before_prompting() {
+        let mut info = t::account::Password {
+            has_recovery: false,
+            has_secure_values: false,
+            has_password: false,
+            current_algo: None,
+            srp_b: None,
+            srp_id: None,
+            hint: None,
+            email_unconfirmed_pattern: None,
+            new_algo: e::PasswordKdfAlgo::Unknown,
+            new_secure_algo: e::SecurePasswordKdfAlgo::Unknown,
+            secure_random: Vec::new(),
+            pending_reset_date: None,
+            login_email_pattern: None,
+        };
+        assert!(password_token(info.clone()).is_err());
+        info.has_password = true;
+        info.current_algo = Some(e::PasswordKdfAlgo::Unknown);
+        info.srp_id = Some(1);
+        info.srp_b = Some(vec![1]);
+        assert!(password_token(info).is_err());
+    }
 }

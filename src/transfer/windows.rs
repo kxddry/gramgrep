@@ -86,33 +86,23 @@ fn regular(m: &Metadata) -> Result<()> {
 }
 fn reserved(cfg: &Config, p: &Path, m: Option<&Metadata>) -> Result<()> {
     let absolute = std::path::absolute(p)?.to_string_lossy().to_uppercase();
-    for key in [
-        "TG_ENV_FILE",
-        "TG_AUDIT_LOG_PATH",
-        "TG_MIRROR_DB_PATH",
-        "TG_WATCH_DB_PATH",
-        "TG_SESSION_PATH",
-        "TELEGRAM_SESSION_PATH",
-    ] {
-        let Some(file) = cfg.get(key) else { continue };
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let path = std::path::absolute(format!("{file}{suffix}"))?;
+    for path in reserved_paths(cfg) {
+        let path = std::path::absolute(path)?;
+        ensure!(
+            !Path::new(&absolute).starts_with(path.to_string_lossy().to_uppercase()),
+            "{DENIED}"
+        );
+        if let Some(m) = m
+            && path.try_exists()?
+        {
+            let file = fs::OpenOptions::new()
+                .access_mode(0)
+                .open(path)
+                .context(DENIED)?;
             ensure!(
-                absolute != path.to_string_lossy().to_uppercase(),
+                identity(m) != identity(&Metadata::from_file(&file)?),
                 "{DENIED}"
             );
-            if let Some(m) = m
-                && path.try_exists()?
-            {
-                let file = fs::OpenOptions::new()
-                    .access_mode(0)
-                    .open(path)
-                    .context(DENIED)?;
-                ensure!(
-                    identity(m) != identity(&Metadata::from_file(&file)?),
-                    "{DENIED}"
-                );
-            }
         }
     }
     Ok(())
@@ -197,10 +187,17 @@ pub fn upload(cfg: &Config, path: &str) -> Result<File> {
 struct Cleanup {
     dirs: Pinned,
     tmp: String,
+    staged: (u64, u64),
 }
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        let _ = self.dirs.dir().remove_file(&self.tmp);
+        if let Ok(file) = self.dirs.read(self.tmp.as_ref())
+            && let Ok(current) = Metadata::from_file(&file)
+            && identity(&current) == self.staged
+        {
+            drop(file);
+            let _ = self.dirs.dir().remove_file(&self.tmp);
+        }
     }
 }
 pub struct Stage {
@@ -230,15 +227,16 @@ impl Stage {
             .share_mode(0)
             .follow(FollowSymlinks::No);
         let file = dirs.dir().open_with(&tmp, &opts)?.into_std();
+        let staged = identity(&Metadata::from_file(&file)?);
         Ok(Self {
             file,
-            cleanup: Cleanup { dirs, tmp },
+            cleanup: Cleanup { dirs, tmp, staged },
             dest,
         })
     }
     pub fn commit(self, cfg: &Config) -> Result<PathBuf> {
         let name = self.dest.file_name().context(DENIED)?;
-        let Cleanup { dirs, tmp } = &self.cleanup;
+        let Cleanup { dirs, tmp, staged } = &self.cleanup;
         match dirs.dir().symlink_metadata(name) {
             Ok(m) => {
                 ensure!(m.file_attributes() & REPARSE_POINT == 0, "{DENIED}");
@@ -249,12 +247,11 @@ impl Stage {
             Err(e) => return Err(e).context(DENIED),
         }
         self.file.sync_all()?;
-        let staged = Metadata::from_file(&self.file)?;
-        regular(&staged)?;
+        regular(&Metadata::from_file(&self.file)?)?;
         drop(self.file);
         let current = dirs.read(tmp.as_ref())?;
         ensure!(
-            identity(&Metadata::from_file(&current)?) == identity(&staged),
+            identity(&Metadata::from_file(&current)?) == *staged,
             "{DENIED}"
         );
         drop(current);
@@ -271,7 +268,6 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         let profile = root.join("settings.env");
-        fs::write(&profile, "private")?;
         let cfg = Config::from_values(
             [
                 ("TELEGRAM_ALLOWED_ROOTS".into(), root.display().to_string()),
@@ -280,6 +276,9 @@ mod tests {
             .into(),
             &profile,
         )?;
+        assert!(Stage::new(&cfg, "settings.env/nested", "file").is_err());
+        assert!(!profile.exists());
+        fs::write(&profile, "private")?;
         assert!(upload(&cfg, profile.to_str().unwrap()).is_err());
         assert!(Stage::new(&cfg, "data", "unsafe").is_err());
         let mut stage = Stage::new(&cfg, "test", "media.bin")?;

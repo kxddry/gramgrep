@@ -1,16 +1,13 @@
-use crate::{Account, App, session};
+use crate::{Account, App, events::Events, session};
 use anyhow::{Context, Result, bail, ensure};
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared, WeakShared},
+use grammers_client::{
+    message::Message,
+    session::types::{PeerId, PeerRef},
+    tl,
 };
-use grammers_client::{session::types::PeerId, tl};
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    sync::{LazyLock, Mutex},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Mutex, time::Duration};
 use tokio::{
     sync::broadcast,
     time::{Instant, timeout},
@@ -18,7 +15,22 @@ use tokio::{
 
 mod background;
 mod external;
+mod telegram;
 pub use background::{health, worker};
+pub use telegram::update;
+
+#[derive(Default)]
+pub(crate) struct State {
+    stats: Mutex<background::Stats>,
+    flights: Mutex<telegram::Flights>,
+    uploads: Mutex<external::Uploads>,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum Note {
+    Voice,
+    Round,
+}
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct Recording {
@@ -26,39 +38,84 @@ struct Recording {
     id: i32,
     source: i64,
     topic: Option<i32>,
+    note: Option<Note>,
 }
 
 fn kind(row: &Value) -> &str {
     row["media"]["kind"]
         .as_str()
         .or_else(|| row["media"]["type"].as_str())
-        .or_else(|| row["media_type"].as_str())
         .unwrap_or("")
 }
-fn temporary(row: &Value) -> bool {
+pub(crate) fn temporary(row: &Value) -> bool {
     ["ttl_seconds", "ttl_period", "expires_at", "ttl"]
         .iter()
         .any(|key| !row[*key].is_null() || !row["media"][*key].is_null())
 }
 impl Recording {
     fn from_row(row: &Value) -> Option<Self> {
-        let source = &row["media"]["source_id"];
-        let source = if source.is_null() {
-            &row["source_id"]
-        } else {
-            source
-        };
-        let source = source.as_i64().or_else(|| source.as_str()?.parse().ok())?;
+        let source = row["media"]["source_id"].as_i64()?;
         let id = i32::try_from(row["id"].as_i64().or_else(|| row["msg_id"].as_i64())?).ok()?;
-        if id <= 0 || source == 0 || temporary(row) {
+        let chat = row["chat_id"].as_i64()?;
+        PeerId::from_bot_api_dialog_id(chat)?;
+        if id <= 0 || source == 0 || temporary(row) || row["is_deleted"] == true {
             return None;
         }
+        let topic = match &row["topic_id"] {
+            Value::Null => None,
+            t => Some(i32::try_from(t.as_i64()?).ok().filter(|id| *id > 0)?),
+        };
         Some(Self {
-            chat: row["chat_id"].as_i64()?,
+            chat,
             id,
             source,
-            topic: row["topic_id"].as_i64().and_then(|v| v.try_into().ok()),
+            topic,
+            note: match kind(row) {
+                "voice" => Some(Note::Voice),
+                "video_note" => Some(Note::Round),
+                _ => None,
+            },
         })
+    }
+    // History may have lost a race with a deletion, move or edit. A read
+    // without sync may legitimately have no local row at all.
+    fn current(self, app: &App, label: &str, required: bool, incoming: bool) -> Result<()> {
+        app.config.require(self.chat, self.topic)?;
+        let row = app
+            .mirror
+            .lock()?
+            .query_row(
+                "SELECT media_json,topic_id,out,is_deleted FROM messages
+             WHERE account=? AND chat_id=? AND msg_id=?",
+                params![label, self.chat, self.id],
+                |r| {
+                    Ok(json!({
+                        "chat_id":self.chat,"id":self.id,"media":r.get::<_,Option<Value>>(0)?,
+                        "topic_id":r.get::<_,Option<i32>>(1)?,"out":r.get::<_,bool>(2)?,
+                        "is_deleted":r.get::<_,bool>(3)?
+                    }))
+                },
+            )
+            .optional()?;
+        ensure!(
+            row.as_ref()
+                .map_or(!required, |row| { self.matches(row, incoming) }),
+            "STALE_RECORDING: recording changed"
+        );
+        Ok(())
+    }
+    fn matches(self, row: &Value, incoming: bool) -> bool {
+        Recording::from_row(row) == Some(self) && (!incoming || row["out"] == false)
+    }
+    async fn verify(self, app: &App, a: &Account, incoming: bool) -> Result<(PeerRef, Message)> {
+        let peer = session::resolve(app, a, &json!(self.chat)).await?;
+        let msg = session::verified(app, a, peer, self.id, self.topic).await?;
+        ensure!(
+            self.note.is_some() && self.matches(&crate::record::message(&msg), incoming),
+            "STALE_RECORDING: recording changed"
+        );
+        self.current(app, &a.label, incoming, incoming)?;
+        Ok((peer, msg))
     }
     fn cached(self, app: &App, a: &Account) -> Result<Option<Value>> {
         app.mirror
@@ -69,9 +126,17 @@ impl Recording {
             .cached(app, a)?
             .and_then(|data| select(&data, prefer(app), timed)))
     }
-    fn save(self, app: &App, a: &Account, data: &Value) -> Result<()> {
-        app.mirror
-            .save_transcript(&a.label, self.chat, self.id, self.source, data)
+    fn save_auto(self, app: &App, label: &str, data: &Value, incoming: bool) -> Result<()> {
+        app.config.require(self.chat, self.topic)?;
+        app.mirror.save_auto_transcript(
+            label,
+            self.chat,
+            self.id,
+            self.source,
+            self.topic,
+            incoming,
+            data,
+        )
     }
 }
 fn clean(s: &str) -> String {
@@ -111,11 +176,15 @@ pub async fn transcribe(
         id: msg_id,
         source: source_id,
         topic: None,
+        note: None,
     };
     let timed = args["timestamps"] == true;
     let focused = ["at_sec", "start_sec", "end_sec", "frames"]
         .iter()
         .any(|key| !args[*key].is_null());
+    ensure!(!focused, "NO_AUDIO: visual_only");
+    ensure!(source_id != 0, "INVALID_MEDIA: missing document identity");
+    let _upload = external::reserve(&app.events, &account.label, r).await;
     let cached = if args["force"] == true {
         None
     } else {
@@ -125,14 +194,14 @@ pub async fn transcribe(
     let data = if let Some(v) = cached {
         v
     } else {
-        ensure!(!focused, "NO_AUDIO: visual_only");
-        ensure!(source_id != 0, "INVALID_MEDIA: missing document identity");
         let v = app
             .audited(external::recognize(
                 app, account, r, bytes, mime, timed, false,
             ))
-            .await?;
-        r.save(app, account, &v)?;
+            .await?
+            .context("TRANSCRIBE_FAILED")?;
+        app.mirror
+            .save_transcript(&account.label, r.chat, r.id, r.source, &v)?;
         v
     };
     let mut out = json!({"cached":hit,"model":data.get("model").filter(|v|!v.is_null()).unwrap_or(&data["origin"]),"chat_id":chat_id});
@@ -141,126 +210,75 @@ pub async fn transcribe(
     } else {
         out["msg_id"] = json!(msg_id)
     }
-    if focused {
-        let start = args["at_sec"]
-            .as_f64()
-            .or_else(|| args["start_sec"].as_f64())
-            .unwrap_or(0.);
-        let end = args["end_sec"].as_f64().unwrap_or(f64::INFINITY);
-        let segments: Vec<_> = data["segments"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|s| {
-                let (Some(a), Some(b)) = (s["start"].as_f64(), s["end"].as_f64()) else {
-                    return false;
-                };
-                b > start
-                    && if args["at_sec"].is_number() {
-                        a <= start
-                    } else {
-                        a < end
-                    }
-            })
-            .collect();
-        if !segments.is_empty() {
-            out["segments"] = json!(segments)
-        }
-        out["transcribe_skipped"] = json!("visual_only");
-    } else {
-        out["transcript"] = data["text"].clone();
-        if timed {
-            out["segments"] = data["segments"].clone()
-        }
+    out["transcript"] = data["text"].clone();
+    if timed {
+        out["segments"] = data["segments"].clone()
     }
     Ok(out)
 }
 
-type Notice = (String, i64, i32, i64, String);
-static UPDATES: LazyLock<broadcast::Sender<Notice>> = LazyLock::new(|| broadcast::channel(128).0);
-pub fn update(label: &str, update: &tl::enums::Update) {
-    if let tl::enums::Update::TranscribedAudio(u) = update
-        && !u.pending
-        && let Some(chat) = PeerId::from(u.peer.clone()).bot_api_dialog_id()
-    {
-        let _ = UPDATES.send((
-            label.to_owned(),
-            chat,
-            u.msg_id,
-            u.transcription_id,
-            clean(&u.text),
-        ));
-    }
-}
+const READ_REQUESTS: usize = 5;
+const READ_WAIT: Duration = Duration::from_secs(5);
+const RESPONSE_RESERVE: Duration = Duration::from_secs(1);
 
-async fn telegram(app: &App, a: &Account, r: Recording) -> Result<String> {
-    ensure!(
-        matches!(a.client.get_me().await?.raw,tl::enums::User::User(u) if u.premium),
-        "PREMIUM_REQUIRED"
-    );
-    let peer = session::resolve(app, a, &json!(r.chat)).await?;
-    let mut rx = UPDATES.subscribe();
-    let tl::enums::messages::TranscribedAudio::Audio(result) = a
-        .client
-        .invoke(&tl::functions::messages::TranscribeAudio {
-            peer: peer.into(),
-            msg_id: r.id,
-        })
-        .await?;
-    let text = if !result.pending {
-        clean(&result.text)
-    } else {
-        loop {
-            let (label, chat, id, tid, text) = rx.recv().await?;
-            if label == a.label && chat == r.chat && id == r.id && tid == result.transcription_id {
-                break text;
-            }
-        }
-    };
-    ensure!(!text.is_empty(), "EMPTY_TRANSCRIPT");
-    Ok(text)
-}
-
-type Request = BoxFuture<'static, Result<String, Value>>;
-type Flights = HashMap<(String, i64, Recording), WeakShared<Request>>;
-static FLIGHTS: LazyLock<Mutex<Flights>> = LazyLock::new(Default::default);
-fn request(app: &App, a: &Account, r: Recording) -> Shared<Request> {
-    let key = (a.label.clone(), a.user_id, r);
-    let mut flights = FLIGHTS.lock().unwrap();
-    if let Some(active) = flights.get(&key).and_then(WeakShared::upgrade) {
-        return active;
-    }
-    flights.retain(|_, f| f.upgrade().is_some());
-    let (app, a) = (app.clone(), a.clone());
-    let future = async move {
-        telegram(&app, &a, r).await.map_err(|e| {
-            app.limits.observe(&a.label, &e);
-            crate::failure(&e)["error"].take()
-        })
-    }
-    .boxed()
-    .shared();
-    flights.insert(key, future.downgrade().unwrap());
-    future
-}
-
-#[derive(Default)]
 struct Budget {
-    start: Option<Instant>,
+    started: Instant,
+    deadline: Option<Instant>,
     used: usize,
 }
 impl Budget {
-    fn remaining(&mut self) -> Option<Duration> {
-        if self.used >= 5 {
+    fn remaining(&mut self, timeout: Duration) -> Option<Duration> {
+        if self.used >= READ_REQUESTS {
+            return None;
+        }
+        let now = Instant::now();
+        let deadline = self.deadline.get_or_insert_with(|| {
+            (now + READ_WAIT).min(self.started + timeout.saturating_sub(RESPONSE_RESERVE))
+        });
+        if *deadline <= now {
             return None;
         }
         self.used += 1;
-        Duration::from_secs(5).checked_sub(self.start.get_or_insert_with(Instant::now).elapsed())
+        Some(*deadline - now)
     }
 }
 tokio::task_local! { static READ:Mutex<Budget>; }
 pub async fn read_scope<T>(f: impl Future<Output = T>) -> T {
-    READ.scope(Mutex::default(), f).await
+    let budget = Budget {
+        started: Instant::now(),
+        deadline: None,
+        used: 0,
+    };
+    READ.scope(Mutex::new(budget), f).await
+}
+
+async fn recognize_on_read(
+    app: &App,
+    account: &Account,
+    r: Recording,
+    sync: bool,
+) -> Result<Value, Value> {
+    // Keep this flight available to other readers until the verified result
+    // is in the mirror. Polling Shared consumes the polled handle.
+    let flight = telegram::request(app, account, r, false);
+    let response = flight.clone().await?;
+    let result: Result<Value> = async {
+        if let Some(text) = response {
+            r.verify(app, account, false).await?;
+            let data = json!({"text":text,"origin":"telegram","model":"telegram"});
+            if !sync {
+                return Ok(data);
+            }
+            r.save_auto(app, &account.label, &data, false)?;
+        }
+        r.for_read(app, account, false)?
+            .context("STALE_RECORDING: recording changed")
+    }
+    .await;
+    result.map_err(|e| {
+        app.rpc_error(account, &e);
+        crate::failure(&e)["error"].take()
+    })
 }
 
 pub async fn enrich(app: &App, account: &Account, row: &mut Value, args: &Value) {
@@ -278,31 +296,36 @@ pub async fn enrich(app: &App, account: &Account, row: &mut Value, args: &Value)
     if !app.config.allows(r.chat, r.topic) {
         return;
     }
-    let cached = || r.for_read(app, account, false).ok().flatten();
-    let data = if let Some(v) = cached() {
+    let sync = args["sync_to_db"] != false;
+    let current = || r.current(app, &account.label, sync, false);
+    let data = if let Ok(Some(v)) = r.for_read(app, account, false) {
         v
     } else {
-        if kind(row) != "voice"
+        if r.note != Some(Note::Voice)
+            || !app.enabled("messages")
             || !app.enabled("media")
             || !app.config.flag("TELEGRAM_TRANSCRIBE_ON_READ", false)
         {
             return;
         }
+        if current().is_err() {
+            row["transcript_error"] = json!("STALE_RECORDING");
+            return;
+        }
+        let tool_timeout =
+            Duration::from_secs(app.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as u64);
         let Some(left) = READ
-            .try_with(|b| b.lock().unwrap().remaining())
-            .unwrap_or(Some(Duration::from_secs(5)))
+            .try_with(|b| b.lock().unwrap().remaining(tool_timeout))
+            .ok()
+            .flatten()
         else {
             row["transcript_skipped"] = json!("limit");
             return;
         };
-        if app.charge(&account.label, "media", Some(r.chat)).is_err() {
-            row["transcript_error"] = json!("RATE_LIMITED");
-            return;
-        }
-        let text = match timeout(left, request(app, account, r)).await {
-            Ok(Ok(text)) => text,
+        match timeout(left, recognize_on_read(app, account, r, sync)).await {
+            Ok(Ok(data)) => data,
             Ok(Err(e)) if e["message"] == "PREMIUM_REQUIRED" => return,
-            Ok(Err(e)) if e["retry_after_sec"].is_number() => {
+            Ok(Err(e)) if e["retry_after_sec"].is_number() || e["code"] == "STALE_RECORDING" => {
                 row["transcript_error"] = e["code"].clone();
                 return;
             }
@@ -314,14 +337,12 @@ pub async fn enrich(app: &App, account: &Account, row: &mut Value, args: &Value)
                 row["transcript_skipped"] = json!("timeout");
                 return;
             }
-        };
-        let v = json!({"text":text,"origin":"telegram","model":"telegram"});
-        if args["sync_to_db"] != false && r.save(app, account, &v).is_ok() {
-            cached().unwrap_or(v)
-        } else {
-            v
         }
     };
+    if current().is_err() {
+        row["transcript_error"] = json!("STALE_RECORDING");
+        return;
+    }
     row["transcript"] = data["text"].clone();
     if args["include"]
         .as_array()
@@ -332,54 +353,4 @@ pub async fn enrich(app: &App, account: &Account, row: &mut Value, args: &Value)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn timed_cache_never_substitutes_telegram() {
-        let data = json!({"text":"external","origin":"external","telegram_text":"alternate","segments":[{"start":0,"end":1,"text":"external"}]});
-        assert_eq!(select(&data, true, false).unwrap()["text"], "alternate");
-        assert_eq!(select(&data, false, false).unwrap()["text"], "external");
-        assert_eq!(select(&data, true, true).unwrap()["text"], "external");
-        assert!(select(&json!({"text":"ok","origin":"telegram"}), true, true).is_none());
-    }
-    #[test]
-    fn skips_ephemeral_and_missing_documents() {
-        let mut row = json!({"id":4,"chat_id":37,"media":{"type":"voice","source_id":6}});
-        assert!(Recording::from_row(&row).is_some());
-        row["media"]["ttl_seconds"] = json!(30);
-        assert!(Recording::from_row(&row).is_none());
-        row["media"] = json!({"type":"voice"});
-        assert!(Recording::from_row(&row).is_none());
-    }
-    #[tokio::test]
-    async fn budget_is_scoped_to_one_read() {
-        for _ in 0..2 {
-            read_scope(async {
-                for _ in 0..5 {
-                    assert!(READ.with(|b| b.lock().unwrap().remaining()).is_some())
-                }
-                assert!(READ.with(|b| b.lock().unwrap().remaining()).is_none());
-            })
-            .await;
-        }
-    }
-    #[tokio::test]
-    async fn pending_updates_are_ignored() {
-        let mut rx = UPDATES.subscribe();
-        let mut notice = tl::types::UpdateTranscribedAudio {
-            pending: true,
-            peer: tl::types::PeerChat { chat_id: 12 }.into(),
-            msg_id: 9,
-            transcription_id: 32,
-            text: " hello ".into(),
-        };
-        update("work", &notice.clone().into());
-        assert!(rx.try_recv().is_err());
-        notice.pending = false;
-        update("work", &notice.into());
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            ("work".into(), -12, 9, 32, "hello".into())
-        );
-    }
-}
+mod tests;

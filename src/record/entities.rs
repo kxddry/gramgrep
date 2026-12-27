@@ -90,7 +90,7 @@ pub(super) fn extract(row: &mut Value, original: &str, entities: &[e::MessageEnt
     }
 }
 
-fn reaction(r: &e::Reaction) -> String {
+pub(crate) fn reaction(r: &e::Reaction) -> String {
     match r {
         e::Reaction::Emoji(x) => text(&x.emoticon),
         e::Reaction::CustomEmoji(x) => format!("custom:{}", x.document_id),

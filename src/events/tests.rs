@@ -5,7 +5,7 @@ fn sample(id: usize) -> Value {
 }
 
 async fn read(bus: &Events, args: Value) -> Value {
-    let mut filter = Filter::parse(&args, 90.0).unwrap();
+    let mut filter = Filter::parse(&args, 90.0, bus).unwrap();
     filter.timeout = Duration::ZERO;
     bus.poll(filter, |_, _| true).await
 }
@@ -30,7 +30,7 @@ async fn filters_and_scope_precede_limit_and_redaction_is_local() {
     }
     let args = json!({"account":"a","chat":"1","after_seq":0,"limit":1,"include_text":false});
     let result = bus
-        .poll(Filter::parse(&args, 90.).unwrap(), |_, topic| {
+        .poll(Filter::parse(&args, 90., &bus).unwrap(), |_, topic| {
             topic == Some(4)
         })
         .await;
@@ -78,7 +78,7 @@ async fn future_only_waiters_get_the_same_burst() {
     let bus = Events::new();
     bus.publish(sample(0));
     let args = json!({"settle_sec":0.01,"timeout":1.0,"limit":3});
-    let wait = || bus.poll(Filter::parse(&args, 90.).unwrap(), |_, _| true);
+    let wait = || bus.poll(Filter::parse(&args, 90., &bus).unwrap(), |_, _| true);
     let (a, b, _) = tokio::join!(biased; wait(),wait(),async{
         bus.publish(sample(1));
         tokio::task::yield_now().await;
@@ -105,8 +105,41 @@ async fn full_page_does_not_claim_settled() {
     assert_eq!(first["last_seq"], 1);
     assert_eq!(first["settled"], false);
     for bad in [json!([]), json!(["bad"]), json!([2]), json!("delete")] {
-        assert!(Filter::parse(&json!({"kinds":bad}), 90.).is_err());
+        assert!(Filter::parse(&json!({"kinds":bad}), 90., &bus).is_err());
     }
+}
+
+#[tokio::test]
+async fn future_cursor_and_slow_resolution_keep_new_events() {
+    let bus = Events::new();
+    for (i, after) in [-1, 1000].into_iter().enumerate() {
+        let args = json!({"after_seq":after});
+        let mut filter = Filter::parse(&args, 90., &bus).unwrap();
+        filter.timeout = Duration::ZERO;
+        bus.publish(sample(i));
+        let result = bus.poll(filter, |_, _| true).await;
+        assert_eq!(result["events"][0]["msg_id"], i);
+        assert_eq!(result["last_seq"], i + 1);
+    }
+}
+
+#[tokio::test]
+async fn live_and_replay_exclude_private_message_fields() {
+    let bus = Events::new();
+    let mut live = bus.subscribe();
+    let mut event = sample(1);
+    event["transcript"] = json!("sensitive");
+    event["media"]["phone"] = json!("sensitive");
+    event["media"]["file_reference"] = json!("sensitive");
+    event["reactions"] = json!([{"emoji":"ok","count":1,"private":"sensitive"}]);
+    event["recent_reactions"] = json!([{"peer_id":2,"date":"now","private":"sensitive"}]);
+    bus.publish(event);
+    let row = live.try_recv().unwrap();
+    assert!(!row.to_string().contains("sensitive"));
+    assert_eq!(row["media"], sample(1)["media"]);
+    assert_eq!(row["reactions"][0]["emoji"], "ok");
+    assert_eq!(row["recent_reactions"][0]["peer_id"], 2);
+    assert_eq!(read(&bus, json!({"after_seq":0})).await["events"][0], row);
 }
 
 #[tokio::test]

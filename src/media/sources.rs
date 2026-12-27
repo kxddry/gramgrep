@@ -1,5 +1,28 @@
 use super::*;
+use grammers_client::{media::Photo, session::types::PeerKind};
 use tl::enums as e;
+
+const MAX_PHOTO_SCAN: usize = 500;
+
+fn message(
+    chat: i64,
+    msg: &grammers_client::message::Message,
+    topic: Option<i32>,
+) -> Result<Source> {
+    let mut info = json!({"msg_id":msg.id(),"topic_id":topic});
+    if let e::Message::Message(m) = &msg.raw
+        && let Some(ttl) = m.ttl_period.filter(|&s| s > 0)
+    {
+        info["ttl_period"] = json!(ttl);
+    }
+    Source::new(
+        chat,
+        msg.id(),
+        msg.media().context(NO_MEDIA)?,
+        msg.text(),
+        info,
+    )
+}
 
 fn story(chat: i64, x: tl::types::StoryItem) -> Result<Source> {
     ensure!(x.id > 0, "{INVALID}");
@@ -23,13 +46,7 @@ pub(super) async fn fetch(app: &App, account: &Account, t: &Value) -> Result<Sou
             .map(positive)
             .transpose()?;
         let msg = session::verified(app, account, peer, id, topic).await?;
-        return Source::new(
-            chat,
-            id,
-            msg.media().context(NO_MEDIA)?,
-            msg.text(),
-            json!({"msg_id":id,"topic_id":message_topic(&msg)}),
-        );
+        return message(chat, &msg, message_topic(&msg));
     }
     app.config.require(chat, None)?;
     if !t["story_id"].is_null() {
@@ -50,12 +67,13 @@ pub(super) async fn fetch(app: &App, account: &Account, t: &Value) -> Result<Sou
         }
         bail!("STORY_NOT_FOUND: story unavailable");
     }
-    profiles(account, peer, t, 1)
+    profiles(app, account, peer, t, 1)
         .await?
         .pop()
         .context("PHOTO_NOT_FOUND: profile photo unavailable")
 }
 pub(super) async fn profiles(
+    app: &App,
     account: &Account,
     peer: grammers_client::session::types::PeerRef,
     t: &Value,
@@ -63,38 +81,91 @@ pub(super) async fn profiles(
 ) -> Result<Vec<Source>> {
     let chat = peer.id.bot_api_dialog_id().context(INVALID)?;
     let index = t["profile_photo_index"].as_u64().context(INVALID)?;
-    let mut photos = account.client.iter_profile_photos(peer);
-    let mut rows = Vec::new();
-    for i in 0..index.checked_add(limit as u64).context(INVALID)? {
-        let Some(photo) = photos.next().await? else {
-            break;
-        };
-        if i >= index {
-            rows.push(Source::new(
+    let photos = if peer.id.kind() == PeerKind::User {
+        // The user API supports an exact offset. The grammers iterator
+        // always starts at zero, even when only one old photo is requested.
+        let response = account
+            .client
+            .invoke(&tl::functions::photos::GetUserPhotos {
+                user_id: peer.into(),
+                offset: index.try_into().context(INVALID)?,
+                max_id: 0,
+                limit: limit.try_into().context(INVALID)?,
+            })
+            .await?;
+        match response {
+            e::photos::Photos::Photos(p) => p.photos,
+            e::photos::Photos::Slice(p) => p.photos,
+        }
+    } else {
+        ensure!(index < MAX_PHOTO_SCAN as u64, INVALID);
+        app.charge(&account.label, "search", Some(chat))?;
+        let mut it = account
+            .client
+            .search_messages(peer)
+            .filter(e::MessagesFilter::InputMessagesFilterChatPhotos)
+            .limit(MAX_PHOTO_SCAN);
+        let mut skip = index;
+        let mut photos = Vec::new();
+        while let Some(m) = it.next().await? {
+            if crate::record::chat_id(&m.raw) != Some(chat) {
+                continue;
+            }
+            if let Some(e::MessageAction::ChatEditPhoto(change)) = m.action() {
+                if skip > 0 {
+                    skip -= 1;
+                } else {
+                    photos.push(change.photo.clone());
+                    if photos.len() == limit {
+                        break;
+                    }
+                }
+            }
+        }
+        photos
+    };
+    photos
+        .into_iter()
+        .take(limit)
+        .enumerate()
+        .map(|(i, photo)| {
+            Source::new(
                 chat,
                 0,
-                photo.into(),
+                Photo::from_raw(photo).into(),
                 "",
-                json!({"profile_photo_index":i}),
-            )?)
-        }
-    }
-    Ok(rows)
+                json!({"profile_photo_index":index + i as u64}),
+            )
+        })
+        .collect()
 }
+
+// Keep Telegram offsets server-side. The last scanned photo can belong to
+// a disallowed topic, and feed state belongs to one Telegram identity.
+fn position(app: &App, scope: &Value, cursor: &Value) -> Result<Value> {
+    if cursor.is_null() {
+        return Ok(Value::Null);
+    }
+    app.positions(scope, Some(cursor.as_str().context(INVALID)?))?
+        .remove("media")
+        .context(INVALID)
+}
+
+fn save_position(app: &App, scope: Value, position: Value) -> String {
+    app.save_page(scope, [("media".to_owned(), position)].into())
+}
+
 pub(super) async fn feed(
     app: &App,
     account: &Account,
     limit: usize,
     cursor: &Value,
 ) -> Result<(Vec<Source>, Option<String>)> {
+    let scope = json!(["media:feed", account.label, account.user_id]);
     let (state, mut skip): (Option<String>, usize) = if cursor.is_null() {
         (None, 0)
     } else {
-        let token = cursor
-            .as_str()
-            .filter(|s| s.len() <= 4096)
-            .context(INVALID)?;
-        serde_json::from_str(token).context(INVALID)?
+        serde_json::from_value(position(app, &scope, cursor)?).context(INVALID)?
     };
     let res = account
         .client
@@ -120,7 +191,10 @@ pub(super) async fn feed(
                     && let Ok(source) = story(chat, *x)
                 {
                     if items.len() == limit {
-                        return Ok((items, Some(json!([state, offset]).to_string())));
+                        return Ok((
+                            items,
+                            Some(save_position(app, scope, json!([state, offset]))),
+                        ));
                     }
                     offset += 1;
                     if skip > 0 {
@@ -132,7 +206,8 @@ pub(super) async fn feed(
             }
         }
         if res.has_more {
-            next = Some(json!([res.state, 0]).to_string())
+            ensure!(res.state.len() <= 4096, INVALID);
+            next = Some(save_position(app, scope, json!([res.state, 0])))
         }
     }
     Ok((items, next))
@@ -170,15 +245,24 @@ pub(super) async fn photos(
         .filter(|v| !v.is_null())
         .map(positive)
         .transpose()?;
+    if topic.is_some() {
+        app.config.require(chat, topic)?;
+    }
+    let scope = json!([
+        "media:photos",
+        account.label,
+        account.user_id,
+        chat,
+        topic,
+        start,
+        end
+    ]);
     let offset = if a["cursor"].is_null() {
         0
     } else {
-        a["cursor"]
-            .as_str()
-            .and_then(|s| s.parse::<i32>().ok())
-            .filter(|i| *i > 0)
-            .context(INVALID)?
+        positive(&position(app, &scope, &a["cursor"])?)?
     };
+    app.charge(&account.label, "search", Some(chat))?;
     let mut it = account
         .client
         .search_messages(peer)
@@ -186,7 +270,7 @@ pub(super) async fn photos(
         .offset_id(offset);
     let mut items = Vec::new();
     let mut cursor = None;
-    for _ in 0..500 {
+    for _ in 0..MAX_PHOTO_SCAN {
         let Some(m) = it.next().await? else {
             cursor = None;
             break;
@@ -196,28 +280,28 @@ pub(super) async fn photos(
             cursor = None;
             break;
         }
-        cursor = Some(m.id().to_string());
-        if date > end || crate::record::chat_id(&m.raw) != Some(chat) || m.id() <= 0 {
+        if crate::record::chat_id(&m.raw) != Some(chat) || m.id() <= 0 {
+            continue;
+        }
+        cursor = Some(m.id());
+        if date > end {
             continue;
         }
         let actual = message_topic(&m);
         if topic.is_some() && topic != actual || !app.config.allows(chat, actual) {
             continue;
         }
-        if let Some(media @ Media::Photo(_)) = m.media() {
-            items.push(Source::new(
-                chat,
-                m.id(),
-                media,
-                m.text(),
-                json!({"msg_id":m.id(),"topic_id":actual,"date":date}),
-            )?);
+        if matches!(&m.raw, e::Message::Message(raw) if matches!(raw.media, Some(e::MessageMedia::Photo(_))))
+        {
+            let mut item = message(chat, &m, actual)?;
+            item.info["date"] = json!(date);
+            items.push(item);
             if items.len() == limit {
                 break;
             }
         }
     }
-    Ok((items, cursor))
+    Ok((items, cursor.map(|id| save_position(app, scope, json!(id)))))
 }
 
 fn message_topic(m: &grammers_client::message::Message) -> Option<i32> {
@@ -289,13 +373,50 @@ pub(super) async fn group(
                 "TOPIC_ACCESS_DENIED: message outside requested topic"
             );
             app.config.require(chat, actual)?;
-            Source::new(
-                chat,
-                id,
-                msg.media().context(NO_MEDIA)?,
-                msg.text(),
-                json!({"msg_id":id,"topic_id":actual}),
-            )
+            message(chat, msg, actual)
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn group_photo_scan_is_bounded_before_fetching() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cfg = crate::Config::from_values(Default::default(), &root.path().join("test.env"))?;
+        let app = App::start(cfg, true).await?;
+        let account = Account::offline("default", 77);
+        let peer = PeerId::chat(55).unwrap().to_ambient_ref();
+        let args = json!({"profile_photo_index":MAX_PHOTO_SCAN});
+        let err = profiles(&app, &account, peer, &args, 1)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.to_string(), INVALID);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_scan_offsets_are_opaque_and_scoped() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cfg = crate::Config::from_values(Default::default(), &root.path().join("test.env"))?;
+        let app = App::start(cfg, true).await?;
+        let scope = json!(["media:photos", "a", 77, -55, 13, 0, 5000]);
+        let hidden = json!(1234567890);
+        let cursor = json!(save_position(&app, scope.clone(), hidden.clone()));
+        assert_ne!(cursor, json!("1234567890"));
+        assert_eq!(position(&app, &scope, &cursor)?, hidden);
+        assert!(position(&app, &scope, &json!("1234567890")).is_err());
+        for other in [
+            json!(["media:photos", "a", 78, -55, 13, 0, 5000]),
+            json!(["media:photos", "a", 77, -55, 14, 0, 5000]),
+            json!(["media:photos", "a", 77, -55, 13, 1, 5000]),
+            json!(["media:feed", "a", 77]),
+        ] {
+            assert!(position(&app, &other, &cursor).is_err());
+        }
+        Ok(())
+    }
 }

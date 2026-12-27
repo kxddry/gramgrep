@@ -1,59 +1,24 @@
 use super::*;
-use grammers_client::peer::Role;
+mod saved;
 use rusqlite::params;
-
-pub(crate) fn snapshot(
-    mirror: &crate::mirror::Mirror,
-    label: &str,
-    cid: i64,
-    rows: &[Value],
-    complete: bool,
-) -> Result<()> {
-    let mut db = mirror.lock()?;
-    let tx = db.transaction()?;
-    let key = format!("topics:{label}:{cid}");
-    if complete {
-        tx.execute(
-            "DELETE FROM topics WHERE account=? AND chat_id=?",
-            params![label, cid],
-        )?;
-    }
-    for row in rows {
-        let tid = row["id"]
-            .as_i64()
-            .context("INVALID_TOPIC: missing topic ID")?;
-        crate::mirror::upsert(
-            &tx,
-            "topics",
-            &[
-                ("account", label.to_owned().into()),
-                ("chat_id", cid.into()),
-                ("topic_id", tid.into()),
-            ],
-            row,
-        )?;
-    }
-    tx.execute(
-        "INSERT OR REPLACE INTO sync_state(key,value,updated_at) VALUES(?,?,datetime('now'))",
-        params![key, if complete { "1" } else { "0" }],
-    )?;
-    tx.commit()?;
-    Ok(())
-}
+use saved::{saved, tags};
 
 fn cached(
     mirror: &crate::mirror::Mirror,
     label: &str,
     cid: i64,
     top: i64,
-) -> Result<Option<(i64, i64)>> {
+) -> Result<Option<(i64, i64, i64)>> {
     let db = mirror.lock()?;
-    let (fresh,last,unread,mentions):(bool,i64,i64,i64)=db.query_row(
+    let (fresh, last, unread, mentions, reactions): (bool, i64, i64, i64, i64) = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sync_state WHERE key=? AND value='1' AND datetime(updated_at)>=datetime('now','-180 seconds')),
-        coalesce(max(top_message_id),0),coalesce(sum(unread_count),0),coalesce(sum(unread_mentions_count),0)
-        FROM topics WHERE account=? AND chat_id=?",params![format!("topics:{label}:{cid}"),label,cid],
-        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-    Ok((fresh && top > 0 && last >= top).then_some((unread, mentions)))
+        coalesce(max(top_message_id),0), coalesce(sum(unread_count),0),
+        coalesce(sum(unread_mentions_count),0), coalesce(sum(unread_reactions_count),0)
+        FROM topics WHERE account=? AND chat_id=?",
+        params![format!("topics:{label}:{cid}"), label, cid],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    Ok((fresh && top > 0 && last >= top).then_some((unread, mentions, reactions)))
 }
 
 fn unavailable(c: &mut Value) {
@@ -74,7 +39,7 @@ pub(super) async fn forum(
     if whole {
         c["raw_dialog_unread_count"] = c["unread_count"].clone();
         if limit.is_none()
-            && let Some((count, mentions)) = cached(
+            && let Some((count, mentions, reactions)) = cached(
                 &app.mirror,
                 &ac.label,
                 cid,
@@ -83,14 +48,14 @@ pub(super) async fn forum(
         {
             c["unread_count"] = json!(count);
             c["unread_mentions_count"] = json!(mentions);
+            c["unread_reactions_count"] = json!(reactions);
             return Ok(false);
         }
     }
     unavailable(c);
+    let started = Instant::now();
     let mut seen = HashSet::new();
-    let mut topics = vec![];
-    let mut total = 0i64;
-    let mut mentions = 0i64;
+    let mut topics: Vec<Value> = vec![];
     let mut offset = (0, 0, 0);
     let mut complete = false;
     let mut accurate = true;
@@ -113,31 +78,36 @@ pub(super) async fn forum(
         for topic in page.topics {
             let fresh = seen.insert(topic.id());
             let e::ForumTopic::Topic(x) = topic else {
+                if !fresh {
+                    topics.retain(|row| row["id"] != topic.id());
+                }
                 continue;
             };
             ensure!(pid(&x.peer) == cid, "PEER_MISMATCH: unexpected forum topic");
-            let top = page
-                .messages
-                .iter()
-                .find(|m| parts(m).is_some_and(|(n, i, _)| n == cid && i == x.top_message));
-            let activity = top.and_then(parts).map(|k| k.2);
-            let date = if page.order_by_create_date {
-                Some(x.date)
-            } else {
-                activity
-            };
-            tail = date.map(|d| (d, x.top_message, x.id));
-            if !fresh || !app.config.allows(cid, Some(x.id)) {
+            if !fresh {
                 continue;
             }
-            accurate &= !x.short;
+            let top = topic_top(&page.messages, cid, x.id, x.top_message);
+            let activity = top.and_then(parts).map(|k| k.2);
+            let date = if page.order_by_create_date {
+                x.date
+            } else {
+                activity.unwrap_or(x.date)
+            };
+            tail = Some((date, x.top_message, x.id));
+            if !app.config.allows(cid, Some(x.id)) {
+                continue;
+            }
+            if x.short {
+                // A short topic lacks reliable read positions and counters.
+                accurate = false;
+                continue;
+            }
             let e::PeerNotifySettings::Settings(s) = x.notify_settings;
             let muted = s
                 .mute_until
                 .map(|d| i64::from(d) > chrono::Utc::now().timestamp())
                 .unwrap_or(c["is_muted"] == true);
-            total += i64::from(x.unread_count);
-            mentions += i64::from(x.unread_mentions_count);
             let mut item = json!({
                 "topic_id":x.id,"id":x.id,"title":record::name(&x.title),
                 "is_closed":x.closed,"is_pinned":x.pinned,"is_hidden":x.hidden,"is_muted":muted,
@@ -149,7 +119,6 @@ pub(super) async fn forum(
             if limit.is_some()
                 && let Some(m) = top
                 && allowed_message(&app.config, c, m)
-                && record::topic_in(m, true) == Some(x.id)
             {
                 let row = message(ac, m, c, &peers);
                 item["last_message"] = json!({"id":row["id"],"date":row["date_utc"],"sender":row["sender"],"out":row["out"],"text":row["text"].as_str().unwrap_or_default().chars().take(200).collect::<String>(),"media":row["media"]["kind"]});
@@ -167,19 +136,38 @@ pub(super) async fn forum(
         offset = next;
     }
     if sync && whole {
-        snapshot(&app.mirror, &ac.label, cid, &topics, complete)?;
+        app.mirror
+            .save_topics(&ac.label, cid, &topics, complete, started)?;
     }
     if complete {
-        c["unread_count"] = json!(total);
-        c["unread_mentions_count"] = json!(mentions);
+        for key in [
+            "unread_count",
+            "unread_mentions_count",
+            "unread_reactions_count",
+        ] {
+            if whole || key != "unread_reactions_count" {
+                c[key] = json!(
+                    topics
+                        .iter()
+                        .filter_map(|row| row[key].as_i64())
+                        .sum::<i64>()
+                );
+            }
+        }
         c.as_object_mut().unwrap().remove("unread_unverified");
     }
-    let partial = (!complete && whole) || limit.is_some_and(|n| topics.len() > n);
+    let partial = !complete || limit.is_some_and(|n| topics.len() > n);
     if let Some(n) = limit {
         topics.truncate(n);
         c["topics"] = Value::Array(topics);
     }
     Ok(partial)
+}
+
+fn topic_top(messages: &[e::Message], cid: i64, topic: i32, mid: i32) -> Option<&e::Message> {
+    messages.iter().find(|m| {
+        m.id() == mid && record::chat_id(m) == Some(cid) && record::topic_in(m, true) == Some(topic)
+    })
 }
 
 async fn decorate(
@@ -232,11 +220,11 @@ async fn decorate(
     Ok(())
 }
 
-pub async fn chats(app: &App, ac: &Account, a: &Value) -> Result<Output> {
-    let max = limit(a, 30, 200);
+pub async fn chats(app: &App, ac: &Account, a: &Value, replayed: usize) -> Result<Output> {
+    let started = Instant::now();
+    let max = crate::accounts::page_size(limit(a, 30, 200), replayed);
     let key = scope("chats", &ac.label, ac.user_id, a);
-    let mut pos = load(&key, a)?;
-    let filters = Filters::new(app, ac, a, true).await?;
+    let mut pos = app.dialog_cursors.load(&key, a)?;
     if !a["chat"].is_null() {
         ensure!(
             a["account"] != "all",
@@ -247,6 +235,25 @@ pub async fn chats(app: &App, ac: &Account, a: &Value) -> Result<Output> {
             "INVALID_CURSOR: expected saved_dialogs"
         );
         let p = session::resolve(app, ac, &a["chat"]).await?;
+        app.charge(&ac.label, "peer_dialogs", Some(id(p)))?;
+        if [
+            "participants",
+            "admins",
+            "banned",
+            "full",
+            "stats",
+            "saved_tags",
+            "saved_dialogs",
+        ]
+        .iter()
+        .any(|k| has(a, k))
+        {
+            app.config.require(id(p), None)?;
+        }
+        if has(a, "saved_tags") || has(a, "saved_dialogs") {
+            ensure!(id(p) == ac.user_id, "INVALID_ARGUMENT: use Saved Messages");
+        }
+        let filters = Filters::new(app, ac, a, true).await?;
         let mut c = card(ac, &ac.client.resolve_peer(p).await?);
         ensure!(c["id"] == id(p), "PEER_MISMATCH: unexpected chat");
         let page = dialogs(ac, std::iter::once(p)).await?;
@@ -277,20 +284,6 @@ pub async fn chats(app: &App, ac: &Account, a: &Value) -> Result<Output> {
         if has(a, "drafts") {
             drafts(app, ac, p, &mut c).await?;
         }
-        if [
-            "participants",
-            "admins",
-            "banned",
-            "full",
-            "stats",
-            "saved_tags",
-            "saved_dialogs",
-        ]
-        .iter()
-        .any(|k| has(a, k))
-        {
-            app.config.require(id(p), None)?;
-        }
         if has(a, "full") {
             people::full(app, ac, p, &mut c).await?;
         }
@@ -298,25 +291,24 @@ pub async fn chats(app: &App, ac: &Account, a: &Value) -> Result<Output> {
             stats(ac, p, &mut c).await?;
         }
         for k in ["participants", "admins", "banned"] {
-            if has(a, k) && members(ac, p, &mut c, k, max.min(100)).await? {
+            if has(a, k) && members(app, ac, p, &mut c, k, max.min(100)).await? {
                 truncated.push(k);
             }
         }
-        if has(a, "saved_tags") || has(a, "saved_dialogs") {
-            ensure!(id(p) == ac.user_id, "INVALID_ARGUMENT: use Saved Messages");
-            if has(a, "saved_tags") {
-                tags(ac, &mut c).await?;
-            }
-            if has(a, "saved_dialogs") && saved(app, ac, &mut c, &mut pos, max.min(100)).await? {
-                cursor = Some(save(key, pos));
-                truncated.push("saved_dialogs");
-            }
+        if has(a, "saved_tags") {
+            app.charge(&ac.label, "peer_dialogs", None)?;
+            tags(ac, &mut c).await?;
+        }
+        if has(a, "saved_dialogs") && saved(app, ac, &mut c, &mut pos, max.min(100)).await? {
+            cursor = Some(app.dialog_cursors.save(key, pos));
+            truncated.push("saved_dialogs");
         }
         if a["sync_to_db"] != false {
-            app.mirror.upsert_chat(&ac.label, &c)?;
+            save_card(app, ac, &c, started)?;
         }
         return Ok(Output::new(c).with_meta(json!({"truncated":!truncated.is_empty(),"truncated_sections":truncated,"next_cursor":cursor})));
     }
+    let filters = Filters::new(app, ac, a, true).await?;
     let folder_id = match a.get("archived") {
         Some(Value::Null) => None,
         Some(Value::Bool(true)) => Some(1),
@@ -337,7 +329,7 @@ pub async fn chats(app: &App, ac: &Account, a: &Value) -> Result<Output> {
             .take(100)
             .map(|(&n, p)| (n, p.clone()))
             .collect();
-        let (ds, msgs, entities, total) = if pos.extras {
+        let (ds, msgs, chats, users, total) = if pos.extras {
             if missing.is_empty() {
                 more = false;
                 break;
@@ -351,7 +343,7 @@ pub async fn chats(app: &App, ac: &Account, a: &Value) -> Result<Output> {
                 .client
                 .invoke(&f::messages::GetPeerDialogs { peers })
                 .await?;
-            (x.dialogs, x.messages, entities(ac, x.chats, x.users), None)
+            (x.dialogs, x.messages, x.chats, x.users, None)
         } else {
             if page > 0 {
                 app.charge(&ac.label, "dialogs", None)?;
@@ -369,18 +361,18 @@ pub async fn chats(app: &App, ac: &Account, a: &Value) -> Result<Output> {
                 })
                 .await?;
             match r {
-                e::messages::Dialogs::Dialogs(x) => {
-                    (x.dialogs, x.messages, entities(ac, x.chats, x.users), None)
-                }
+                e::messages::Dialogs::Dialogs(x) => (x.dialogs, x.messages, x.chats, x.users, None),
                 e::messages::Dialogs::Slice(x) => (
                     x.dialogs,
                     x.messages,
-                    entities(ac, x.chats, x.users),
-                    Some(x.count as usize),
+                    x.chats,
+                    x.users,
+                    Some(pos.page_total(x.count)),
                 ),
                 _ => bail!("DIALOG_STATE_UNAVAILABLE: missing dialogs"),
             }
         };
+        let entities = live_entities(app, ac, chats, users).await?;
         let before = pos.seen;
         let dialogs: Vec<_> = ds
             .into_iter()
@@ -397,9 +389,12 @@ pub async fn chats(app: &App, ac: &Account, a: &Value) -> Result<Output> {
         for (i, d) in dialogs.into_iter().enumerate() {
             let cid = pid(&d.peer);
             if let Some((anchor, _)) = skipping {
-                if anchor == cid {
+                if anchor == cid && d.pinned {
                     skipping = None;
                 }
+                continue;
+            }
+            if pos.extras && !missing.iter().any(|(n, _)| *n == cid) {
                 continue;
             }
             scanned += 1;
@@ -428,14 +423,14 @@ pub async fn chats(app: &App, ac: &Account, a: &Value) -> Result<Output> {
             }
             let mut c = base.clone();
             filters.apply(&mut c, &d);
-            if a["unmuted_only"] == true && c["is_muted"] == true {
+            if !filters.accepts(&c, a, false) {
                 continue;
             }
             decorate(app, ac, a, *p, &mut c, &d, (&msgs, &entities)).await?;
-            if c["unread_unverified"] == true && app.config.allows(cid, None) {
+            if c["unread_unverified"] == true && c["is_forum"] == true {
                 unverified.push(cid);
             }
-            if !filters.accepts(&c, a) || (a["unread_only"] == true && !unread(&c)) {
+            if !filters.accepts(&c, a, true) || (a["unread_only"] == true && !unread(&c)) {
                 continue;
             }
             if rows.len() == max {
@@ -456,7 +451,7 @@ pub async fn chats(app: &App, ac: &Account, a: &Value) -> Result<Output> {
                 );
             }
             if a["sync_to_db"] != false {
-                app.mirror.upsert_chat(&ac.label, &c)?;
+                save_card(app, ac, &c, started)?;
             }
             rows.push(c);
             if rows.len() == max {
@@ -490,7 +485,7 @@ pub async fn chats(app: &App, ac: &Account, a: &Value) -> Result<Output> {
             pos.after = None;
         }
     }
-    let mut meta = page_meta(
+    let mut meta = app.dialog_cursors.page_meta(
         key,
         rows.len(),
         scanned,
@@ -508,6 +503,26 @@ pub async fn chats(app: &App, ac: &Account, a: &Value) -> Result<Output> {
     Ok(Output::new(data).with_meta(meta))
 }
 
+fn save_card(app: &App, ac: &Account, card: &Value, started: Instant) -> Result<()> {
+    let cid = card["id"].as_i64().context("PEER_MISMATCH: missing peer")?;
+    app.mirror.snapshot(&ac.label, started, |tx, changes| {
+        if !changes.contains(&crate::mirror::Change::Chat(cid)) {
+            crate::mirror::Mirror::put_chat(tx, &ac.label, card)?;
+        }
+        Ok(())
+    })
+}
+
+impl Position {
+    fn page_total(&mut self, count: i32) -> usize {
+        // After the pinned prefix Telegram can exclude pins from count.
+        // seen includes those pins throughout this cursor's lifetime.
+        let total = self.total.unwrap_or_default().max(count.max(0) as usize);
+        self.total = Some(total);
+        total
+    }
+}
+
 // A pinned top can be older than every regular dialog. Replay a partial pinned
 // prefix from zero, then use Telegram's peer/date/message offset for regular rows.
 fn advance(pos: &mut Position, p: PeerRef, mid: i32, date: i32, pinned: bool) {
@@ -522,119 +537,118 @@ fn advance(pos: &mut Position, p: PeerRef, mid: i32, date: i32, pinned: bool) {
         pos.after = None;
     }
 }
-async fn saved(
-    app: &App,
-    ac: &Account,
-    c: &mut Value,
-    pos: &mut Position,
-    max: usize,
-) -> Result<bool> {
-    let r = ac
-        .client
-        .invoke(&f::messages::GetSavedDialogs {
-            exclude_pinned: pos.seen > 0 && !pos.pinned,
-            parent_peer: None,
-            offset_date: pos.date,
-            offset_id: pos.id,
-            offset_peer: pos.peer.clone(),
-            limit: 100,
-            hash: 0,
-        })
-        .await?;
-    let (ds, msgs, peers, total) = match r {
-        e::messages::SavedDialogs::Dialogs(x) => {
-            (x.dialogs, x.messages, entities(ac, x.chats, x.users), None)
-        }
-        e::messages::SavedDialogs::Slice(x) => (
-            x.dialogs,
-            x.messages,
-            entities(ac, x.chats, x.users),
-            Some(x.count as usize),
-        ),
-        e::messages::SavedDialogs::NotModified(x) => {
-            ensure!(
-                x.count == 0,
-                "DIALOG_STATE_UNAVAILABLE: missing saved dialogs"
-            );
-            c["saved_dialogs"] = json!([]);
-            return Ok(false);
-        }
-    };
-    let mut rows = vec![];
-    let mut after = pos.after.take();
-    let mut more = false;
-    for d in ds {
-        let e::SavedDialog::Dialog(d) = d else {
-            continue;
-        };
-        let cid = pid(&d.peer);
-        if let Some((anchor, _)) = after {
-            if anchor == cid {
-                after = None;
-            }
-            continue;
-        }
-        if rows.len() == max {
-            if app.config.allows(cid, None) {
-                more = true;
-                break;
-            }
-            continue;
-        }
-        let (p, base) = peers
-            .get(&cid)
-            .context("DIALOG_STATE_UNAVAILABLE: missing saved peer")?;
-        let date = msgs
-            .iter()
-            .filter_map(parts)
-            .find(|&(n, m, _)| n == ac.user_id && m == d.top_message)
-            .map_or(0, |t| t.2);
-        advance(pos, *p, d.top_message, date, d.pinned);
-        if app.config.allows(cid, None) {
-            rows.push(json!({"peer_id":cid,"title":base["title"],"top_message":d.top_message,"pinned":d.pinned}));
-        }
-    }
-    ensure!(after.is_none(), "INVALID_CURSOR: saved dialogs changed");
-    if !more && pos.pinned {
-        pos.pinned = false;
-        pos.after = None;
-    }
-    c["saved_dialogs"] = Value::Array(rows);
-    Ok(more || (!app.config.restricted() && total.is_some_and(|t| pos.seen < t)))
-}
 async fn drafts(app: &App, ac: &Account, p: PeerRef, c: &mut Value) -> Result<()> {
     let out = crate::compose::draft(app, ac, &json!({"action":"list","chat":id(p)})).await?;
     c["drafts"] = out.data["drafts"].clone();
     Ok(())
 }
-async fn members(ac: &Account, p: PeerRef, c: &mut Value, key: &str, max: usize) -> Result<bool> {
-    ensure!(
-        id(p) < 0,
-        "INVALID_ARGUMENT: participants require a group or channel"
-    );
-    let mut it = ac.client.iter_participants(p);
-    if key == "admins" {
-        it = it.filter(e::ChannelParticipantsFilter::ChannelParticipantsAdmins)
+// The high-level iterator assumes each participant is a user. A ban can
+// target a channel, whose peer is returned in chats instead of users.
+fn participant_id(p: e::ChannelParticipant, key: &str) -> Option<i64> {
+    use e::ChannelParticipant as P;
+    match p {
+        P::Banned(p) if key == "banned" => Some(pid(&p.peer)),
+        P::Admin(p) if key != "banned" => Some(p.user_id),
+        P::Creator(p) if key != "banned" => Some(p.user_id),
+        P::Participant(p) if key == "participants" => Some(p.user_id),
+        P::ParticipantSelf(p) if key == "participants" => Some(p.user_id),
+        _ => None,
     }
-    if key == "banned" {
-        ensure!(
-            c["type"] != "group",
-            "INVALID_ARGUMENT: banned list requires a supergroup or channel"
-        );
-        it = it.filter(t::ChannelParticipantsKicked { q: String::new() }.into());
-    }
-    let mut rows = vec![];
-    while rows.len() <= max {
-        let Some(x) = it.next().await? else { break };
-        if key == "admins" && !matches!(x.role, Role::Creator(_) | Role::Admin(_)) {
-            continue;
+}
+
+async fn members(
+    app: &App,
+    ac: &Account,
+    p: PeerRef,
+    c: &mut Value,
+    key: &str,
+    max: usize,
+) -> Result<bool> {
+    let (ids, peers, partial): (Vec<_>, _, _) = match p.id.kind() {
+        PeerKind::User => bail!("INVALID_ARGUMENT: participants require a group or channel"),
+        PeerKind::Chat => {
+            ensure!(
+                key != "banned",
+                "INVALID_ARGUMENT: banned list requires a supergroup or channel"
+            );
+            let chat_id = p.id.bare_id_unchecked();
+            let e::messages::ChatFull::Full(page) = ac
+                .client
+                .invoke(&f::messages::GetFullChat { chat_id })
+                .await?;
+            let e::ChatFull::Full(group) = page.full_chat else {
+                bail!("PEER_MISMATCH: expected a basic group");
+            };
+            ensure!(group.id == chat_id, "PEER_MISMATCH: unexpected group");
+            let e::ChatParticipants::Participants(list) = group.participants else {
+                bail!("DIALOG_STATE_UNAVAILABLE: group participants unavailable");
+            };
+            ensure!(
+                list.chat_id == chat_id,
+                "PEER_MISMATCH: unexpected group participants"
+            );
+            let ids = list
+                .participants
+                .into_iter()
+                .filter(|x| {
+                    key != "admins"
+                        || matches!(
+                            x,
+                            e::ChatParticipant::Creator(_) | e::ChatParticipant::Admin(_)
+                        )
+                })
+                .map(|x| x.user_id())
+                .collect();
+            (
+                ids,
+                live_entities(app, ac, page.chats, page.users).await?,
+                false,
+            )
         }
-        let mut row = card(ac, &Peer::User(x.user));
+        PeerKind::Channel => {
+            let filter = match key {
+                "admins" => e::ChannelParticipantsFilter::ChannelParticipantsAdmins,
+                "banned" => t::ChannelParticipantsKicked { q: String::new() }.into(),
+                _ => e::ChannelParticipantsFilter::ChannelParticipantsRecent,
+            };
+            let result = ac
+                .client
+                .invoke(&f::channels::GetParticipants {
+                    channel: p.into(),
+                    filter,
+                    offset: 0,
+                    limit: (max + 1) as i32,
+                    hash: 0,
+                })
+                .await?;
+            match result {
+                e::channels::ChannelParticipants::NotModified => (vec![], Entities::new(), false),
+                e::channels::ChannelParticipants::Participants(page) => {
+                    let partial = page.count.max(0) as usize > page.participants.len();
+                    let ids = page
+                        .participants
+                        .into_iter()
+                        .filter_map(|x| participant_id(x, key))
+                        .collect();
+                    (
+                        ids,
+                        live_entities(app, ac, page.chats, page.users).await?,
+                        partial,
+                    )
+                }
+            }
+        }
+    };
+    let more = partial || ids.len() > max;
+    let mut rows = vec![];
+    for id in ids.into_iter().take(max) {
+        let (_, card) = peers
+            .get(&id)
+            .context("DIALOG_STATE_UNAVAILABLE: missing participant")?;
+        let mut row = card.clone();
         row["name"] = row["title"].clone();
         rows.push(row);
     }
-    let more = rows.len() > max;
-    rows.truncate(max);
     c[key] = Value::Array(rows);
     Ok(more)
 }
@@ -667,28 +681,42 @@ async fn stats(ac: &Account, p: PeerRef, c: &mut Value) -> Result<()> {
     };
     Ok(())
 }
-async fn tags(ac: &Account, c: &mut Value) -> Result<()> {
-    let tags = match ac
-        .client
-        .invoke(&f::messages::GetSavedReactionTags {
-            peer: None,
-            hash: 0,
-        })
-        .await?
-    {
-        e::messages::SavedReactionTags::NotModified => vec![],
-        e::messages::SavedReactionTags::Tags(x) => x.tags,
-    };
-    c["saved_tags"]=Value::Array(tags.into_iter().map(|e::SavedReactionTag::Tag(x)|{
- let reaction=match x.reaction{e::Reaction::Emoji(x)=>x.emoticon,e::Reaction::CustomEmoji(x)=>format!("custom:{}",x.document_id),e::Reaction::Paid=>"paid".into(),_=>"unknown".into()};
- json!({"reaction":reaction,"title":x.title.map(|v|record::name(&v)),"count":x.count})
- }).collect());
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use grammers_client::tl::{Deserializable, Serializable};
+    #[test]
+    fn forum_activity_must_match_chat_and_topic() {
+        let mut m = crate::record::tests::fixture(t::PeerChannel { channel_id: 81 }.into(), 12);
+        let mut reply = t::MessageReplyHeader::from_bytes(&0u32.to_bytes()).unwrap();
+        reply.forum_topic = true;
+        reply.reply_to_msg_id = Some(7);
+        m.reply_to = Some(reply.into());
+        let messages = [m.into()];
+        assert!(topic_top(&messages, -1000000000081, 7, 12).is_some());
+        assert!(topic_top(&messages, -1000000000082, 7, 12).is_none());
+        assert!(topic_top(&messages, -1000000000081, 8, 12).is_none());
+        assert!(topic_top(&messages, -1000000000081, 7, 13).is_none());
+    }
+
+    #[test]
+    fn ban_can_target_a_channel_instead_of_a_user() {
+        let p = t::ChannelParticipantBanned {
+            peer: t::PeerChannel { channel_id: 81 }.into(),
+            left: true,
+            kicked_by: 3,
+            date: 42,
+            rank: None,
+            banned_rights: t::ChatBannedRights::from_bytes(&0i64.to_bytes())
+                .unwrap()
+                .into(),
+        };
+        assert_eq!(
+            participant_id(p.clone().into(), "banned"),
+            Some(-1000000000081)
+        );
+        assert_eq!(participant_id(p.into(), "admins"), None);
+    }
     #[test]
     fn pinned_prefix_does_not_set_regular_offset() {
         let p = PeerId::user(5).unwrap().to_ambient_ref();
@@ -705,21 +733,21 @@ mod tests {
     fn only_complete_current_snapshot_can_supply_totals() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = crate::mirror::Mirror::open(dir.path())?;
-        let row = json!({"id":1,"unread_count":7,"unread_mentions_count":2,"top_message_id":66});
-        snapshot(&db, "a", -8, &[row], true)?;
-        assert_eq!(cached(&db, "a", -8, 66)?, Some((7, 2)));
+        let row = json!({"id":1,"unread_count":7,"unread_mentions_count":2,"unread_reactions_count":4,"top_message_id":66});
+        db.save_topics("a", -8, &[row], true, Instant::now())?;
+        assert_eq!(cached(&db, "a", -8, 66)?, Some((7, 2, 4)));
         assert_eq!(cached(&db, "b", -8, 66)?, None);
         assert_eq!(cached(&db, "a", -8, 67)?, None);
-        snapshot(&db, "a", -8, &[], false)?;
+        db.save_topics("a", -8, &[], false, Instant::now())?;
         assert_eq!(cached(&db, "a", -8, 66)?, None);
-        snapshot(
-            &db,
+        db.save_topics(
             "a",
             -8,
             &[json!({"id":99,"unread_count":1,"top_message_id":77})],
             true,
+            Instant::now(),
         )?;
-        assert_eq!(cached(&db, "a", -8, 77)?, Some((1, 0)));
+        assert_eq!(cached(&db, "a", -8, 77)?, Some((1, 0, 0)));
         Ok(())
     }
 }

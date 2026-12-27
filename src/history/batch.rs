@@ -8,12 +8,11 @@ const TIME_RESERVE: Duration = Duration::from_secs(2);
 fn lookup(map: &Value, account: &str, raw: &str) -> Option<Value> {
     let plain = raw.trim_start_matches('@');
     let at = format!("@{plain}");
-    for key in [raw, plain, &at] {
-        if let Some(value) = map.get(key).or_else(|| map.get(format!("{account}:{key}"))) {
-            return Some(value.clone());
-        }
-    }
-    None
+    let keys = [raw, plain, &at];
+    keys.iter()
+        .find_map(|key| map.get(format!("{account}:{key}")))
+        .or_else(|| keys.iter().find_map(|key| map.get(*key)))
+        .cloned()
 }
 
 pub(super) async fn apply_after(reader: &mut Reader<'_>, p: PeerRef, w: &mut Window) -> Result<()> {
@@ -24,7 +23,9 @@ pub(super) async fn apply_after(reader: &mut Reader<'_>, p: PeerRef, w: &mut Win
         reader.charge("peer_dialogs")?;
         let peer = reader.account.client.resolve_peer(p).await?;
         ensure!(peer.id() == p.id, "PEER_NOT_FOUND: invalid chat");
-        bound = peer.username().and_then(|u| lookup(map, account, u));
+        bound = record::peer(&peer)["username"]
+            .as_str()
+            .and_then(|u| lookup(map, account, u));
         reader.remember(peer);
     }
     if let Some(value) = bound {
@@ -78,6 +79,10 @@ fn target(
         if let Some((prefix, tail)) = s.split_once(':')
             && known.iter().any(|label| label == prefix)
         {
+            ensure!(
+                entry.get("account").is_none() || account == prefix,
+                "INVALID_ARGUMENT: conflicting accounts for chat target"
+            );
             account = prefix.to_owned();
             s = tail.trim();
         }
@@ -108,7 +113,7 @@ fn target(
     Ok((raw, account, input))
 }
 
-pub(super) async fn run(app: &App, default: &Account, args: &Value) -> Result<Output> {
+pub(super) async fn run(app: &App, default: &str, args: &Value) -> Result<Output> {
     let start = Instant::now();
     let budget = Duration::from_secs(app.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as u64);
     let entries = if let Some(chats) = args["chats"].as_array() {
@@ -121,7 +126,7 @@ pub(super) async fn run(app: &App, default: &Account, args: &Value) -> Result<Ou
             .map(|k| json!(k))
             .collect()
     };
-    let mut meta = json!({});
+    let mut meta = json!({"account":default});
     let mut truncated = entries.len() > MAX_CHATS;
     if truncated {
         meta["capped_from"] = json!(entries.len());
@@ -130,7 +135,6 @@ pub(super) async fn run(app: &App, default: &Account, args: &Value) -> Result<Ou
     let mut errors = Vec::new();
     let mut scanned = 0;
     let mut total = 0;
-    let mut prepaid = true;
     for (index, entry) in entries.iter().take(MAX_CHATS).enumerate() {
         if !chats.is_empty() && budget.saturating_sub(start.elapsed()) < TIME_RESERVE {
             truncated = true;
@@ -138,22 +142,17 @@ pub(super) async fn run(app: &App, default: &Account, args: &Value) -> Result<Ou
             meta["skipped_timeout"] = json!(&entries[index..entries.len().min(MAX_CHATS)]);
             break;
         }
-        let (raw, label, mut input) = target(entry, &default.label, &app.config.labels, args)?;
+        let (raw, label, mut input) = target(entry, default, &app.config.labels, args)?;
         if args["chats"].is_null() {
             input["after_id"] = args["after_map"][entry.as_str().unwrap()].clone();
         }
-        let result = match app.account(&label) {
-            Ok(ac) => {
-                single(
-                    app,
-                    ac,
-                    &input,
-                    label == default.label && std::mem::take(&mut prepaid),
-                )
+        let result = async {
+            let ac = app.account(&label)?;
+            single(app, &ac, &input)
                 .await
-            }
-            Err(err) => Err(err),
-        };
+                .inspect_err(|e| app.rpc_error(&ac, e))
+        }
+        .await;
         match result {
             Ok((mut out, title)) => {
                 let count = out.meta["returned"].as_u64().unwrap_or_default();
@@ -181,7 +180,6 @@ pub(super) async fn run(app: &App, default: &Account, args: &Value) -> Result<Ou
                 scanned += out.meta["scanned"].as_u64().unwrap_or_default();
             }
             Err(err) => {
-                app.limits.observe(&label, &err);
                 let mut detail = crate::failure(&err)["error"].take();
                 if !detail["retry_after_sec"].is_null()
                     || matches!(detail["code"].as_str(), Some("RATE_LIMITED" | "FLOOD_WAIT"))
@@ -222,5 +220,18 @@ mod tests {
         assert_eq!(input["after_id"], 20);
         assert_eq!(input["topic_id"], 5);
         assert!(target(&json!({"chat":1,"topic":2}), "default", &known, &args).is_err());
+        assert!(
+            target(
+                &json!({"chat":"work:alice","account":"personal"}),
+                "default",
+                &known,
+                &args
+            )
+            .is_err()
+        );
+        assert_eq!(
+            lookup(&json!({"alice":1,"work:@alice":2}), "work", "alice"),
+            Some(json!(2))
+        );
     }
 }

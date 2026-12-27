@@ -171,6 +171,50 @@ async fn enforce_host_origin_and_preflight_before_dispatch() -> Result<()> {
 }
 
 #[tokio::test]
+async fn shutdown_interrupts_an_incomplete_authenticated_post() -> Result<()> {
+    let (_dir, server) = fixture(&[]).await?;
+    let stop = CancellationToken::new();
+    let router = http::router(server, stop.clone())?;
+    let stream = futures::stream::pending::<std::io::Result<Vec<u8>>>();
+    let req = request("POST")
+        .header(header::HOST, HOST)
+        .header(header::AUTHORIZATION, BEARER)
+        .body(Body::from_stream(stream))?;
+    let mut response = std::pin::pin!(router.oneshot(req));
+    assert!(futures::poll!(&mut response).is_pending());
+    stop.cancel();
+    let response = timeout(DEADLINE, response).await??;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_accepts_an_omitted_default_port_but_checks_authority() -> Result<()> {
+    let (_dir, server) = fixture(&[]).await?;
+    let router = http::router(server, CancellationToken::new())?;
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        let req = request("POST")
+            .header(header::HOST, host)
+            .header(header::ORIGIN, format!("http://{host}"))
+            .header(header::AUTHORIZATION, BEARER);
+        assert_eq!(
+            send(&router, req, body.clone()).await.status(),
+            StatusCode::OK
+        );
+    }
+    let conflicting = request("POST")
+        .uri("http://different.example/mcp")
+        .header(header::HOST, HOST)
+        .header(header::AUTHORIZATION, BEARER);
+    assert_eq!(
+        send(&router, conflicting, body).await.status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn stateless_calls_apply_the_advertised_prefix_and_policy() -> Result<()> {
     let (_dir, server) = fixture(&[
         ("TG_TOOL_PREFIX", "tg_"),
@@ -372,6 +416,38 @@ async fn stdio_limits_subscriptions_and_stops_with_a_listener() -> Result<()> {
 }
 
 #[tokio::test]
+async fn proxy_accepts_an_inline_subscription_without_a_discovery_request() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port().to_string();
+    let (_dir, server) = fixture(&[("MCP_PORT", &port)]).await?;
+    let stop = CancellationToken::new();
+    let router = http::router(server.clone(), stop.child_token())?;
+    let shutdown = stop.clone();
+    let http = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+    });
+    let (mut io, bridge) = start_proxy(&server);
+    let request = json!({"jsonrpc":"2.0","id":"sub","method":"subscriptions/listen","params":{
+        "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                 "io.modelcontextprotocol/clientCapabilities":{}},
+        "notifications":{"resourceSubscriptions":[INBOX]}
+    }});
+    io.write_all(format!("{request}\n").as_bytes()).await?;
+    let mut line = String::new();
+    timeout(DEADLINE, BufReader::new(&mut io).read_line(&mut line)).await??;
+    let ack: Value = serde_json::from_str(&line)?;
+    assert_eq!(ack["method"], "notifications/subscriptions/acknowledged");
+    drop(io);
+    timeout(DEADLINE, bridge).await???;
+    stop.cancel();
+    timeout(DEADLINE, http).await???;
+    Ok(())
+}
+
+#[tokio::test]
 async fn stdio_proxy_round_trips_both_protocol_lifecycles_and_cancels() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port().to_string();
@@ -429,6 +505,11 @@ async fn stdio_proxy_round_trips_both_protocol_lifecycles_and_cancels() -> Resul
                     .build();
                 let mut subscription = client.listen(filter.clone()).await?;
                 assert_eq!(subscription.acknowledged(), &filter);
+                server.app.inbox_changed();
+                let notification = subscription.next().await?;
+                assert!(
+                    matches!(notification, Some(ServerNotification::ResourceUpdatedNotification(r)) if r.params.uri == INBOX)
+                );
                 server
                     .app
                     .events

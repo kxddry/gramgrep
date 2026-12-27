@@ -31,7 +31,16 @@ fn allowed(rule: &str, host: &str, port: u16) -> bool {
             && host != "localhost"
             && host.ends_with(&format!(".{suffix}"));
     }
-    let name = name.trim_start_matches('[').trim_end_matches(']');
+    let name = if name.starts_with('[') || name.ends_with(']') {
+        let Some(ip) = name.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return false;
+        };
+        return ip
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|v| v.to_string() == host);
+    } else {
+        name
+    };
     name == host
         || name
             .parse::<IpAddr>()
@@ -76,10 +85,24 @@ fn parse(raw: &str) -> Result<Url> {
         .next()
         .context(INVALID)?;
     ensure!(
-        !authority.is_empty() && !authority.contains(['@', '%']),
+        !authority.is_empty() && !authority.contains(['@', '%']) && !authority.ends_with(':'),
         "{INVALID}"
     );
     let url = Url::parse(raw).map_err(|_| anyhow::anyhow!(INVALID))?;
+    if let Some(Host::Domain(domain)) = url.host() {
+        ensure!(
+            domain.len() <= 253
+                && domain.split('.').all(|label| {
+                    (1..=63).contains(&label.len())
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }),
+            "{INVALID}"
+        );
+    }
     ensure!(
         matches!(url.scheme(), "http" | "https")
             && url.host().is_some()
@@ -118,6 +141,7 @@ pub async fn client(cfg: &Config, raw: &str) -> Result<(reqwest::Client, Url)> {
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .timeout(timeout);
     if literal.is_none() {
         let addrs: Vec<SocketAddr> =
@@ -155,6 +179,9 @@ mod tests {
         assert!(!allowed("*.example.org", "example.org", 443));
         assert!(!allowed("*.example.org:8443", "a.example.org", 443));
         assert!(allowed("[::1]:80", "::1", 80));
+        assert!(!allowed("[::1]:80", "::1", 443));
+        assert!(!allowed("[localhost]", "localhost", 443));
+        assert!(!allowed("127.0.0.1]", "127.0.0.1", 443));
         for ip in [
             "127.0.0.1",
             "::ffff:10.0.0.1",
@@ -175,6 +202,9 @@ mod tests {
             "https://[::1%25a]/",
             "https://x\ny/",
             "https://@x/",
+            "https://example.org:/",
+            "https://a..example.org/",
+            "https://.example.org/",
         ] {
             assert!(parse(url).is_err())
         }

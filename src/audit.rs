@@ -1,8 +1,9 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs::{File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use crate::{App, Config};
@@ -12,13 +13,38 @@ use uuid::Uuid;
 
 tokio::task_local! {
     static DISPATCHES: RefCell<Vec<Value>>;
+    static DISPATCH_STAGE: Cell<Stage>;
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Preparing,
+    Sending,
+    Changing,
+}
+
+// An RPC may already have reached Telegram when its future is cancelled.
+// Resolving a peer or staging file bytes cannot have delivered the message.
+pub(crate) async fn with_deadline<T>(
+    budget: Duration,
+    call: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    DISPATCH_STAGE.scope(Cell::new(Stage::Preparing), async {
+        tokio::time::timeout(budget, call).await.with_context(|| {
+            match DISPATCH_STAGE.with(Cell::get) {
+                Stage::Sending => "SEND_UNCONFIRMED: delivery timed out, check Telegram before retrying",
+                Stage::Changing => "TIMEOUT: operation may have completed, inspect current state before retrying",
+                Stage::Preparing => "TIMEOUT: request deadline exceeded",
+            }
+        })?
+    }).await
 }
 
 fn destination(cfg: &Config) -> Result<PathBuf> {
-    let Some(custom) = cfg.get("TG_AUDIT_LOG_PATH") else {
-        return Ok(cfg.data_dir.join("audit.jsonl"));
-    };
-    let path = Path::new(custom);
+    let path = cfg
+        .get("TG_AUDIT_LOG_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cfg.data_dir.join("audit.jsonl"));
     let parent = path
         .parent()
         .context("missing audit directory")?
@@ -30,12 +56,14 @@ fn destination(cfg: &Config) -> Result<PathBuf> {
     let profile = Path::new(cfg.get("TG_ENV_FILE").context("missing profile")?);
     let profile = if profile.try_exists()? {
         profile.canonicalize()?
-    } else {
+    } else if profile.parent().is_some_and(Path::exists) {
         profile
             .parent()
             .context("missing profile directory")?
             .canonicalize()?
             .join(profile.file_name().context("missing profile filename")?)
+    } else {
+        profile.to_path_buf()
     };
     let filename = name.to_string_lossy().to_ascii_lowercase();
     ensure!(
@@ -93,17 +121,42 @@ fn append(cfg: &Config, event: &mut Value, ok: Option<bool>) -> Result<()> {
 }
 
 impl App {
-    pub fn audit(&self, tool: &str, account: &str, chat_id: i64, action: &str) -> Result<()> {
+    pub(crate) fn begin_audit(
+        &self,
+        tool: &str,
+        account: &str,
+        chat_id: i64,
+        action: &str,
+    ) -> Result<Value> {
         let mut event = json!({"id":Uuid::new_v4(),"tool":tool,"account":account,"chat_id":chat_id,"action":action});
-        let webhook = tool == "watch" && !matches!(action, "create" | "delete");
-        let outcome = webhook
-            .then(|| action.ends_with("_ok"))
-            .filter(|_| action.ends_with("_ok") || action.ends_with("_failed"));
-        append(&self.config, &mut event, outcome)?;
-        if !webhook {
-            let _ = DISPATCHES.try_with(|list| list.borrow_mut().push(event));
-        }
+        append(&self.config, &mut event, None)?;
+        let stage = match (tool, action) {
+            ("send", "upload") => Stage::Preparing,
+            ("send" | "forward", _) | ("message_action", "forward" | "click_button") => {
+                Stage::Sending
+            }
+            _ => Stage::Changing,
+        };
+        let _ = DISPATCH_STAGE.try_with(|current| current.set(stage));
+        Ok(event)
+    }
+
+    pub(crate) fn audit(
+        &self,
+        tool: &str,
+        account: &str,
+        chat_id: i64,
+        action: &str,
+    ) -> Result<()> {
+        let event = self.begin_audit(tool, account, chat_id, action)?;
+        let _ = DISPATCHES.try_with(|list| list.borrow_mut().push(event));
         Ok(())
+    }
+
+    pub(crate) fn audit_outcome(&self, mut event: Value, ok: bool) {
+        if let Err(e) = append(&self.config, &mut event, Some(ok)) {
+            tracing::error!(error=%e,"Failed to append audit outcome");
+        }
     }
 
     /// The initial durable row survives cancellation. A second row describes the
@@ -112,10 +165,8 @@ impl App {
         DISPATCHES
             .scope(RefCell::default(), async {
                 let result = call.await;
-                for mut event in DISPATCHES.with(RefCell::take) {
-                    if let Err(e) = append(&self.config, &mut event, Some(result.is_ok())) {
-                        tracing::error!(error=%e,"Failed to append audit outcome");
-                    }
+                for event in DISPATCHES.with(RefCell::take) {
+                    self.audit_outcome(event, result.is_ok());
                 }
                 result
             })
@@ -127,6 +178,34 @@ impl App {
 mod tests {
     use super::*;
     use std::{collections::BTreeMap, fs};
+    #[tokio::test]
+    async fn deadline_distinguishes_preparation_from_delivery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = App::start(
+            Config::from_values(Default::default(), &dir.path().join("test.env"))?,
+            true,
+        )
+        .await?;
+        for (action, code) in [
+            (None, "TIMEOUT"),
+            (Some("upload"), "TIMEOUT"),
+            (Some("send_message"), "SEND_UNCONFIRMED"),
+        ] {
+            let err = with_deadline(
+                Duration::from_millis(5),
+                app.audited(async {
+                    if let Some(action) = action {
+                        app.audit("send", "a", 7, action)?;
+                    }
+                    std::future::pending::<Result<()>>().await
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(crate::failure(&err)["error"]["code"], code);
+        }
+        Ok(())
+    }
     #[tokio::test]
     async fn dispatch_and_outcome_are_correlated_and_fail_closed() -> Result<()> {
         let dir = tempfile::tempdir()?;

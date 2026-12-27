@@ -30,6 +30,7 @@ impl Pass<'_> {
 
     async fn forum(&self, t: &Target, left: &mut usize) -> Result<()> {
         let cid = t.cid;
+        let scan_started = Started::now();
         let mut topics = Vec::new();
         let mut seen = HashSet::new();
         let mut complete = false;
@@ -55,7 +56,9 @@ impl Pass<'_> {
             let before = seen.len();
             let mut next = None;
             for topic in page.topics {
-                let fresh = seen.insert(topic.id());
+                if !seen.insert(topic.id()) {
+                    continue;
+                }
                 let e::ForumTopic::Topic(x) = topic else {
                     continue;
                 };
@@ -63,10 +66,11 @@ impl Pass<'_> {
                     record::signed(&x.peer) == cid,
                     "PEER_MISMATCH: unexpected forum topic"
                 );
-                let top = page
-                    .messages
-                    .iter()
-                    .find(|m| m.id() == x.top_message && record::chat_id(m) == Some(cid));
+                let top = page.messages.iter().find(|m| {
+                    m.id() == x.top_message
+                        && record::chat_id(m) == Some(cid)
+                        && record::topic_in(m, true) == Some(x.id)
+                });
                 let activity = top.and_then(date);
                 let anchor = if page.order_by_create_date {
                     Some(x.date)
@@ -74,10 +78,13 @@ impl Pass<'_> {
                     activity
                 };
                 next = anchor.map(|date| (date, x.top_message, x.id));
-                if !fresh || !self.app.config.allows(cid, Some(x.id)) {
+                if !self.app.config.allows(cid, Some(x.id)) {
                     continue;
                 }
-                accurate &= !x.short;
+                if x.short {
+                    accurate = false;
+                    continue;
+                }
                 let muted = mute_until(&x.notify_settings).unwrap_or(t.chat["is_muted"] == true);
                 topics.push(json!({"id":x.id,"title":record::name(&x.title),"is_pinned":x.pinned,"is_closed":x.closed,
                     "is_hidden":x.hidden,"is_muted":muted,"top_message_id":x.top_message,"unread_count":x.unread_count,
@@ -103,14 +110,10 @@ impl Pass<'_> {
             };
             offset = cursor;
         }
-        self.store(move|sink|{
-            dialogs::topic_snapshot(&sink.mirror,&sink.label,cid,&topics,complete)?;
-            if complete {
-                sink.mirror.lock()?.execute("UPDATE chats SET (unread_count,unread_mentions_count,unread_reactions_count)=(
-                    SELECT coalesce(sum(unread_count),0),coalesce(sum(unread_mentions_count),0),coalesce(sum(unread_reactions_count),0)
-                    FROM topics WHERE account=?1 AND chat_id=?2) WHERE account=?1 AND chat_id=?2",params![sink.label,cid])?;
-            }
-            Ok(())
-        }).await
+        self.store(move |sink| {
+            sink.mirror
+                .save_topics(&sink.label, cid, &topics, complete, scan_started)
+        })
+        .await
     }
 }

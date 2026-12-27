@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use tdotme::{Config, session};
+use tdotme::{Config, session, transport};
 use tempfile::NamedTempFile;
 
 use super::{
@@ -182,6 +182,7 @@ fn prompt(text: &str) -> Result<String> {
 }
 
 fn credentials(content: &mut String, cfg: &Config, label: &str) -> Result<()> {
+    let id_key = format!("TELEGRAM_API_ID_{}", label.to_ascii_uppercase());
     if cfg.api_id(label).is_err() || cfg.api_hash(label).is_err() {
         eprintln!(
             "Create an application at https://my.telegram.org/apps and enter its credentials."
@@ -193,7 +194,13 @@ fn credentials(content: &mut String, cfg: &Config, label: &str) -> Result<()> {
             id.parse::<i32>().is_ok_and(|id| id > 0),
             "expected a positive API ID"
         );
-        append(content, "TELEGRAM_API_ID", &id);
+        // An invalid per-account override shadows the shared API ID.
+        let key = if label != "default" && cfg.get(&id_key).is_some() {
+            &id_key
+        } else {
+            "TELEGRAM_API_ID"
+        };
+        append(content, key, &id);
     }
     if cfg.api_hash(label).is_err() {
         let hash = rpassword::prompt_password("API hash (hidden): ")?;
@@ -218,21 +225,14 @@ pub(super) async fn auth(file: &Path, login: Login) -> Result<()> {
     private_dir(file.parent().context("missing profile directory")?)?;
     let before = current(file)?;
     let mut contents = before.clone().unwrap_or_else(template);
-    let cfg = if before.is_some() {
-        Config::profile(file)?
-    } else {
-        Config::from_values(Default::default(), file)?
-    };
+    let cfg = Config::from_profile_str(&contents, file)?;
     let label = login.account.as_deref().unwrap_or(&cfg.default_account);
     eprintln!("Signing in to '{label}' using {}.", file.display());
     add_account(&mut contents, &cfg, label)?;
     credentials(&mut contents, &cfg, label)?;
     // Keep newly entered credentials in memory until login completes. Ctrl+C
     // during a QR or password prompt must not leave a partial profile on disk.
-    let values = dotenvy::from_read_iter(contents.as_bytes())
-        .collect::<Result<_, _>>()
-        .map_err(|_| anyhow::anyhow!("could not parse the updated profile"))?;
-    let candidate = Config::from_values(values, file)?;
+    let candidate = Config::from_profile_str(&contents, file)?;
     ensure!(
         candidate.labels.iter().any(|s| s == label),
         "account missing from the new profile"
@@ -260,10 +260,7 @@ pub(super) async fn auth(file: &Path, login: Login) -> Result<()> {
 // process variables must not redirect a bearer token to a different port.
 pub(super) fn proxy_config(file: &Path) -> Result<Config> {
     let cfg = Config::profile(file)?;
-    ensure!(
-        cfg.get(TOKEN).is_some(),
-        "proxy requires {TOKEN} in the profile"
-    );
+    transport::validate_http_token(&cfg)?;
     ensure!(
         cfg.get("MCP_HOST")
             .is_none_or(|host| matches!(host, "127.0.0.1" | "::1" | "[::1]")
@@ -408,6 +405,7 @@ mod tests {
             "MCP_HOST=127.0.0.1",
             "MCP_HOST=10.0.0.1\nTELEGRAM_MCP_HTTP_TOKEN=test",
             "MCP_PORT=65536\nTELEGRAM_MCP_HTTP_TOKEN=test",
+            "TELEGRAM_MCP_HTTP_TOKEN=bad,token",
         ] {
             fs::write(&file, bad)?;
             assert!(proxy_config(&file).is_err());

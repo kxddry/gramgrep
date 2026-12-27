@@ -1,5 +1,9 @@
 //! Mutations on existing Telegram messages, dialogs and folders.
-use crate::{Account, App, Output, record, session};
+use crate::{
+    Account, App, Output,
+    mirror::{Change, Mirror},
+    record, session,
+};
 use anyhow::{Context, Result, bail, ensure};
 use grammers_client::{
     InvocationError,
@@ -13,6 +17,7 @@ use grammers_client::{
 use serde_json::{Value, json};
 
 mod buttons;
+pub(crate) mod delivery;
 mod folders;
 mod membership;
 mod messages;
@@ -30,7 +35,7 @@ impl std::fmt::Display for Detail {
     }
 }
 
-fn with_detail(error: anyhow::Error, detail: Value) -> anyhow::Error {
+pub(crate) fn with_detail(error: anyhow::Error, detail: Value) -> anyhow::Error {
     let message = error.to_string();
     error.context(Detail(detail, message))
 }
@@ -72,7 +77,7 @@ fn id(value: &Value) -> Result<i32> {
         .context("INVALID_ARGUMENT: expected a positive 32-bit ID")
 }
 
-fn optional_id(value: &Value) -> Result<Option<i32>> {
+pub(crate) fn optional_id(value: &Value) -> Result<Option<i32>> {
     (!value.is_null()).then(|| id(value)).transpose()
 }
 
@@ -82,15 +87,36 @@ fn grant(app: &App, tool: &str) -> Result<()> {
 }
 
 #[derive(Clone, Copy)]
-struct Target {
-    peer: PeerRef,
-    cid: i64,
-    topic: Option<i32>,
+pub(crate) struct Target {
+    pub(crate) peer: PeerRef,
+    pub(crate) cid: i64,
+    pub(crate) topic: Option<i32>,
     topic_top: Option<i32>,
 }
 
 impl Target {
-    async fn resolve(
+    #[cfg(test)]
+    pub(crate) fn offline(id: PeerId, topic: Option<i32>) -> Self {
+        Self {
+            peer: id.to_ambient_ref(),
+            cid: id.bot_api_dialog_id_unchecked(),
+            topic,
+            topic_top: None,
+        }
+    }
+
+    /// Honor the thread of an already verified message even when the caller
+    /// supplied only its ID. A reply can outlive the message it references.
+    pub(crate) fn message_topic(self, msg: &grammers_client::message::Message) -> Option<i32> {
+        self.topic.or_else(|| {
+            let forum = msg
+                .peer()
+                .is_some_and(|p| record::peer(p)["is_forum"] == true);
+            record::topic_in(&msg.raw, forum)
+        })
+    }
+
+    pub(crate) async fn resolve(
         app: &App,
         account: &Account,
         chat: &Value,
@@ -98,7 +124,10 @@ impl Target {
     ) -> Result<Self> {
         ensure!(!chat.is_null(), "INVALID_ARGUMENT: chat required");
         let peer = session::resolve(app, account, chat).await?;
-        let cid = peer.id.bot_api_dialog_id().unwrap_or(account.user_id);
+        let cid = peer
+            .id
+            .bot_api_dialog_id()
+            .context("PEER_MISMATCH: missing chat identity")?;
         app.config.require(cid, topic)?;
         // A topic allowlist entry alone does not establish that the target is a forum.
         // This is especially important for General, sent without a top_msg_id.
@@ -157,7 +186,14 @@ impl Mutation<'_> {
 
     async fn apply<R: RemoteCall>(&self, request: &R) -> Result<R::Return> {
         self.begin()?;
-        Ok(self.account.client.invoke(request).await?)
+        self.account
+            .client
+            .invoke(request)
+            .await
+            .map_err(|err| match self.action {
+                "forward" | "click_button" => delivery::send_error(err),
+                _ => delivery::write_error(err),
+            })
     }
 
     async fn toggle<R: RemoteCall<Return = bool>>(&self, request: &R) -> Result<()> {
@@ -168,11 +204,25 @@ impl Mutation<'_> {
         Ok(())
     }
 
+    fn inbox_change(&self, result: Result<()>) {
+        if result.is_ok() {
+            self.app.inbox_changed();
+        }
+        cache(result);
+    }
+
+    fn cache_chat(&self, cid: i64, row: &Value) {
+        self.inbox_change(self.app.mirror.update(&self.account.label, |db, changes| {
+            changes.push(Change::Chat(cid));
+            Mirror::put_chat(db, &self.account.label, row)
+        }));
+    }
+
     fn patch_chat(&self, mut patch: Value) {
         if let Some(cid) = self.cid {
             patch["id"] = json!(cid);
             patch["chat_id"] = json!(cid);
-            cache(self.app.mirror.upsert_chat(&self.account.label, &patch));
+            self.cache_chat(cid, &patch);
         }
     }
 }

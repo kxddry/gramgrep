@@ -2,7 +2,7 @@
 use super::*;
 use std::{
     collections::VecDeque,
-    sync::{LazyLock, Mutex},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 const CAP: usize = 8 * MIB;
@@ -49,10 +49,26 @@ impl Cache {
         });
     }
 }
-static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
-// Bounded stripes also bound the number of duplicate downloads in flight.
-static LOCKS: LazyLock<[tokio::sync::Mutex<()>; 64]> =
-    LazyLock::new(|| std::array::from_fn(|_| tokio::sync::Mutex::new(())));
+pub(crate) struct VideoCache {
+    cache: Mutex<Cache>,
+    // Bound the number of simultaneous downloads and coalesce identical requests.
+    locks: [tokio::sync::Mutex<()>; CAP / MIN],
+}
+impl Default for VideoCache {
+    fn default() -> Self {
+        Self {
+            cache: Mutex::default(),
+            locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+        }
+    }
+}
+impl VideoCache {
+    pub(crate) fn stats(&self) -> Value {
+        let mut cache = self.cache.lock().unwrap();
+        cache.0.retain(|e| e.created.elapsed() < TTL);
+        json!({"entries":cache.0.len(),"bytes":cache.0.iter().map(|e|e.cost).sum::<usize>(),"max_bytes":CAP,"max_entries":CAP/MIN,"ttl_sec":TTL.as_secs()})
+    }
+}
 pub(super) async fn video(
     app: &App,
     account: &Account,
@@ -72,33 +88,44 @@ pub(super) async fn video(
         a["start_sec"],
         a["end_sec"]
     ]);
-    let _guard = LOCKS[source as usize % LOCKS.len()].lock().await;
-    let hit = if a["force"] == true {
+    let locks = &app.video.locks;
+    let _guard = locks[source as usize % locks.len()].lock().await;
+    let hit = if s.temporary() || a["force"] == true {
         None
     } else {
-        CACHE.lock().unwrap().get(&key)
-    };
-    let buf = if hit.is_none() || need_audio {
-        bytes(account, &s.media, 25 * MIB).await?
-    } else {
-        vec![]
+        app.video.cache.lock().unwrap().get(&key)
     };
     if let Some(preview) = hit {
+        let buf = if need_audio && preview.data["has_audio"] == true {
+            bytes(account, &s.media, 25 * MIB).await?
+        } else {
+            vec![]
+        };
         return Ok((preview, buf, true));
     }
+    let buf = bytes(account, &s.media, 25 * MIB).await?;
     let _permit = app.decoder.acquire().await?;
     let preview = crate::preview::video(&buf, a).await?;
-    CACHE.lock().unwrap().put(key, &preview);
+    if !s.temporary() {
+        app.video.cache.lock().unwrap().put(key, &preview);
+    }
     Ok((preview, buf, false))
-}
-pub(crate) fn video_cache() -> Value {
-    let mut cache = CACHE.lock().unwrap();
-    cache.0.retain(|e| e.created.elapsed() < TTL);
-    json!({"entries":cache.0.len(),"bytes":cache.0.iter().map(|e|e.cost).sum::<usize>(),"max_bytes":CAP,"max_entries":CAP/MIN,"ttl_sec":TTL.as_secs()})
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profiles_do_not_share_frames_or_activity() {
+        let first = VideoCache::default();
+        let second = VideoCache::default();
+        let mut output = Output::new(json!({}));
+        output.images.push(vec![1]);
+        let key = json!(["a", 7, 8, 9]);
+        first.cache.lock().unwrap().put(key.clone(), &output);
+        assert_eq!(first.stats()["entries"], 1);
+        assert_eq!(second.stats()["entries"], 0);
+        assert!(second.cache.lock().unwrap().get(&key).is_none());
+    }
     #[test]
     fn bounded_and_expiring() {
         let mut c = Cache::default();

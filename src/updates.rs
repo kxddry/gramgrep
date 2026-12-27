@@ -1,13 +1,16 @@
 //! Release lookup is opt-in. Only an explicit local CLI invocation can install.
 use crate::App;
 use anyhow::{Context, Result, ensure};
-use reqwest::Client;
+use reqwest::{Client, Response};
 use semver::Version;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    io::Write,
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::RwLock,
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -15,6 +18,8 @@ use tokio::sync::Mutex;
 pub const CHANGELOG: &str = include_str!("../CHANGELOG.md");
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const RELEASES: &str = "https://api.github.com/repos/kxddry/tg-mcp/releases?per_page=100";
+const METADATA_LIMIT: usize = 16 << 20;
+const BINARY_LIMIT: usize = 128 << 20;
 
 #[derive(Deserialize)]
 struct Release {
@@ -32,6 +37,18 @@ fn newest(releases: Vec<Release>) -> Option<Version> {
         .max()
 }
 
+async fn metadata(mut response: Response) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            chunk.len() <= METADATA_LIMIT - body.len(),
+            "release metadata too large"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 async fn check(client: &Client) -> Result<Option<Version>> {
     let response = client
         .get(RELEASES)
@@ -40,11 +57,14 @@ async fn check(client: &Client) -> Result<Option<Version>> {
         .send()
         .await?
         .error_for_status()?;
-    Ok(newest(response.json().await?))
+    Ok(newest(serde_json::from_slice(&metadata(response).await?)?))
 }
 
 #[derive(Default)]
-pub(crate) struct Versions(Mutex<Option<(Instant, Value)>>);
+pub(crate) struct Versions {
+    cache: RwLock<Option<(Instant, Value)>>,
+    refresh: Mutex<()>,
+}
 impl Versions {
     pub async fn status(&self, app: &App, refresh: bool) -> Value {
         let mode = app.config.get("TG_UPDATE_CHECK").unwrap_or("manual");
@@ -53,8 +73,14 @@ impl Versions {
             result["status"] = json!("disabled");
             return result;
         }
-        let mut cached = self.0.lock().await;
-        if let Some((expiry, last)) = &*cached
+        // Only callers requesting a refresh wait for GitHub. Normal health
+        // reads always use the most recent snapshot, even during a refresh.
+        let _refresh = if refresh {
+            Some(self.refresh.lock().await)
+        } else {
+            None
+        };
+        if let Some((expiry, last)) = &*self.cache.read().unwrap()
             && (!refresh || *expiry > Instant::now())
         {
             return last.clone();
@@ -75,7 +101,8 @@ impl Versions {
                 Ok(None) => json!("no_release"),
                 Err(_) => json!("unavailable"),
             };
-            *cached = Some((Instant::now() + Duration::from_secs(ttl), result.clone()));
+            *self.cache.write().unwrap() =
+                Some((Instant::now() + Duration::from_secs(ttl), result.clone()));
         }
         result
     }
@@ -103,6 +130,48 @@ fn artifact() -> Result<String> {
     Ok(format!("tdotme-{ARCH}-{platform}{EXE_SUFFIX}"))
 }
 
+fn checksum<'a>(manifest: &'a str, asset: &str) -> Result<&'a str> {
+    let mut matches = manifest.lines().filter_map(|line| {
+        let (hash, name) = line.split_once("  ")?;
+        (name == asset).then_some(hash)
+    });
+    let hash = matches.next().context("missing checksum")?;
+    ensure!(
+        matches.next().is_none()
+            && hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "invalid or duplicate checksum"
+    );
+    Ok(hash)
+}
+
+// A raw release can update itself without an installer. If the installer
+// owns this executable, keep its uninstall receipt in sync with the upgrade.
+fn installation_receipt(exe: &Path) -> Result<Option<PathBuf>> {
+    let installed = format!("tdotme{}", std::env::consts::EXE_SUFFIX);
+    if exe.file_name().and_then(|s| s.to_str()) != Some(&installed) {
+        return Ok(None);
+    }
+    let receipt = exe.with_file_name(".tdotme.sha256");
+    let info = match receipt.symlink_metadata() {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    ensure!(
+        info.is_file() && info.len() == 64 && exe.symlink_metadata()?.is_file(),
+        "invalid tdotme installation or receipt"
+    );
+    let mut digest = Sha256::new();
+    io::copy(&mut fs::File::open(exe)?, &mut digest)?;
+    ensure!(
+        fs::read_to_string(&receipt)? == hex::encode(digest.finalize()),
+        "tdotme binary differs from its installation receipt, leaving it untouched"
+    );
+    Ok(Some(receipt))
+}
+
 pub async fn cli(apply: bool, changelog: bool) -> Result<()> {
     if changelog {
         print!("{CHANGELOG}");
@@ -126,16 +195,9 @@ pub async fn cli(apply: bool, changelog: bool) -> Result<()> {
         .get(format!("{base}/SHA256SUMS"))
         .send()
         .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    let hash = manifest
-        .lines()
-        .find_map(|line| {
-            let (hash, name) = line.split_once("  ")?;
-            (name == asset).then_some(hash)
-        })
-        .context("missing checksum")?;
+        .error_for_status()?;
+    let manifest = metadata(manifest).await?;
+    let hash = checksum(std::str::from_utf8(&manifest)?, &asset)?;
     let mut download = client
         .get(format!("{base}/{asset}"))
         .send()
@@ -145,8 +207,11 @@ pub async fn cli(apply: bool, changelog: bool) -> Result<()> {
     let mut digest = Sha256::new();
     let mut total = 0usize;
     while let Some(bytes) = download.chunk().await? {
+        ensure!(
+            bytes.len() <= BINARY_LIMIT - total,
+            "unexpected release size"
+        );
         total += bytes.len();
-        ensure!(total <= 128 << 20, "unexpected release size");
         digest.update(&bytes);
         file.write_all(&bytes)?;
     }
@@ -156,8 +221,72 @@ pub async fn cli(apply: bool, changelog: bool) -> Result<()> {
     );
     file.as_file().sync_all()?;
     let verified = file.into_temp_path();
+    let receipt = installation_receipt(&std::env::current_exe()?)?;
+    let staged = if let Some(path) = receipt {
+        let mut tmp = tempfile::NamedTempFile::new_in(
+            path.parent().context("missing installation directory")?,
+        )?;
+        tmp.write_all(hash.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        Some((tmp, path))
+    } else {
+        None
+    };
     self_replace::self_replace(&verified)?;
+    if let Some((tmp, path)) = staged {
+        tmp.persist(path)
+            .context("installed the new binary but could not save its receipt")?;
+    }
     println!("Installed tdotme {latest}. Restart running servers to use it.");
+    Ok(())
+}
+
+#[test]
+fn installer_receipt_is_optional_and_bound_to_the_binary() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let exe = dir
+        .path()
+        .join(format!("tdotme{}", std::env::consts::EXE_SUFFIX));
+    let receipt = dir.path().join(".tdotme.sha256");
+    fs::write(&exe, "original")?;
+    assert_eq!(installation_receipt(&exe)?, None);
+    fs::write(&receipt, hex::encode(Sha256::digest("original")))?;
+    assert_eq!(installation_receipt(&exe)?.as_ref(), Some(&receipt));
+    fs::write(&exe, "replaced")?;
+    assert!(installation_receipt(&exe).is_err());
+    assert_eq!(installation_receipt(&dir.path().join("tdotme-raw"))?, None);
+    Ok(())
+}
+
+#[test]
+fn release_checksums_must_be_unique_and_match_the_exact_filename() -> Result<()> {
+    let hash = "5a".repeat(32);
+    let asset = "tdotme-test";
+    let valid = format!("{hash}  {asset}\n");
+    let other = format!("{hash}  {asset}.exe\n");
+    assert_eq!(checksum(&format!("{other}{valid}"), asset)?, hash);
+    for bad in [
+        other,
+        valid.repeat(2),
+        format!("bad  {asset}\n"),
+        format!("{}  {asset}\n", "z".repeat(64)),
+    ] {
+        assert!(checksum(&bad, asset).is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn health_reads_a_snapshot_while_refresh_is_pending() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = crate::Config::from_values(Default::default(), &dir.path().join("test.env"))?;
+    let app = App::start(cfg, true).await?;
+    let versions = &app.versions;
+    let _refresh = versions.refresh.lock().await;
+    *versions.cache.write().unwrap() = Some((Instant::now(), json!({"status":"current"})));
+    let snapshot =
+        tokio::time::timeout(Duration::from_secs(1), versions.status(&app, false)).await?;
+    assert_eq!(snapshot["status"], "current");
     Ok(())
 }
 

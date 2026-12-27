@@ -67,43 +67,53 @@ async fn read_limit(op: &Mutation<'_>, chat: Target, explicit: Option<i32>) -> R
 async fn read(op: &Mutation<'_>, chat: Target, part: &str, max_id: Option<i32>) -> Result<()> {
     if part == "history" {
         let max_id = max_id.context("MESSAGE_NOT_FOUND: missing history limit")?;
-        if let Some(topic) = chat.topic {
-            op.toggle(&rpc::ReadDiscussion {
-                peer: chat.peer.into(),
-                msg_id: topic,
-                read_max_id: max_id,
+        return op
+            .app
+            .audited(async {
+                if let Some(topic) = chat.topic {
+                    op.toggle(&rpc::ReadDiscussion {
+                        peer: chat.peer.into(),
+                        msg_id: topic,
+                        read_max_id: max_id,
+                    })
+                    .await?;
+                } else if chat.peer.id.kind() == PeerKind::Channel {
+                    op.toggle(&channels::ReadHistory {
+                        channel: chat.peer.into(),
+                        max_id,
+                    })
+                    .await?;
+                } else {
+                    op.apply(&rpc::ReadHistory {
+                        peer: chat.peer.into(),
+                        max_id,
+                    })
+                    .await?;
+                }
+                Ok(())
             })
-            .await?;
-        } else if chat.peer.id.kind() == PeerKind::Channel {
-            op.toggle(&channels::ReadHistory {
-                channel: chat.peer.into(),
-                max_id,
-            })
-            .await?;
-        } else {
-            op.apply(&rpc::ReadHistory {
-                peer: chat.peer.into(),
-                max_id,
-            })
-            .await?;
-        }
-        return Ok(());
+            .await;
     }
     for _ in 0..MAX_READ_PAGES {
         let peer = chat.peer.into();
         let top_msg_id = chat.topic;
-        let e::messages::AffectedHistory::History(result) = match part {
-            "mentions" => op.apply(&rpc::ReadMentions { peer, top_msg_id }).await?,
-            "reactions" => {
-                op.apply(&rpc::ReadReactions {
-                    peer,
-                    top_msg_id,
-                    saved_peer_id: None,
-                })
-                .await?
-            }
-            _ => bail!("INVALID_ARGUMENT: unknown receipt"),
-        };
+        let e::messages::AffectedHistory::History(result) = op
+            .app
+            .audited(async {
+                match part {
+                    "mentions" => op.apply(&rpc::ReadMentions { peer, top_msg_id }).await,
+                    "reactions" => {
+                        op.apply(&rpc::ReadReactions {
+                            peer,
+                            top_msg_id,
+                            saved_peer_id: None,
+                        })
+                        .await
+                    }
+                    _ => bail!("INVALID_ARGUMENT: unknown receipt"),
+                }
+            })
+            .await?;
         if result.offset == 0 {
             return Ok(());
         }
@@ -121,58 +131,58 @@ fn patch(
     part: &str,
     max_id: Option<i32>,
 ) -> Result<()> {
-    let mut db = mirror.lock()?;
-    let tx = db.transaction()?;
-    let key = format!("topics:{label}:{cid}");
-    let column = match part {
-        "history" => "unread_count",
-        "mentions" => "unread_mentions_count",
-        "reactions" => "unread_reactions_count",
-        _ => bail!("INVALID_ARGUMENT: unknown receipt"),
-    };
-    if part == "history" {
-        let mid = max_id.context("MESSAGE_NOT_FOUND: missing history limit")?;
-        tx.execute(
-            "DELETE FROM sync_state WHERE key=?1 AND EXISTS (
-            SELECT 1 FROM topics WHERE account=?2 AND chat_id=?3 AND (?4 IS NULL OR topic_id=?4)
-            AND unread_count>0 AND coalesce(read_inbox_max_id,0)<?5
-            AND (top_message_id IS NULL OR top_message_id>?5))",
-            params![key, label, cid, topic, mid],
-        )?;
-        tx.execute(
-            "UPDATE topics SET read_inbox_max_id=max(coalesce(read_inbox_max_id,0),?1),
-            unread_count=CASE WHEN top_message_id<=?1 THEN 0 ELSE unread_count END
-            WHERE account=?2 AND chat_id=?3 AND (?4 IS NULL OR topic_id=?4)",
-            params![mid, label, cid, topic],
-        )?;
-        if topic.is_none() {
-            tx.execute("UPDATE chats SET read_inbox_max_id=max(coalesce(read_inbox_max_id,0),?1),unread_mark=0,
-                unread_count=CASE WHEN last_msg_id<=?1 THEN 0 ELSE unread_count END
-                WHERE account=?2 AND chat_id=?3", params![mid,label,cid])?;
-        }
-    } else {
-        tx.execute(&format!("UPDATE topics SET {column}=0 WHERE account=?1 AND chat_id=?2 AND (?3 IS NULL OR topic_id=?3)"),
-            params![label,cid,topic])?;
-        if topic.is_none() {
+    mirror.update(label, |tx, changes| {
+        changes.push(Change::Chat(cid));
+        let key = format!("topics:{label}:{cid}");
+        let column = match part {
+            "history" => "unread_count",
+            "mentions" => "unread_mentions_count",
+            "reactions" => "unread_reactions_count",
+            _ => bail!("INVALID_ARGUMENT: unknown receipt"),
+        };
+        if part == "history" {
+            let mid = max_id.context("MESSAGE_NOT_FOUND: missing history limit")?;
             tx.execute(
-                &format!("UPDATE chats SET {column}=0 WHERE account=? AND chat_id=?"),
-                params![label, cid],
+                "DELETE FROM sync_state WHERE key=?1 AND EXISTS (
+                SELECT 1 FROM topics WHERE account=?2 AND chat_id=?3 AND (?4 IS NULL OR topic_id=?4)
+                AND unread_count>0 AND coalesce(read_inbox_max_id,0)<?5
+                AND (top_message_id IS NULL OR top_message_id>?5))",
+                params![key, label, cid, topic, mid],
             )?;
+            tx.execute(
+                "UPDATE topics SET read_inbox_max_id=max(coalesce(read_inbox_max_id,0),?1),
+                unread_count=CASE WHEN top_message_id<=?1 THEN 0 ELSE unread_count END
+                WHERE account=?2 AND chat_id=?3 AND (?4 IS NULL OR topic_id=?4)",
+                params![mid, label, cid, topic],
+            )?;
+            if topic.is_none() {
+                tx.execute("UPDATE chats SET read_inbox_max_id=max(coalesce(read_inbox_max_id,0),?1),unread_mark=0,
+                    unread_count=CASE WHEN last_msg_id<=?1 THEN 0 ELSE unread_count END
+                    WHERE account=?2 AND chat_id=?3", params![mid,label,cid])?;
+            }
+        } else {
+            tx.execute(&format!("UPDATE topics SET {column}=0 WHERE account=?1 AND chat_id=?2 AND (?3 IS NULL OR topic_id=?3)"),
+                params![label,cid,topic])?;
+            if topic.is_none() {
+                tx.execute(
+                    &format!("UPDATE chats SET {column}=0 WHERE account=? AND chat_id=?"),
+                    params![label, cid],
+                )?;
+            }
         }
-    }
-    if let Some(tid) = topic {
-        tx.execute(
-            "DELETE FROM sync_state WHERE key=? AND NOT EXISTS (
-            SELECT 1 FROM topics WHERE account=? AND chat_id=? AND topic_id=?)",
-            params![key, label, cid, tid],
-        )?;
-        tx.execute(&format!("UPDATE chats SET {column}=(
-            SELECT coalesce(sum({column}),0) FROM topics WHERE account=?1 AND chat_id=?2)
-            WHERE account=?1 AND chat_id=?2 AND EXISTS (SELECT 1 FROM sync_state WHERE key=?3 AND value='1')"),
-            params![label,cid,key])?;
-    }
-    tx.commit()?;
-    Ok(())
+        if let Some(tid) = topic {
+            tx.execute(
+                "DELETE FROM sync_state WHERE key=? AND NOT EXISTS (
+                SELECT 1 FROM topics WHERE account=? AND chat_id=? AND topic_id=?)",
+                params![key, label, cid, tid],
+            )?;
+            tx.execute(&format!("UPDATE chats SET {column}=(
+                SELECT coalesce(sum({column}),0) FROM topics WHERE account=?1 AND chat_id=?2)
+                WHERE account=?1 AND chat_id=?2 AND EXISTS (SELECT 1 FROM sync_state WHERE key=?3 AND value='1')"),
+                params![label,cid,key])?;
+        }
+        Ok(())
+    })
 }
 
 fn partial(
@@ -201,10 +211,15 @@ pub(super) async fn mark_read(
         None
     };
     for (i, part) in parts.iter().enumerate() {
-        if let Err(error) = read(op, chat, part, max_id).await {
+        let action = format!("mark_read_{part}");
+        let receipt = Mutation {
+            action: &action,
+            ..*op
+        };
+        if let Err(error) = read(&receipt, chat, part, max_id).await {
             return Err(partial(error, &parts, i, max_id));
         }
-        cache(patch(
+        op.inbox_change(patch(
             &op.app.mirror,
             &op.account.label,
             chat.cid,

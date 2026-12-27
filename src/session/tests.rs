@@ -1,8 +1,36 @@
 use super::*;
 use grammers_client::tl::types as t;
-use grammers_session::types::{ChannelKind, PeerAuth, UpdateState};
+use grammers_session::{
+    Session,
+    types::{ChannelKind, PeerAuth, UpdateState},
+};
 use serde_json::json;
-use std::fs;
+use std::{fs, path::PathBuf};
+
+#[test]
+fn sender_does_not_replay_ambiguous_writes_or_hide_flood_wait() {
+    use grammers_client::{InvocationError, sender::RetryContext};
+    use std::{io, num::NonZeroU32, time::Duration};
+
+    let params = connection_params();
+    for error in [
+        InvocationError::Io(io::ErrorKind::ConnectionReset.into()),
+        InvocationError::Rpc(
+            t::RpcError {
+                error_code: 420,
+                error_message: "FLOOD_WAIT_2".into(),
+            }
+            .into(),
+        ),
+    ] {
+        let context = RetryContext {
+            fail_count: NonZeroU32::MIN,
+            slept_so_far: Duration::ZERO,
+            error,
+        };
+        assert!(params.retry_policy.should_retry(&context).is_break());
+    }
+}
 
 fn owner(id: i64) -> PeerInfo {
     PeerInfo::User {
@@ -20,6 +48,32 @@ async fn prepare(path: PathBuf) -> Result<Arc<NativeSession>> {
     session.set_dc_option(&dc).await?;
     session.set_home_dc_id(dc.id).await?;
     Ok(session)
+}
+
+#[tokio::test]
+async fn stopping_a_pending_connection_releases_the_lock() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("sessions/test.session");
+    let session = prepare(path.clone()).await?;
+    session.activate(owner(7)).await?;
+    let mut tasks = JoinSet::new();
+    // The sender creates connections on demand. No request is submitted.
+    let (client, handle, mut rx) = start(&session, 1, false, &mut tasks);
+    // Keep requests open so normal shutdown on the last sender can't mask
+    // a detached runner that survives cancellation.
+    let thin = handle.thin;
+    drop(handle.session);
+    drop(session);
+    drop(client);
+    drop(tasks);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await?
+            .is_none()
+    );
+    drop(thin);
+    NativeSession::open(path, false).await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -95,7 +149,13 @@ async fn failed_login_and_invalid_input_preserve_session_file() -> Result<()> {
     let existing = NativeSession::open(path.clone(), true).await?;
     let replacement = existing.fresh().await?;
     assert!(replacement.peer(PeerId::self_user()).await?.is_none());
-    assert!(replacement.activate(owner(2)).await.is_err());
+    let mut dc = replacement.dc_option(replacement.home_dc_id()?)?.unwrap();
+    dc.auth_key = Some([16; 256]);
+    replacement.set_dc_option(&dc).await?;
+    // Grammers may cache the new user before we can verify its identity.
+    replacement.cache_peer(owner(2)).await?;
+    let err = replacement.activate(owner(2)).await.unwrap_err();
+    assert!(err.to_string().starts_with("IDENTITY_MISMATCH:"));
     drop(replacement);
     drop(existing);
     assert_eq!(fs::read(&path)?, before);
@@ -107,6 +167,126 @@ async fn failed_login_and_invalid_input_preserve_session_file() -> Result<()> {
     let err = NativeSession::open(path.clone(), true).await.err().unwrap();
     assert!(!format!("{err:#}").contains("secret"));
     assert_eq!(fs::read(&path)?, b"SQLite format 3\0secret");
+    Ok(())
+}
+
+#[tokio::test]
+async fn relogin_keeps_only_the_owner_binding_until_new_credentials_are_verified() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("sessions/test.session");
+    let old = prepare(path.clone()).await?;
+    old.activate(owner(7)).await?;
+    old.cache_peer(PeerInfo::Chat { id: 21 }).await?;
+    old.set_update_state(UpdateState::Secondary { qts: 42 })
+        .await?;
+    drop(old);
+
+    let new = NativeSession::open(path.clone(), true)
+        .await?
+        .fresh()
+        .await?;
+    assert!(!new.has_auth_key()?);
+    assert_eq!(new.updates_state().await?.qts, 0);
+    assert!(new.peer(PeerId::chat(21).unwrap()).await?.is_none());
+    assert!(NativeSession::open(path.clone(), true).await.is_err());
+    let mut dc = new.dc_option(new.home_dc_id()?)?.unwrap();
+    dc.auth_key = Some([16; 256]);
+    new.set_dc_option(&dc).await?;
+    new.activate(owner(7)).await?;
+    drop(new);
+    let saved = NativeSession::open(path, false).await?;
+    assert_eq!(saved.dc_option(dc.id)?.unwrap().auth_key, dc.auth_key);
+    assert!(saved.dc_option(4)?.unwrap().auth_key.is_none());
+    assert_eq!(saved.peer(PeerId::self_user()).await?, Some(owner(7)));
+    assert!(saved.peer(PeerId::chat(21).unwrap()).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn doctor_and_loader_reject_unbound_and_out_of_range_sessions() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("sessions/test.session");
+    let session = prepare(path.clone()).await?;
+    session.activate(owner(7)).await?;
+    drop(session);
+    validate_file(&fs::File::open(&path)?)?;
+    let valid: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let mut no_key = valid.clone();
+    no_key["dc_options"]["4"]["auth_key"] = Value::Null;
+    fs::write(&path, serde_json::to_vec(&no_key)?)?;
+    assert!(validate_file(&fs::File::open(&path)?).is_err());
+    let mut invalid_state = valid.clone();
+    invalid_state["updates_state"]["channels"] = json!([{"id":i64::MAX,"pts":12}]);
+    let mut invalid = vec![invalid_state];
+    for peers in [
+        json!({}),
+        json!({"7":owner(7),"8":owner(8)}),
+        json!({"7":owner(7),"-1":{"Chat":{"id":i64::MIN}}}),
+        json!({"7":owner(7),"-1000000000001":{"Channel":{"id":i64::MAX,"auth":null,"kind":null}}}),
+    ] {
+        let mut data = valid.clone();
+        data["peer_infos"] = peers;
+        invalid.push(data);
+    }
+    for data in invalid {
+        fs::write(&path, serde_json::to_vec(&data)?)?;
+        assert!(validate_file(&fs::File::open(&path)?).is_err());
+        assert!(NativeSession::open(path.clone(), false).await.is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn simultaneous_first_logins_cannot_replace_the_winner() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("sessions/test.session");
+    let first = prepare(path.clone()).await?;
+    let second = prepare(path.clone()).await?;
+    first.activate(owner(7)).await?;
+    assert!(second.activate(owner(8)).await.is_err());
+    drop(second);
+    assert!(NativeSession::open(path.clone(), false).await.is_err());
+    drop(first);
+    let saved = NativeSession::open(path, false).await?;
+    assert_eq!(saved.peer(PeerId::self_user()).await?, Some(owner(7)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn erased_cache_is_immediate_in_memory_and_checkpointed_as_a_batch() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("sessions/test.session");
+    let session = prepare(path.clone()).await?;
+    session.activate(owner(7)).await?;
+    let before = fs::metadata(&path)?.len();
+    let erased = SenderPool::new(session.clone(), 1).handle.session;
+    let chat = PeerInfo::Chat { id: 21 };
+    erased
+        .cache_peers(vec![
+            chat.clone(),
+            owner(8),
+            PeerInfo::User {
+                id: 7,
+                auth: None,
+                bot: None,
+                is_self: Some(false),
+            },
+        ])
+        .await
+        .map_err(anyhow::Error::from_boxed)?;
+    assert_eq!(session.peer(chat.id()).await?, Some(chat.clone()));
+    assert_eq!(session.peer(PeerId::self_user()).await?, Some(owner(7)));
+    assert_eq!(fs::metadata(&path)?.len(), before);
+    session
+        .set_update_state(UpdateState::Secondary { qts: 42 })
+        .await?;
+    assert!(fs::metadata(&path)?.len() > before);
+    drop(erased);
+    drop(session);
+    let saved = NativeSession::open(path, false).await?;
+    assert_eq!(saved.peer(PeerId::self_user()).await?, Some(owner(7)));
+    assert_eq!(saved.peer(chat.id()).await?, Some(chat));
+    assert_eq!(saved.updates_state().await?.qts, 42);
     Ok(())
 }
 
@@ -128,16 +308,14 @@ async fn dialog_warming_filters_by_scope_and_preserves_updates() -> Result<()> {
     session
         .set_update_state(UpdateState::Channel { id: 42, pts: 11 })
         .await?;
+    let handle = SenderPool::new(session.clone(), 1).handle;
     let account = Account {
         label: "default".into(),
         user_id: 7,
         // The sender runner is never started. Any unexpected RPC fails.
-        client: Client::new(SenderPool::new(session.clone(), 1).handle),
+        session: handle.session.clone(),
+        client: Client::new(handle),
     };
-    SESSIONS
-        .lock()
-        .unwrap()
-        .insert(path.clone(), Arc::downgrade(&session));
     let channel = |id| {
         e::Chat::ChannelForbidden(t::ChannelForbidden {
             broadcast: false,
@@ -165,7 +343,6 @@ async fn dialog_warming_filters_by_scope_and_preserves_updates() -> Result<()> {
         .err()
         .unwrap();
     assert!(err.to_string().starts_with("ACCESS_DENIED:"));
-    SESSIONS.lock().unwrap().remove(&path);
     drop(account);
     drop(session);
     let saved = NativeSession::open(path, false).await?;
@@ -180,6 +357,9 @@ async fn dialog_warming_filters_by_scope_and_preserves_updates() -> Result<()> {
 async fn rejects_public_and_linked_session_files() -> Result<()> {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let root = tempfile::tempdir()?;
+    let cfg = Config::from_values(Default::default(), &root.path().join("test.env"))?;
+    symlink(root.path(), &cfg.data_dir)?;
+    assert!(check_label(&cfg, "default").is_err());
     let path = root.path().join("sessions/test.session");
     let session = prepare(path.clone()).await?;
     session.activate(owner(7)).await?;
@@ -196,7 +376,7 @@ async fn rejects_public_and_linked_session_files() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn save_does_not_replace_a_changed_destination() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -205,7 +385,13 @@ async fn save_does_not_replace_a_changed_destination() -> Result<()> {
     session.activate(owner(7)).await?;
     fs::rename(&path, path.with_extension("old"))?;
     fs::write(&path, b"unrelated file")?;
-    assert!(session.cache_peer(PeerInfo::Chat { id: 17 }).await.is_err());
+    session.cache_peer(PeerInfo::Chat { id: 17 }).await?;
+    assert!(
+        session
+            .set_update_state(UpdateState::Secondary { qts: 1 })
+            .await
+            .is_err()
+    );
     drop(session);
     assert_eq!(fs::read(path)?, b"unrelated file");
     Ok(())
@@ -230,6 +416,7 @@ fn identity_accepts_only_active_names() {
         &[name(false, false)]
     ));
     assert!(!matches_name("second", None, &[name(true, true)]));
+    assert!(!matches_name("second", Some("second"), &[name(true, true)]));
     assert!(!matches_name("", None, &[]));
 }
 
@@ -305,6 +492,8 @@ fn parses_exact_peer_targets_and_alias_precedence() -> Result<()> {
         json!(null),
         json!("http://t.me.evil/alias"),
         json!("t.me/c/321/foo"),
+        json!("t.me/c/9223372036854775807/1"),
+        json!("t.me/c/1002147483648/1"),
         json!("t.me/+invite"),
         json!("+phone"),
     ] {
@@ -318,8 +507,45 @@ fn qr_waits_for_login_token_update() {
     let short =
         |update| UpdatesLike::Updates(e::Updates::UpdateShort(t::UpdateShort { update, date: 42 }));
     assert!(auth::accepted(&short(e::Update::LoginToken)));
+    assert!(auth::accepted(&UpdatesLike::Updates(
+        t::UpdatesCombined {
+            updates: vec![e::Update::Config, e::Update::LoginToken],
+            users: vec![],
+            chats: vec![],
+            date: 42,
+            seq_start: 1,
+            seq: 2,
+        }
+        .into()
+    )));
     assert!(!auth::accepted(&UpdatesLike::ConnectionClosed));
     assert!(!auth::accepted(&UpdatesLike::Updates(e::Updates::TooLong)));
+}
+
+#[test]
+fn topic_requires_local_reply_or_explicit_top() -> Result<()> {
+    use grammers_client::tl::{Deserializable, Serializable};
+    let cid = -1000000000007;
+    let mut msg = record::tests::fixture(t::PeerChannel { channel_id: 7 }.into(), 41);
+    let mut header = t::MessageReplyHeader::from_bytes(&0u32.to_bytes())?;
+    header.reply_to_msg_id = Some(3);
+    header.reply_to_top_id = Some(9);
+    msg.reply_to = Some(header.clone().into());
+    assert!(verify_target(&msg.clone().into(), cid, 41, Some(9), false).is_err());
+    header.forum_topic = true;
+    header.reply_to_peer_id = Some(t::PeerChannel { channel_id: 8 }.into());
+    msg.reply_to = Some(header.clone().into());
+    assert_eq!(
+        verify_target(&msg.clone().into(), cid, 41, Some(9), true)?,
+        Some(9)
+    );
+    header.reply_to_top_id = None;
+    msg.reply_to = Some(header.clone().into());
+    assert!(verify_target(&msg.clone().into(), cid, 41, Some(3), true).is_err());
+    header.reply_to_peer_id = None;
+    msg.reply_to = Some(header.into());
+    assert_eq!(verify_target(&msg.into(), cid, 41, Some(3), true)?, Some(3));
+    Ok(())
 }
 
 #[test]

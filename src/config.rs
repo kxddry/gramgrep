@@ -22,6 +22,7 @@ pub struct Config {
     values: Env,
     allowed: BTreeSet<(i64, Option<i32>)>,
     usernames: Vec<(String, Option<i32>)>,
+    resolved: tokio::sync::OnceCell<BTreeSet<(i64, Option<i32>)>>,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -46,19 +47,40 @@ fn boolean(value: &str) -> Result<bool> {
     }
 }
 
+fn chat_id(value: &str) -> Result<i64> {
+    let id = value.parse::<i64>().context("invalid Telegram chat ID")?;
+    ensure!(
+        id.to_string() == value && PeerId::from_bot_api_dialog_id(id).is_some(),
+        "expected a signed Telegram dialog ID"
+    );
+    Ok(id)
+}
+
+fn topic_id(value: &str) -> Result<i32> {
+    let id = value.parse::<i32>().context("invalid Telegram topic ID")?;
+    ensure!(
+        id > 0 && id.to_string() == value,
+        "expected a positive Telegram topic ID"
+    );
+    Ok(id)
+}
+
 impl Config {
-    pub fn default_path() -> PathBuf {
-        directories::BaseDirs::new()
-            .expect("home directory unavailable")
+    pub fn default_path() -> Result<PathBuf> {
+        Ok(directories::BaseDirs::new()
+            .context("home directory unavailable, pass --env-file PATH")?
             .home_dir()
-            .join(".config/tdotme/.env")
+            .join(".config/tdotme/.env"))
     }
 
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let explicit = path
             .map(Path::to_owned)
             .or_else(|| std::env::var_os("TG_ENV_FILE").map(PathBuf::from));
-        let path = explicit.clone().unwrap_or_else(Self::default_path);
+        let path = match &explicit {
+            Some(file) => file.clone(),
+            None => Self::default_path()?,
+        };
         let mut env = if explicit.is_some() || path.try_exists()? {
             Self::read_file(&path)?
         } else {
@@ -84,11 +106,22 @@ impl Config {
         Self::from_values(Self::read_file(file)?, file)
     }
 
+    pub fn from_profile_str(contents: &str, file: &Path) -> Result<Self> {
+        Self::from_values(Self::parse(contents)?, file)
+    }
+
     fn read_file(file: &Path) -> Result<Env> {
-        dotenvy::from_path_iter(file)
-            .with_context(|| format!("opening {}", file.display()))?
-            .collect::<Result<_, _>>()
-            .map_err(|_| anyhow::anyhow!("invalid environment file at {}", file.display()))
+        let contents =
+            std::fs::read_to_string(file).with_context(|| format!("opening {}", file.display()))?;
+        Self::parse(&contents)
+    }
+
+    fn parse(contents: &str) -> Result<Env> {
+        // A proxy endpoint and its token must come from the same profile.
+        // Never expand ambient variables or include secret values in parse errors.
+        let pairs = mise_dotenv::parse(contents, false, [])
+            .map_err(|_| anyhow::anyhow!("invalid environment file"))?;
+        Ok(pairs.into_iter().collect())
     }
 
     pub fn from_values(mut values: Env, file: &Path) -> Result<Self> {
@@ -110,13 +143,16 @@ impl Config {
             prefix.is_empty() || (prefix.len() <= 32 && valid_name(&prefix)),
             "invalid TG_TOOL_PREFIX"
         );
-        let mut labels: Vec<_> = values
-            .keys()
-            .filter_map(|k| {
-                k.strip_prefix("TELEGRAM_SESSION_NAME_")
-                    .map(str::to_ascii_lowercase)
-            })
-            .collect();
+        let mut labels = Vec::new();
+        for key in values.keys() {
+            if let Some(suffix) = key.strip_prefix("TELEGRAM_SESSION_NAME_") {
+                ensure!(
+                    suffix != "DEFAULT" && suffix == suffix.to_ascii_uppercase(),
+                    "use uppercase account suffixes and TELEGRAM_SESSION_NAME for the default account"
+                );
+                labels.push(suffix.to_ascii_lowercase());
+            }
+        }
         if labels.is_empty() || values.contains_key("TELEGRAM_SESSION_NAME") {
             labels.push("default".into());
         }
@@ -124,7 +160,13 @@ impl Config {
         let default_account = values
             .get("TG_DEFAULT_ACCOUNT")
             .map(|v| v.to_ascii_lowercase())
-            .unwrap_or_else(|| labels[0].clone());
+            .unwrap_or_else(|| {
+                ["personal", "default"]
+                    .into_iter()
+                    .find(|&name| labels.iter().any(|label| label == name))
+                    .unwrap_or(&labels[0])
+                    .to_owned()
+            });
         ensure!(
             labels.contains(&default_account),
             "unknown TG_DEFAULT_ACCOUNT"
@@ -164,6 +206,7 @@ impl Config {
             ("TG_MIRROR_BOOT_MSGS", 0, 1000),
             ("TELEGRAM_TOOL_TIMEOUT_SECONDS", 1, 3600),
             ("TELEGRAM_DIRECT_CONNECT_TIMEOUT", 1, 300),
+            ("TELEGRAM_CONNECTION_CHECK_INTERVAL", 1, 86400),
             ("TG_WEBHOOK_TIMEOUT_SEC", 1, 300),
             ("TG_WEBHOOK_MAX_WATCHES", 1, 10000),
             ("MCP_PORT", 1, 65535),
@@ -204,15 +247,7 @@ impl Config {
             tools.remove("sql");
             for rule in raw.split(',').map(str::trim) {
                 let (peer, topic) = if let Some((peer, t)) = rule.split_once(':') {
-                    (
-                        peer,
-                        Some(
-                            t.parse::<i32>()
-                                .ok()
-                                .filter(|n| *n > 0)
-                                .context("invalid topic in allowlist")?,
-                        ),
-                    )
+                    (peer, Some(topic_id(t)?))
                 } else {
                     (rule, None)
                 };
@@ -220,12 +255,7 @@ impl Config {
                     ensure!(valid_name(name), "invalid username in allowlist");
                     usernames.push((name.to_owned(), topic));
                 } else {
-                    let id = peer.parse().context("invalid chat in allowlist")?;
-                    ensure!(
-                        PeerId::from_bot_api_dialog_id(id).is_some(),
-                        "invalid Telegram chat ID"
-                    );
-                    allowed.insert((id, topic));
+                    allowed.insert((chat_id(peer)?, topic));
                 }
             }
         }
@@ -240,6 +270,7 @@ impl Config {
             allow_upload,
             allowed,
             usernames,
+            resolved: Default::default(),
         };
         ensure!(
             matches!(
@@ -290,17 +321,18 @@ impl Config {
                 let chat = fields.next().unwrap_or_default();
                 let topic = fields.next();
                 ensure!(
-                    cfg.labels.iter().any(|a| a == account)
-                        && fields.next().is_none()
-                        && ((chat == "*" && provider == "telegram" && topic.is_none())
-                            || (chat
-                                .parse::<i64>()
-                                .ok()
-                                .and_then(PeerId::from_bot_api_dialog_id)
-                                .is_some()
-                                && topic.is_none_or(|t| t.parse::<i32>().is_ok_and(|id| id > 0)))),
+                    cfg.labels.iter().any(|a| a == account) && fields.next().is_none(),
                     "invalid automatic transcription selector"
                 );
+                if chat == "*" {
+                    ensure!(
+                        provider == "telegram" && topic.is_none(),
+                        "wildcard recognition requires Telegram Premium"
+                    );
+                } else {
+                    chat_id(chat)?;
+                    topic.map(topic_id).transpose()?;
+                }
             }
         }
         Ok(cfg)
@@ -351,11 +383,21 @@ impl Config {
     }
     pub fn allows(&self, id: i64, topic: Option<i32>) -> bool {
         !self.restricted()
-            || self.allowed.contains(&(id, None))
-            || self.allowed.contains(&(id, topic))
+            || self
+                .rules()
+                .any(|rules| rules.contains(&(id, None)) || rules.contains(&(id, topic)))
+    }
+    fn rules(&self) -> impl Iterator<Item = &BTreeSet<(i64, Option<i32>)>> {
+        std::iter::once(&self.allowed).chain(self.resolved.get())
     }
     pub fn visible(&self, id: i64) -> bool {
-        !self.restricted() || self.allowed.iter().any(|&(peer, _)| peer == id)
+        !self.restricted()
+            || self.rules().any(|rules| {
+                rules
+                    .range((id, None)..=(id, Some(i32::MAX)))
+                    .next()
+                    .is_some()
+            })
     }
     pub fn require(&self, id: i64, topic: Option<i32>) -> Result<()> {
         ensure!(
@@ -364,18 +406,81 @@ impl Config {
         );
         Ok(())
     }
-    pub(crate) async fn resolve_rules(&mut self, account: &crate::Account) -> Result<()> {
-        for (name, topic) in &self.usernames {
-            let peer = account
-                .client
-                .resolve_username(name)
-                .await?
-                .context("allowlisted Telegram username not found")?;
-            self.allowed.insert((
-                peer.id().bot_api_dialog_id().context("invalid peer")?,
-                *topic,
-            ));
+    pub(crate) async fn resolve_rules(&self, account: &crate::Account) -> Result<()> {
+        self.resolved
+            .get_or_try_init(|| async {
+                let mut allowed = BTreeSet::new();
+                for (name, topic) in &self.usernames {
+                    let peer = account
+                        .client
+                        .resolve_username(name)
+                        .await?
+                        .context("allowlisted Telegram username not found")?;
+                    allowed.insert((
+                        peer.id().bot_api_dialog_id().context("invalid peer")?,
+                        *topic,
+                    ));
+                }
+                Ok::<_, anyhow::Error>(allowed)
+            })
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn profile(contents: &str) -> Result<Config> {
+        Config::from_profile_str(contents, Path::new("test.env"))
+    }
+
+    #[test]
+    fn profile_never_expands_ambient_variables() -> Result<()> {
+        let cfg = profile("TELEGRAM_MCP_HTTP_TOKEN=literal$HOME\nTG_DATA_DIR=\"${HOME}/data\"")?;
+        assert_eq!(cfg.get("TELEGRAM_MCP_HTTP_TOKEN"), Some("literal$HOME"));
+        assert_eq!(cfg.get("TG_DATA_DIR"), Some("${HOME}/data"));
+        assert!(profile("MCP_PORT=$PORT").is_err());
+        assert!(
+            !profile("TELEGRAM_MCP_HTTP_TOKEN=\"never-print")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("never-print")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn account_selection_is_stable_across_added_labels() -> Result<()> {
+        let first = "TELEGRAM_SESSION_NAME=mine\nTELEGRAM_SESSION_NAME_ACME=work";
+        assert_eq!(profile(first)?.default_account, "default");
+        let personal = format!("{first}\nTELEGRAM_SESSION_NAME_PERSONAL=personal");
+        assert_eq!(profile(&personal)?.default_account, "personal");
+        assert_eq!(
+            profile(&format!("{personal}\nTG_DEFAULT_ACCOUNT=acme"))?.default_account,
+            "acme"
+        );
+        for key in [
+            "TELEGRAM_SESSION_NAME_Work",
+            "TELEGRAM_SESSION_NAME_DEFAULT",
+            "TELEGRAM_SESSION_NAME_ALL",
+        ] {
+            assert!(profile(&format!("{key}=test")).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn consent_requires_an_unambiguous_peer_id() {
+        for value in ["+123", "0123", "123:+1", "123:01", "-0", "123:0"] {
+            assert!(profile(&format!("TELEGRAM_ALLOWED_CHAT_IDS={value}")).is_err());
+            assert!(
+                profile(&format!(
+                    "TG_MIRROR_AUTO_STT_PROVIDER=telegram\nTG_MIRROR_AUTO_STT=default:{value}"
+                ))
+                .is_err()
+            );
+        }
     }
 }

@@ -1,14 +1,12 @@
 use std::{
-    collections::BTreeMap,
     fs::{File, TryLockError},
-    io::{self, BufReader},
+    io,
     path::Path,
 };
 
 use anyhow::{Context, Result, ensure};
-use grammers_session::types::DcOption;
 use rusqlite::{Connection, OpenFlags};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 use tdotme::{App, Config};
 
@@ -35,14 +33,6 @@ impl Check {
     }
 }
 
-// Ignore the potentially large peer cache. Offline checks can verify a native
-// key is present, but only Telegram can confirm it still authorizes a user.
-#[derive(Deserialize)]
-struct SessionHeader {
-    home_dc: i32,
-    dc_options: BTreeMap<i32, DcOption>,
-}
-
 fn session(cfg: &Config, label: &str) -> Result<&'static str> {
     cfg.api_id(label)?;
     let path = cfg.session_path(label);
@@ -67,15 +57,7 @@ fn session(cfg: &Config, label: &str) -> Result<&'static str> {
         Err(TryLockError::Error(err)) => return Err(err.into()),
         Ok(()) => (),
     }
-    let header: SessionHeader = serde_json::from_reader(BufReader::new(file))
-        .map_err(|_| anyhow::anyhow!("could not read a native tdotme session"))?;
-    ensure!(
-        header
-            .dc_options
-            .get(&header.home_dc)
-            .is_some_and(|dc| dc.id == header.home_dc && dc.auth_key.is_some()),
-        "session has no login key, run 'tdotme auth --account {label}'"
-    );
+    tdotme::session::validate_file(&file)?;
     Ok("session key present")
 }
 
@@ -104,12 +86,21 @@ fn database(file: &Path, table: &str) -> Result<&'static str> {
     )?;
     if table == "messages" {
         tdotme::mirror::identity(&db)?;
+    } else {
+        // The watch store accepts only its own table. Check the columns
+        // needed before the optional 'kinds' migration, without reading rows.
+        db.prepare(
+            "SELECT id, name, account, chat_id, topic_id, sender_id, direction, contains,
+            settle_sec, one_shot, expires_at, webhook_url, hmac_secret, enabled, fired_count,
+            last_fired_at, last_error, created_at FROM watches LIMIT 0",
+        )
+        .context("unrecognized watch schema")?;
     }
     let valid: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)
-         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
-             AND name IN ('messages','watches','sessions','session','auth_keys') AND name<>?1)",
+         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE ?1='watches' AND type='table'
+             AND name NOT GLOB 'sqlite_*' AND name<>?1)",
             [table],
             |row| row.get(0),
         )
@@ -143,7 +134,7 @@ pub(super) fn check_profile(cfg: &Config) -> Result<()> {
 }
 
 async fn live(cfg: Config) -> Result<&'static str> {
-    let app = App::start(cfg, false)
+    let app = App::probe(cfg)
         .await
         .context("could not start tdotme for the live check")?;
     let result = app.call("health", json!({})).await;
@@ -188,6 +179,7 @@ mod tests {
 
     #[test]
     fn validates_native_keys_without_reporting_secret_material() -> Result<()> {
+        use grammers_session::types::{PeerAuth, PeerId, PeerInfo};
         let dir = tempfile::tempdir()?;
         let cfg = Config::from_values(
             [("TELEGRAM_API_ID".into(), "42".into())].into(),
@@ -205,11 +197,23 @@ mod tests {
         let serialize = |data: &grammers_session::SessionData| {
             serde_json::to_vec(&json!({
                 "home_dc":data.home_dc, "dc_options":data.dc_options,
+                "peer_infos":data.peer_infos, "updates_state":data.updates_state,
             }))
         };
         std::fs::write(&file, serialize(&data)?)?;
         assert!(session(&cfg, "default").is_err());
         data.dc_options.get_mut(&data.home_dc).unwrap().auth_key = Some([0; 256]);
+        std::fs::write(&file, serialize(&data)?)?;
+        assert!(session(&cfg, "default").is_err());
+        data.peer_infos.insert(
+            PeerId::user(42).unwrap(),
+            PeerInfo::User {
+                id: 42,
+                auth: Some(PeerAuth::from_hash(111)),
+                bot: Some(false),
+                is_self: Some(true),
+            },
+        );
         std::fs::write(&file, serialize(&data)?)?;
         session(&cfg, "default")?;
         Ok(())
@@ -226,6 +230,9 @@ mod tests {
         assert!(database(&file, "messages").is_err());
         assert!(database(&file, "watches").is_err());
         assert_eq!(original, std::fs::read(&file)?);
+        Connection::open(&file)?
+            .execute_batch("DROP TABLE messages; CREATE TABLE watches (id TEXT);")?;
+        assert!(database(&file, "watches").is_err());
         std::fs::write(&file, "not a database")?;
         assert!(database(&file, "messages").is_err());
         let fresh = tempfile::tempdir()?;

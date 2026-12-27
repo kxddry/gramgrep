@@ -92,29 +92,31 @@ fn mute_until(enabled: bool, until: &Value) -> Result<i32> {
 
 fn patch_topic(op: &Mutation<'_>, chat: Target, patch: Value) -> Result<()> {
     let label = &op.account.label;
-    let db = op.app.mirror.lock()?;
-    let key = format!("topics:{label}:{}", chat.cid);
-    if let Some(tid) = chat.topic {
-        let exists = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM topics WHERE account=? AND chat_id=? AND topic_id=?)",
-            params![label, chat.cid, tid],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if exists {
-            return crate::mirror::upsert(
-                &db,
-                "topics",
-                &[
-                    ("account", label.clone().into()),
-                    ("chat_id", chat.cid.into()),
-                    ("topic_id", tid.into()),
-                ],
-                &patch,
-            );
+    op.app.mirror.update(label, |db, changes| {
+        changes.push(Change::Chat(chat.cid));
+        let key = format!("topics:{label}:{}", chat.cid);
+        if let Some(tid) = chat.topic {
+            let exists = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM topics WHERE account=? AND chat_id=? AND topic_id=?)",
+                params![label, chat.cid, tid],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if exists {
+                return crate::mirror::upsert(
+                    db,
+                    "topics",
+                    &[
+                        ("account", label.clone().into()),
+                        ("chat_id", chat.cid.into()),
+                        ("topic_id", tid.into()),
+                    ],
+                    &patch,
+                );
+            }
         }
-    }
-    db.execute("DELETE FROM sync_state WHERE key=?", [key])?;
-    Ok(())
+        db.execute("DELETE FROM sync_state WHERE key=?", [key])?;
+        Ok(())
+    })
 }
 
 fn created_topic(
@@ -128,9 +130,11 @@ fn created_topic(
         _ => None,
     });
     if let Some(id) = ids.next() {
-        ensure!(id > 0 && ids.next().is_none(), "{UNKNOWN}");
+        ensure!(id > 1 && ids.next().is_none(), "{UNKNOWN}");
         return Ok(id);
     }
+    // A concurrent topic with the same title can be present in the update
+    // batch. Only use the service fallback for an outgoing, unmapped create.
     let mut matched = None;
     for update in updates(response) {
         let service = match update {
@@ -139,10 +143,14 @@ fn created_topic(
             _ => continue,
         };
         if let e::Message::Service(s) = service
+            && s.out
             && PeerId::from(&s.peer_id) == peer
             && let e::MessageAction::TopicCreate(c) = &s.action
             && c.title == request.title
-            && s.id > 0
+            && s.id > 1
+            && !updates(response)
+                .iter()
+                .any(|u| matches!(u,e::Update::MessageId(m) if m.id == s.id))
         {
             ensure!(matched.is_none(), "{UNKNOWN}");
             matched = Some(s.id);
@@ -177,7 +185,7 @@ async fn topic(
             send_as: None,
         };
         let response = op.apply(&request).await?;
-        cache(patch_topic(op, chat, Value::Null));
+        op.inbox_change(patch_topic(op, chat, Value::Null));
         data["topic_id"] = json!(created_topic(&response, chat.peer.id, &request)?);
         return Ok(());
     }
@@ -207,7 +215,7 @@ async fn topic(
         .await?;
         patch
     };
-    cache(patch_topic(op, chat, patch));
+    op.inbox_change(patch_topic(op, chat, patch));
     Ok(())
 }
 
@@ -273,7 +281,7 @@ async fn toggle(
         _ => bail!("INVALID_ARGUMENT: unsupported dialog toggle"),
     };
     if chat.topic.is_some() {
-        cache(patch_topic(op, chat, patch));
+        op.inbox_change(patch_topic(op, chat, patch));
     } else {
         op.patch_chat(patch);
     }
@@ -355,8 +363,74 @@ pub async fn triage(app: &App, account: &Account, args: &Value) -> Result<Output
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grammers_client::{Client, SenderPool, session::storages::MemorySession};
-    use std::{fs, sync::Arc};
+    use std::fs;
+
+    #[test]
+    fn topic_creation_cannot_borrow_another_request_or_incoming_event() {
+        let peer = PeerId::channel(10).unwrap();
+        let request = rpc::CreateForumTopic {
+            peer: peer.to_ambient_ref().into(),
+            title: "News".into(),
+            title_missing: false,
+            icon_color: None,
+            icon_emoji_id: None,
+            random_id: 27,
+            send_as: None,
+        };
+        let event = |out| {
+            let message = t::MessageService {
+                id: 8,
+                out,
+                peer_id: peer.into(),
+                from_id: None,
+                date: 1,
+                mentioned: false,
+                media_unread: false,
+                reactions_are_possible: false,
+                silent: false,
+                post: false,
+                legacy: false,
+                saved_peer_id: None,
+                reply_to: None,
+                reactions: None,
+                ttl_period: None,
+                action: t::MessageActionTopicCreate {
+                    title_missing: false,
+                    title: "News".into(),
+                    icon_color: 1,
+                    icon_emoji_id: None,
+                }
+                .into(),
+            }
+            .into();
+            t::UpdateNewChannelMessage {
+                message,
+                pts: 1,
+                pts_count: 1,
+            }
+            .into()
+        };
+        let mapped = |random_id, id| t::UpdateMessageId { random_id, id }.into();
+        let result = |updates| {
+            created_topic(
+                &t::Updates {
+                    updates,
+                    users: vec![],
+                    chats: vec![],
+                    date: 1,
+                    seq: 1,
+                }
+                .into(),
+                peer,
+                &request,
+            )
+        };
+        assert!(result(vec![event(false)]).is_err());
+        assert!(result(vec![event(true), mapped(99, 8)]).is_err());
+        assert!(result(vec![mapped(27, 1)]).is_err());
+        assert_eq!(result(vec![event(true)]).unwrap(), 8);
+        assert_eq!(result(vec![event(false), mapped(27, 9)]).unwrap(), 9);
+    }
 
     #[test]
     fn only_topic_actions_accept_topic_scope() -> Result<()> {
@@ -429,6 +503,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confirmed_inbox_changes_notify_subscribers_and_fence_old_snapshots() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = crate::Config::from_values(Default::default(), &dir.path().join("offline.env"))?;
+        let app = App::start(cfg, true).await?;
+        let account = Account::offline("default", 7);
+        let op = Mutation {
+            app: &app,
+            account: &account,
+            tool: "triage",
+            action: "unread_mark",
+            cid: Some(7),
+        };
+        let mut inbox = app.inbox_updates();
+        let started = std::time::Instant::now();
+        op.patch_chat(json!({"unread_mark":true,"in_dialogs":true}));
+        assert!(inbox.has_changed()?);
+        inbox.borrow_and_update();
+        app.mirror.snapshot(&account.label, started, |_, changed| {
+            assert!(changed.contains(&Change::Chat(7)));
+            Ok(())
+        })?;
+        op.inbox_change(Err(anyhow::anyhow!("MIRROR_ERROR: offline")));
+        assert!(!inbox.has_changed()?);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn audit_precedes_local_changes_and_grants_are_independent() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let cfg = crate::Config::from_values(
@@ -440,12 +541,7 @@ mod tests {
             &dir.path().join("offline.env"),
         )?;
         let app = App::start(cfg, true).await?;
-        // Never start the sender runner. No Telegram connection exists in this test.
-        let account = Account {
-            label: "default".into(),
-            user_id: 7,
-            client: Client::new(SenderPool::new(Arc::new(MemorySession::default()), 1).handle),
-        };
+        let account = Account::offline("default", 7);
         assert!(grant(&app, "forward").is_ok());
         assert!(grant(&app, "send").is_err());
         let err = message_action(&app, &account, &json!({"action":"forward"}))
@@ -470,12 +566,7 @@ mod tests {
             action: "set_alias",
             cid: Some(7),
         };
-        let chat = Target {
-            peer: PeerId::user(7).unwrap().to_ambient_ref(),
-            cid: 7,
-            topic: None,
-            topic_top: None,
-        };
+        let chat = Target::offline(PeerId::user(7).unwrap(), None);
         let args = json!({"alias":"Friends"});
         let mut data = json!({});
         let file = app.config.data_dir.join("audit.jsonl");

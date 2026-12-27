@@ -212,10 +212,15 @@ impl Reader<'_> {
             .min(cap - scanned);
             let mut page = unpack(self.page(w, bound, size as i32).await?, scanned)?;
             pages += 1;
-            self.entities(page.chats, page.users);
+            self.entities(page.chats, page.users).await?;
             if page.messages.is_empty() {
                 more = false;
                 break;
+            }
+            if scheduled {
+                // Scheduled IDs belong to a separate namespace and edited
+                // send dates need not be monotone in ID order.
+                page.messages.sort_by_key(|m| std::cmp::Reverse(m.id()));
             }
             if w.ascending {
                 page.messages.reverse();
@@ -225,6 +230,11 @@ impl Reader<'_> {
             for m in &page.messages {
                 self.scanned += 1;
                 scanned += 1;
+                if !matches!(self.mode, Mode::Calls)
+                    && record::chat_id(m).is_some_and(|id| Some(id) != self.peer.map(cid))
+                {
+                    continue;
+                }
                 let mid = m.id();
                 if mid <= 0
                     || (bound != 0
@@ -309,6 +319,31 @@ impl Reader<'_> {
         self.truncated = ids.len() > cap;
         for chunk in ids[..ids.len().min(cap)].chunks(PAGE) {
             self.charge("history")?;
+            if matches!(self.mode, Mode::Scheduled) {
+                let result = self
+                    .account
+                    .client
+                    .invoke(&f::messages::GetScheduledMessages {
+                        peer: peer.into(),
+                        id: chunk.to_vec(),
+                    })
+                    .await?;
+                let page = unpack(result, 0)?;
+                self.entities(page.chats, page.users).await?;
+                self.scanned += page.messages.len();
+                let mut messages: HashMap<_, _> = page
+                    .messages
+                    .iter()
+                    .filter(|m| record::chat_id(m) == Some(cid(peer)))
+                    .map(|m| (m.id(), m))
+                    .collect();
+                for wanted in chunk {
+                    if let Some(row) = messages.remove(wanted).and_then(|m| self.serialize(m, w)) {
+                        out.push(row);
+                    }
+                }
+                continue;
+            }
             let messages = self.account.client.get_messages_by_id(peer, chunk).await?;
             for (&wanted, m) in chunk.iter().zip(messages) {
                 let Some(m) = m else { continue };
@@ -332,6 +367,16 @@ impl Reader<'_> {
 
     pub(super) async fn context(&mut self, center: i32, mut w: Window) -> Result<Vec<Value>> {
         let peer = self.peer.context("INVALID_ARGUMENT: chat required")?;
+        w.limit = self.args["context_size"]
+            .as_i64()
+            .unwrap_or(5)
+            .clamp(0, MAX_CONTEXT as i64) as usize;
+        if matches!(self.mode, Mode::Scheduled) {
+            let page = unpack(self.page(w, 0, PAGE as i32).await?, 0)?;
+            self.scanned += page.messages.len();
+            self.entities(page.chats, page.users).await?;
+            return self.scheduled_context(center, w, &page.messages);
+        }
         let m = session::verified(self.app, self.account, peer, center, w.topic).await?;
         self.scanned += 1;
         if let Some(p) = m.peer() {
@@ -346,15 +391,10 @@ impl Reader<'_> {
                 .get(&cid(peer))
                 .is_some_and(|c| c["is_forum"] == true),
         );
-        w.limit = self.args["context_size"]
-            .as_i64()
-            .unwrap_or(5)
-            .clamp(0, MAX_CONTEXT as i64) as usize;
-        let mut rows = vec![record::contextual(
-            &m.raw,
-            self.peers.get(&cid(peer)),
-            Some(self.account.user_id),
-        )];
+        let Some(center_row) = self.serialize(&m.raw, w) else {
+            return Ok(vec![]);
+        };
+        let mut rows = vec![center_row];
         if w.limit > 0 {
             let mut prior = self
                 .scan(Window {
@@ -379,6 +419,30 @@ impl Reader<'_> {
         Ok(rows)
     }
 
+    pub(super) fn scheduled_context(
+        &self,
+        center: i32,
+        mut w: Window,
+        messages: &[e::Message],
+    ) -> Result<Vec<Value>> {
+        let target = messages
+            .iter()
+            .find(|m| m.id() == center && record::chat_id(m) == self.peer.map(cid))
+            .context("MESSAGE_NOT_FOUND: scheduled message unavailable")?;
+        let Some(center_row) = self.serialize(target, w) else {
+            return Ok(vec![]);
+        };
+        w.topic = center_row["topic_id"].as_i64().map(|n| n as i32);
+        let mut rows = messages
+            .iter()
+            .filter_map(|m| self.serialize(m, w))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|row| row["id"].as_i64());
+        let index = rows.partition_point(|row| row["id"].as_i64() < Some(i64::from(center)));
+        let end = (index + w.limit + 1).min(rows.len());
+        Ok(rows.drain(index.saturating_sub(w.limit)..end).collect())
+    }
+
     async fn unread(&mut self, topic: Option<i32>) -> Result<Option<Unread>> {
         let peer = self.peer.context("INVALID_ARGUMENT: chat required")?;
         let target = cid(peer);
@@ -392,10 +456,12 @@ impl Reader<'_> {
                     topics: vec![tid],
                 })
                 .await?;
-            self.entities(page.chats, page.users);
+            self.entities(page.chats, page.users).await?;
             // Never substitute the dialog's read position for a missing topic.
             return Ok(page.topics.into_iter().find_map(|topic| match topic {
-                e::ForumTopic::Topic(t) if t.id == tid && record::signed(&t.peer) == target => {
+                e::ForumTopic::Topic(t)
+                    if !t.short && t.id == tid && record::signed(&t.peer) == target =>
+                {
                     Some(Unread {
                         read: t.read_inbox_max_id,
                         count: t.unread_count,
@@ -416,7 +482,7 @@ impl Reader<'_> {
                 peers: vec![t::InputDialogPeer { peer: peer.into() }.into()],
             })
             .await?;
-        self.entities(page.chats, page.users);
+        self.entities(page.chats, page.users).await?;
         Ok(page.dialogs.into_iter().find_map(|dialog| match dialog {
             e::Dialog::Dialog(d) if record::signed(&d.peer) == target => Some(Unread {
                 read: d.read_inbox_max_id,
@@ -438,17 +504,19 @@ impl Reader<'_> {
                 }
                 if u.mark && u.count == 0 {
                     self.meta["unread_mark_fallback"] = json!(true);
+                } else if u.count == 0 {
+                    w.limit = 0;
                 } else if u.read > 0 {
                     w.after = w.after.max(Some(u.read));
                     w.ascending = self.args["reverse"].as_bool().unwrap_or(w.before.is_none());
                     fallback = u.mark && initial.after.is_none();
-                } else if u.count == 0 {
-                    w.limit = 0;
                 } else {
                     w.limit = w.limit.min(u.count.max(0) as usize);
                 }
             } else {
                 self.meta["unread_state_unavailable"] = json!(true);
+                self.truncated = true;
+                w.limit = 0;
             }
         }
         let mut rows = self.scan(w).await?;

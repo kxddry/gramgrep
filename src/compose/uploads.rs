@@ -5,7 +5,7 @@ use std::{
     io::{Seek, SeekFrom},
     path::Path,
     pin::Pin,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, Mutex},
     task::{Context as TaskContext, Poll},
     time::Duration,
 };
@@ -13,10 +13,23 @@ use tokio::{
     io::{AsyncRead, ReadBuf},
     task::JoinHandle,
 };
+use tokio_util::sync::CancellationToken;
 
 const MAX_ACTIVE: usize = 8;
 const IDLE: Duration = Duration::from_secs(300);
 const INVALID: &str = "INVALID_UPLOAD: expired, in use, consumed or changed upload";
+
+// grammers wraps saveFilePart RPC failures in io::Error. Recover Telegram's
+// flood-wait value so the account cooldown applies to subsequent calls.
+fn upload_error(err: std::io::Error) -> anyhow::Error {
+    if let Some(inner) = err.into_inner()
+        && let Ok(rpc) = inner.downcast::<grammers_client::InvocationError>()
+        && matches!(*rpc, grammers_client::InvocationError::Rpc(_))
+    {
+        return (*rpc).into();
+    }
+    anyhow::anyhow!("UPLOAD_FAILED: file transfer failed")
+}
 pub(super) fn paths(a: &Value) -> Result<Vec<&str>> {
     let paths = match (&a["file_path"], &a["file_paths"]) {
         (Value::Null, Value::Null) => vec![],
@@ -89,7 +102,6 @@ impl AsyncRead for Reader {
 }
 type Scope = [u8; 32];
 struct Ticket {
-    scope: Scope,
     task: JoinHandle<Result<Staged>>,
     progress: Shared,
 }
@@ -103,29 +115,40 @@ struct Slot {
     idle: Option<Ticket>,
     generation: u64,
 }
-static ACTIVE: LazyLock<Mutex<HashMap<String, Slot>>> = LazyLock::new(Default::default);
+#[derive(Default)]
+pub(crate) struct Uploads {
+    active: Mutex<HashMap<String, Slot>>,
+}
+
 // A live call owns the task exclusively. Cancellation removes the reservation and aborts staging.
-struct Lease {
+pub(super) struct Lease {
+    uploads: Arc<Uploads>,
     token: String,
     ticket: Option<Ticket>,
 }
 impl Drop for Lease {
     fn drop(&mut self) {
         if self.ticket.is_some() {
-            ACTIVE.lock().unwrap().remove(&self.token);
+            self.uploads.active.lock().unwrap().remove(&self.token);
         }
     }
 }
-impl Lease {
-    fn acquire(token: Option<&str>, scope: Scope, start: impl FnOnce() -> Ticket) -> Result<Self> {
-        let mut active = ACTIVE.lock().unwrap();
+impl Uploads {
+    fn acquire(
+        self: &Arc<Self>,
+        token: Option<&str>,
+        scope: Scope,
+        start: impl FnOnce() -> Ticket,
+    ) -> Result<Lease> {
+        let mut active = self.active.lock().unwrap();
         if let Some(token) = token {
             let ticket = active
                 .get_mut(token)
                 .filter(|s| s.scope == scope)
                 .and_then(|s| s.idle.take())
                 .context(INVALID)?;
-            return Ok(Self {
+            return Ok(Lease {
+                uploads: self.clone(),
                 token: token.to_owned(),
                 ticket: Some(ticket),
             });
@@ -143,28 +166,35 @@ impl Lease {
         active.insert(
             token.clone(),
             Slot {
-                scope: ticket.scope,
+                scope,
                 idle: None,
                 generation: 0,
             },
         );
-        Ok(Self {
+        Ok(Lease {
+            uploads: self.clone(),
             token,
             ticket: Some(ticket),
         })
     }
-    fn pause(mut self) -> Value {
+}
+impl Lease {
+    fn pause(mut self, stop: CancellationToken) -> Value {
         let token = self.token.clone();
         let ticket = self.ticket.take().unwrap();
         let p = *ticket.progress.lock().unwrap();
-        let mut active = ACTIVE.lock().unwrap();
+        let mut active = self.uploads.active.lock().unwrap();
         let slot = active.get_mut(&token).unwrap();
         slot.idle = Some(ticket);
         slot.generation += 1;
         let generation = slot.generation;
+        let uploads = Arc::downgrade(&self.uploads);
         tokio::spawn(async move {
-            tokio::time::sleep(IDLE).await;
-            let mut active = ACTIVE.lock().unwrap();
+            stop.run_until_cancelled(tokio::time::sleep(IDLE)).await;
+            let Some(uploads) = uploads.upgrade() else {
+                return;
+            };
+            let mut active = uploads.active.lock().unwrap();
             if active
                 .get(&token)
                 .is_some_and(|s| s.idle.is_some() && s.generation == generation)
@@ -174,6 +204,33 @@ impl Lease {
         });
         json!({"sent":false,"status":"uploading","upload_id":self.token,"file_index":p.index,"uploaded_bytes":p.bytes,"file_bytes":p.total,"expires_in_sec":IDLE.as_secs(),"next":"Repeat send with identical arguments and this upload_id."})
     }
+
+    async fn wait(mut self, wait: Duration, stop: &CancellationToken) -> Result<Preparation> {
+        let ticket = self.ticket.as_mut().unwrap();
+        let task = stop
+            .run_until_cancelled(tokio::time::timeout(wait, &mut ticket.task))
+            .await
+            .context("CANCELLED: server shutting down")?;
+        match task {
+            Ok(task) => {
+                let staged = task
+                    .context("UPLOAD_FAILED: staging stopped")?
+                    .map_err(|err| {
+                        let index = ticket.progress.lock().unwrap().index;
+                        crate::actions::with_detail(err, json!({"sent":false,"file_index":index}))
+                    })?;
+                // A fresh call without an upload_id must not start another send
+                // while this one is still waiting for its Telegram receipt.
+                Ok(Preparation::Ready(staged, self))
+            }
+            Err(_) => Ok(Preparation::Uploading(self.pause(stop.clone()))),
+        }
+    }
+}
+
+pub(super) enum Preparation {
+    Ready(Staged, Lease),
+    Uploading(Value),
 }
 fn identity(file: &File) -> Result<Scope> {
     let m = file.metadata()?;
@@ -205,10 +262,10 @@ pub(super) async fn prepare(
     app: &App,
     account: &Account,
     a: &Value,
-    p: PeerRef,
+    target: Target,
     paths: Vec<&str>,
     started: std::time::Instant,
-) -> Result<Result<Staged, Value>> {
+) -> Result<Preparation> {
     ensure!(
         app.config.allow_upload,
         "FILE_SEND_DISABLED: explicit send capability required"
@@ -219,7 +276,8 @@ pub(super) async fn prepare(
     digest.update(serde_json::to_vec(&(
         &account.label,
         account.user_id,
-        cid(p),
+        target.cid,
+        target.topic,
         args,
     ))?);
     let mut files = vec![];
@@ -244,38 +302,40 @@ pub(super) async fn prepare(
     let scope = digest.finalize().into();
     let mode = a["file_mode"].as_str().unwrap_or("auto").to_owned();
     let voice = a["voice_note"] == true;
-    let mut lease = Lease::acquire(a["upload_id"].as_str(), scope, || {
+    let lease = app.uploads.acquire(a["upload_id"].as_str(), scope, || {
         let progress = Arc::new(Mutex::new(Progress {
             index: 1,
             bytes: 0,
             total: files[0].size,
         }));
         let task = tokio::spawn(stage(
-            app.clone(),
+            Worker {
+                decoder: app.decoder.clone(),
+                limits: app.limits.clone(),
+            },
             account.clone(),
-            p,
+            target.peer,
             files,
             mode,
             voice,
             progress.clone(),
         ));
-        Ticket {
-            scope,
-            task,
-            progress,
-        }
+        Ticket { task, progress }
     })?;
     let secs = app.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as f64;
     // Reserve time for confirmation and returning the continuation to the caller.
     let remaining = (secs - started.elapsed().as_secs_f64()).max(0.);
     let wait = Duration::from_secs_f64((remaining * 0.75).min(40.0));
-    match tokio::time::timeout(wait, &mut lease.ticket.as_mut().unwrap().task).await {
-        Ok(task) => Ok(Ok(task.context("UPLOAD_FAILED: staging stopped")??)),
-        Err(_) => Ok(Err(lease.pause())),
-    }
+    lease.wait(wait, &app.stop).await
+}
+// An idle ticket owns its worker. Capturing App here would keep that
+// same ticket and its open files alive after the last server handle drops.
+struct Worker {
+    decoder: Arc<tokio::sync::Semaphore>,
+    limits: Arc<crate::rate::Limits>,
 }
 async fn stage(
-    app: App,
+    worker: Worker,
     account: Account,
     p: PeerRef,
     mut files: Vec<Source>,
@@ -285,10 +345,15 @@ async fn stage(
 ) -> Result<Staged> {
     let mut staged = Staged::default();
     let album = files.len() > 1;
-    for src in &mut files {
+    for (i, src) in files.iter_mut().enumerate() {
         let mime = mime_guess::from_path(&src.name).first_or_octet_stream();
         if mode == "video" || mode == "auto" && mime.type_() == "video" {
-            let _permit = app.decoder.acquire().await?;
+            *progress.lock().unwrap() = Progress {
+                index: i + 1,
+                bytes: 0,
+                total: src.size,
+            };
+            let _permit = worker.decoder.acquire().await?;
             src.video = Some(probe::video(&mut src.file).await?);
         }
     }
@@ -303,7 +368,9 @@ async fn stage(
             .to_string();
         let mut attributes = vec![];
         let mut thumb = None;
-        app.charge(&account.label, "upload", Some(cid(p)))?;
+        worker
+            .limits
+            .charge(&account.label, "upload", Some(cid(p)))?;
         if let Some(v) = src.video.as_mut() {
             mime_type = v.mime.into();
             src.name = Path::new(&src.name)
@@ -317,13 +384,14 @@ async fn stage(
                     account
                         .client
                         .upload_stream(&mut bytes, size, "preview.jpg".into())
-                        .await?
+                        .await
+                        .map_err(upload_error)?
                         .raw,
                 );
             }
             staged.videos.push(v.report(i + 1));
         } else if voice {
-            let _permit = app.decoder.acquire().await?;
+            let _permit = worker.decoder.acquire().await?;
             attributes.push(probe::voice(&mut src.file).await.into());
             mime_type = "audio/ogg".into();
         }
@@ -336,7 +404,7 @@ async fn stage(
             .client
             .upload_stream(&mut reader, src.size, src.name.clone())
             .await
-            .context("UPLOAD_FAILED: file transfer failed")?
+            .map_err(upload_error)?
             .raw;
         let mut media =
             if mode == "auto" && matches!(mime_type.as_str(), "image/jpeg" | "image/png") {
@@ -391,11 +459,11 @@ async fn stage(
         }
         staged.media.push(media);
     }
-    for src in files {
-        ensure!(
-            src.stamp == identity(&src.file)?,
-            "UPLOAD_CHANGED: attachment changed during upload"
-        )
+    for (i, src) in files.into_iter().enumerate() {
+        if identity(&src.file).ok() != Some(src.stamp) {
+            progress.lock().unwrap().index = i + 1;
+            bail!("UPLOAD_CHANGED: attachment changed during upload");
+        }
     }
     Ok(staged)
 }
@@ -442,6 +510,19 @@ fn reference(m: e::MessageMedia) -> Result<e::InputMedia> {
 mod tests {
     use super::*;
     #[test]
+    fn wrapped_upload_flood_wait_retains_retry_after() {
+        let rpc = grammers_client::InvocationError::Rpc(grammers_client::sender::RpcError {
+            code: 420,
+            name: "FLOOD_WAIT".into(),
+            value: Some(37),
+            caused_by: None,
+        });
+        let err = upload_error(std::io::Error::other(rpc));
+        let failure = crate::failure(&err);
+        assert_eq!(failure["error"]["code"], "FLOOD_WAIT");
+        assert_eq!(failure["error"]["retry_after_sec"], 37);
+    }
+    #[test]
     fn validate_album_and_voice() {
         for a in [
             json!({"file_paths":["a"]}),
@@ -456,22 +537,111 @@ mod tests {
         assert_eq!(paths(&json!({"file_paths":["a","b"]})).unwrap(), ["a", "b"]);
     }
     #[tokio::test]
+    async fn idle_upload_is_private_to_its_server_and_does_not_keep_it_alive() {
+        let scope = [11; 32];
+        let uploads = Arc::new(Uploads::default());
+        let weak = Arc::downgrade(&uploads);
+        let second = Arc::new(Uploads::default());
+        let start = || Ticket {
+            progress: Default::default(),
+            task: tokio::spawn(std::future::pending()),
+        };
+        let token = uploads
+            .acquire(None, scope, start)
+            .unwrap()
+            .pause(CancellationToken::new());
+        assert!(
+            second
+                .acquire(token["upload_id"].as_str(), scope, || unreachable!())
+                .is_err()
+        );
+        let _independent = second.acquire(None, scope, start).unwrap();
+        drop(uploads);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_aborts_pending_staging_and_expires_the_resume_token() {
+        let scope = [8; 32];
+        let stop = CancellationToken::new();
+        let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+        let uploads = Arc::new(Uploads::default());
+        let lease = uploads
+            .acquire(None, scope, || Ticket {
+                progress: Default::default(),
+                task: tokio::spawn(async move {
+                    let _guard = sender;
+                    std::future::pending().await
+                }),
+            })
+            .unwrap();
+        let data = lease.pause(stop.clone());
+        stop.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), receiver)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            uploads
+                .acquire(data["upload_id"].as_str(), scope, || unreachable!())
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_failure_preserves_a_non_delivery_receipt() {
+        let uploads = Arc::new(Uploads::default());
+        let lease = uploads
+            .acquire(None, [9; 32], || Ticket {
+                progress: Arc::new(Mutex::new(Progress {
+                    index: 2,
+                    bytes: 0,
+                    total: 5,
+                })),
+                task: tokio::spawn(async { bail!("VIDEO_MISMATCH: album not sent") }),
+            })
+            .unwrap();
+        let err = lease
+            .wait(Duration::from_secs(1), &CancellationToken::new())
+            .await
+            .err()
+            .unwrap();
+        let result = crate::failure(&err);
+        assert_eq!(result["error"]["code"], "VIDEO_MISMATCH");
+        assert_eq!(
+            result["error"]["detail"],
+            json!({"file_index":2,"sent":false})
+        );
+    }
+
+    #[tokio::test]
     async fn continuation_is_bound_exclusive_and_consumed() {
         let scope = [7; 32];
-        let lease = Lease::acquire(None, scope, || Ticket {
-            scope,
-            progress: Default::default(),
-            task: tokio::spawn(async { Ok(Staged::default()) }),
-        })
-        .unwrap();
-        let data = lease.pause();
+        let uploads = Arc::new(Uploads::default());
+        let lease = uploads
+            .acquire(None, scope, || Ticket {
+                progress: Default::default(),
+                task: tokio::spawn(async { Ok(Staged::default()) }),
+            })
+            .unwrap();
+        let stop = CancellationToken::new();
+        let data = lease.pause(stop.clone());
         let token = data["upload_id"].as_str();
         assert_eq!(data["sent"], false);
-        assert!(Lease::acquire(token, [0; 32], || unreachable!()).is_err());
-        assert!(Lease::acquire(None, scope, || unreachable!()).is_err());
-        let next = Lease::acquire(token, scope, || unreachable!()).unwrap();
-        assert!(Lease::acquire(token, scope, || unreachable!()).is_err());
-        drop(next);
-        assert!(Lease::acquire(token, scope, || unreachable!()).is_err());
+        assert!(uploads.acquire(token, [0; 32], || unreachable!()).is_err());
+        assert!(uploads.acquire(None, scope, || unreachable!()).is_err());
+        let next = uploads.acquire(token, scope, || unreachable!()).unwrap();
+        assert!(uploads.acquire(token, scope, || unreachable!()).is_err());
+        let Preparation::Ready(_, sending) =
+            next.wait(Duration::from_secs(1), &stop).await.unwrap()
+        else {
+            panic!("staging should have finished")
+        };
+        assert!(uploads.acquire(None, scope, || unreachable!()).is_err());
+        assert!(uploads.acquire(token, scope, || unreachable!()).is_err());
+        drop(sending);
+        assert!(uploads.acquire(token, scope, || unreachable!()).is_err());
     }
 }

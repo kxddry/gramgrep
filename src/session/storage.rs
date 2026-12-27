@@ -30,7 +30,16 @@ struct SessionFields {
 #[serde(transparent)]
 struct Stored(#[serde(with = "SessionFields")] SessionData);
 
-fn owner(data: &SessionData) -> Result<Option<PeerId>> {
+pub(super) fn peer_id(peer: &PeerInfo) -> Option<PeerId> {
+    match *peer {
+        PeerInfo::User { id, .. } => PeerId::user(id),
+        PeerInfo::Chat { id } if id > 0 => PeerId::chat(id),
+        PeerInfo::Chat { .. } => None,
+        PeerInfo::Channel { id, .. } => super::channel_id(id),
+    }
+}
+
+fn owner(data: &SessionData) -> Result<PeerId> {
     ensure!(
         data.dc_options.contains_key(&data.home_dc)
             && data.dc_options.iter().all(|(id, dc)| *id == dc.id)
@@ -38,32 +47,50 @@ fn owner(data: &SessionData) -> Result<Option<PeerId>> {
                 .updates_state
                 .channels
                 .iter()
-                .all(|c| PeerId::channel(c.id).is_some()),
+                .all(|c| super::channel_id(c.id).is_some()),
         "SESSION_INVALID: invalid datacenter or channel state"
     );
     let mut me = None;
     for (key, peer) in &data.peer_infos {
-        let id = match peer {
-            PeerInfo::User { id, .. } => PeerId::user(*id),
-            PeerInfo::Chat { id } => PeerId::chat(*id),
-            PeerInfo::Channel { id, .. } => PeerId::channel(*id),
-        };
+        let id = peer_id(peer);
         ensure!(
             id == Some(*key),
             "SESSION_INVALID: inconsistent peer identity"
         );
-        if matches!(
-            peer,
-            PeerInfo::User {
-                is_self: Some(true),
-                ..
-            }
-        ) {
+        if let PeerInfo::User {
+            is_self: Some(true),
+            bot,
+            ..
+        } = peer
+        {
+            ensure!(
+                *bot == Some(false),
+                "SESSION_INVALID: expected a user session"
+            );
             ensure!(me.is_none(), "SESSION_INVALID: ambiguous session owner");
             me = id;
         }
     }
-    Ok(me)
+    me.context("SESSION_INVALID: missing session owner")
+}
+
+fn decode(file: &File) -> Result<(Stored, PeerId)> {
+    let data = serde_json::from_reader::<_, Stored>(BufReader::new(file))
+        .map_err(|_| anyhow::anyhow!("SESSION_INVALID: expected a native tdotme session"))?;
+    let me = owner(&data.0)?;
+    Ok((data, me))
+}
+
+/// Validate a freshly opened, locked session file without contacting Telegram.
+pub fn validate_file(file: &File) -> Result<()> {
+    let (Stored(data), _) = decode(file)?;
+    ensure!(
+        data.dc_options
+            .get(&data.home_dc)
+            .is_some_and(|dc| dc.auth_key.is_some()),
+        "AUTH_REQUIRED: missing Telegram authorization key"
+    );
+    Ok(())
 }
 
 struct Snapshot {
@@ -73,6 +100,39 @@ struct Snapshot {
     me: Option<PeerId>,
     active: bool,
     dirty: bool,
+}
+
+#[cfg(windows)]
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+#[cfg(any(unix, windows))]
+fn same_file(file: &File, path: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
+    let (held, current) = (file.metadata()?, path.symlink_metadata()?);
+    #[cfg(windows)]
+    use cap_fs_ext::MetadataExt;
+    #[cfg(windows)]
+    let (held, current) = {
+        use cap_fs_ext::OsMetadataExt;
+        use cap_std::fs::Metadata;
+        use std::os::windows::fs::OpenOptionsExt;
+        const REPARSE_POINT: u32 = 0x400;
+        let current = OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(path)?;
+        let current = Metadata::from_file(&current)?;
+        if current.file_attributes() & REPARSE_POINT != 0 {
+            return Ok(false);
+        }
+        (Metadata::from_file(file)?, current)
+    };
+    Ok(current.is_file()
+        && current.nlink() == 1
+        && held.dev() == current.dev()
+        && held.ino() == current.ino())
 }
 
 fn open_locked(path: &Path) -> Result<Option<File>> {
@@ -92,20 +152,24 @@ fn open_locked(path: &Path) -> Result<Option<File>> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(OPEN_REPARSE_POINT);
+    }
     let file = options.read(true).open(path)?;
     file.try_lock()
         .context("SESSION_BUSY: another process is using this session")?;
+    #[cfg(any(unix, windows))]
+    ensure!(
+        same_file(&file, path)?,
+        "SESSION_INVALID: replaced or linked session file"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let opened = file.metadata()?;
-        let info = path.symlink_metadata()?;
         ensure!(
-            opened.dev() == info.dev() && opened.ino() == info.ino() && opened.nlink() == 1,
-            "SESSION_INVALID: replaced or linked session file"
-        );
-        ensure!(
-            opened.mode() & 0o077 == 0,
+            file.metadata()?.mode() & 0o077 == 0,
             "SESSION_INSECURE: set session permissions to 0600"
         );
     }
@@ -113,20 +177,44 @@ fn open_locked(path: &Path) -> Result<Option<File>> {
 }
 
 impl Snapshot {
+    fn merge(&mut self, peer: PeerInfo, id: PeerId) {
+        use std::collections::hash_map::Entry;
+        match self.data.0.peer_infos.entry(id) {
+            Entry::Vacant(slot) => {
+                slot.insert(peer);
+                self.dirty = true;
+            }
+            Entry::Occupied(mut slot) => {
+                let mut merged = slot.get().clone();
+                merged.extend_info(&peer);
+                if merged != *slot.get() {
+                    slot.insert(merged);
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
     fn save(&mut self) -> io::Result<()> {
         if !self.active || !self.dirty {
             return Ok(());
         }
         let dir = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         #[cfg(unix)]
-        if let Some(file) = &self.file {
-            use std::os::unix::fs::MetadataExt;
-            let held = file.metadata()?;
-            let actual = self.path.symlink_metadata()?;
-            if held.dev() != actual.dev() || held.ino() != actual.ino() || actual.nlink() != 1 {
-                return Err(io::Error::other("session path changed while locked"));
+        let directory = {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags((OFlags::NOFOLLOW | OFlags::DIRECTORY).bits() as i32)
+                .open(dir)?;
+            if file.metadata()?.mode() & 0o022 != 0 {
+                return Err(io::Error::other(
+                    "session directory is writable by other users",
+                ));
             }
-        }
+            file
+        };
         let mut tmp = NamedTempFile::new_in(dir)?;
         {
             let mut writer = BufWriter::new(&mut tmp);
@@ -136,13 +224,27 @@ impl Snapshot {
         tmp.as_file().sync_all()?;
         // Keep the new inode locked across the rename, then release the old lock.
         tmp.as_file().try_lock().map_err(io::Error::other)?;
+        #[cfg(any(unix, windows))]
+        if !same_file(tmp.as_file(), tmp.path())? {
+            return Err(io::Error::other("staged session file was replaced"));
+        }
+        #[cfg(any(unix, windows))]
+        if let Some(file) = &self.file
+            && !same_file(file, &self.path)?
+        {
+            return Err(io::Error::other("session path changed while locked"));
+        }
         self.file = Some(if self.file.is_some() {
             tmp.persist(&self.path)?
         } else {
             tmp.persist_noclobber(&self.path)?
         });
         #[cfg(unix)]
-        File::open(dir)?.sync_all()?;
+        if directory.sync_all().is_err() {
+            // The new credentials are already visible. Reporting a failed
+            // login here would revoke them and leave an unusable session.
+            tracing::warn!("Session saved, but directory sync failed");
+        }
         self.dirty = false;
         Ok(())
     }
@@ -156,8 +258,8 @@ impl Drop for Snapshot {
     }
 }
 
-// MemorySession has no snapshot accessor. Keep a serializable copy of changed
-// entries, including the merged peer info, under a single writer lock.
+// Keep synchronous DC lookups and update-state handling in grammers. The
+// potentially large peer cache lives only in the serializable snapshot.
 pub(super) struct NativeSession {
     memory: MemorySession,
     writer: Arc<Mutex<Snapshot>>,
@@ -178,6 +280,10 @@ impl NativeSession {
     }
 
     pub async fn open(path: PathBuf, login: bool) -> Result<Arc<Self>> {
+        tokio::task::spawn_blocking(move || Self::load(path, login)).await?
+    }
+
+    fn load(path: PathBuf, login: bool) -> Result<Arc<Self>> {
         let parent = path.parent().context("SESSION_INVALID: no directory")?;
         if login {
             let mut dir = fs::DirBuilder::new();
@@ -203,20 +309,24 @@ impl NativeSession {
             }
         }
         let file = open_locked(&path)?;
-        let data = if let Some(file) = &file {
-            serde_json::from_reader::<_, Stored>(BufReader::new(file))
-                .map_err(|_| anyhow::anyhow!("SESSION_INVALID: expected a native tdotme session"))?
+        let (data, me) = if let Some(file) = &file {
+            let (data, me) = decode(file)?;
+            (data, Some(me))
         } else {
             ensure!(login, "AUTH_REQUIRED: log in to this account first");
-            Stored(SessionData::default())
+            (Stored(SessionData::default()), None)
         };
-        Self::from_data(path, file, data).await
+        Ok(Self::from_data(path, file, data, me))
     }
 
-    async fn from_data(path: PathBuf, file: Option<File>, data: Stored) -> Result<Arc<Self>> {
-        let me = owner(&data.0)?;
-        let memory = MemorySession::default();
-        data.0.import_to(&memory).await?;
+    fn from_data(path: PathBuf, file: Option<File>, data: Stored, me: Option<PeerId>) -> Arc<Self> {
+        let mut state = SessionData {
+            home_dc: data.0.home_dc,
+            updates_state: data.0.updates_state.clone(),
+            ..Default::default()
+        };
+        state.dc_options.extend(data.0.dc_options.clone());
+        let memory = MemorySession::from(state);
         let writer = Arc::new(Mutex::new(Snapshot {
             path,
             file,
@@ -225,22 +335,38 @@ impl NativeSession {
             active: false,
             dirty: false,
         }));
-        Ok(Arc::new(Self { memory, writer }))
+        Arc::new(Self { memory, writer })
     }
 
-    // Never carry cached access hashes or update positions into a new login.
+    // Keep the owner binding even after expiry, but no old keys, access
+    // hashes or update positions may pass into the new login.
     pub async fn fresh(&self) -> Result<Arc<Self>> {
         let mut state = self.writer.lock().await;
-        Self::from_data(
+        ensure!(
+            !state.active,
+            "SESSION_BUSY: cannot replace an active session"
+        );
+        Ok(Self::from_data(
             state.path.clone(),
             state.file.take(),
             Stored(SessionData::default()),
-        )
-        .await
+            state.me,
+        ))
     }
 
     pub async fn activate(&self, user: PeerInfo) -> Result<()> {
-        let id = user.id();
+        ensure!(
+            matches!(
+                user,
+                PeerInfo::User {
+                    is_self: Some(true),
+                    bot: Some(false),
+                    ..
+                }
+            ),
+            "IDENTITY_MISMATCH: expected the signed-in user"
+        );
+        let id = peer_id(&user).context("SESSION_INVALID: invalid user")?;
         let mut state = self.writer.clone().lock_owned().await;
         ensure!(
             state.me.is_none_or(|old| old == id),
@@ -250,14 +376,7 @@ impl NativeSession {
             self.has_auth_key()?,
             "SESSION_INVALID: missing authorization key"
         );
-        self.memory.cache_peer(user).await?;
-        let info = self
-            .memory
-            .peer(id)
-            .await?
-            .context("SESSION_INVALID: missing user")?;
-        state.dirty |= state.data.0.peer_infos.get(&id) != Some(&info);
-        state.data.0.peer_infos.insert(id, info);
+        state.merge(user, id);
         state.me = Some(id);
         state.active = true;
         if let Err(e) = flush(state).await {
@@ -310,48 +429,34 @@ impl Session for NativeSession {
 
     fn peer(&self, id: PeerId) -> BoxFuture<'_, io::Result<Option<PeerInfo>>> {
         Box::pin(async move {
-            // MemorySession indexes users by their real ID only.
+            let state = self.writer.lock().await;
             let id = if id == PeerId::self_user() {
-                let Some(me) = self.writer.lock().await.me else {
+                let Some(me) = state.me else {
                     return Ok(None);
                 };
                 me
             } else {
                 id
             };
-            self.memory.peer(id).await.map_err(io::Error::other)
+            Ok(state.data.0.peer_infos.get(&id).cloned())
         })
     }
 
-    fn cache_peer(&self, peer: PeerInfo) -> BoxFuture<'_, io::Result<()>> {
-        self.cache_peers(vec![peer])
-    }
-
-    fn cache_peers(&self, peers: Vec<PeerInfo>) -> BoxFuture<'_, io::Result<()>> {
+    fn cache_peer(&self, mut peer: PeerInfo) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
-            let mut state = self.writer.clone().lock_owned().await;
-            for mut peer in peers {
-                let id = peer.id();
-                // Only the verified identity may own the session. A sparse
-                // dialog or update must not change this binding.
-                if let Some(me) = state.me
-                    && let PeerInfo::User { is_self, .. } = &mut peer
-                {
-                    *is_self = Some(me == id);
-                }
-                if state.data.0.peer_infos.get(&id) == Some(&peer) {
-                    continue;
-                }
-                self.memory
-                    .cache_peer(peer)
-                    .await
-                    .map_err(io::Error::other)?;
-                if let Some(info) = self.memory.peer(id).await.map_err(io::Error::other)? {
-                    state.dirty |= state.data.0.peer_infos.get(&id) != Some(&info);
-                    state.data.0.peer_infos.insert(id, info);
+            let id = peer_id(&peer).ok_or(io::ErrorKind::InvalidData)?;
+            let mut state = self.writer.lock().await;
+            if let PeerInfo::User { is_self, bot, .. } = &mut peer {
+                // Only activate can establish ownership, including on login.
+                *is_self = Some(state.me == Some(id));
+                if state.me == Some(id) {
+                    *bot = Some(false);
                 }
             }
-            flush(state).await
+            // ErasedSession in 0.12 calls cache_peer once per peer even for
+            // batches. Fold these into the next checkpoint or final save.
+            state.merge(peer, id);
+            Ok(())
         })
     }
 

@@ -117,12 +117,15 @@ fn account(value: &str) -> Result<String, String> {
     if (1..=64).contains(&value.len())
         && value
             .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
         && !value.eq_ignore_ascii_case("all")
     {
         Ok(value.to_ascii_lowercase())
     } else {
-        Err("use 1–64 letters, digits or underscores, excluding the reserved name 'all'".into())
+        Err(
+            "use 1–64 letters, digits, hyphens or underscores, excluding the reserved name 'all'"
+                .into(),
+        )
     }
 }
 
@@ -163,10 +166,17 @@ impl Serve {
         let port = self
             .port
             .unwrap_or(cfg.number("MCP_PORT", PORT.into()) as u16);
-        ensure!(
-            kind != Transport::Http || cfg.get(TOKEN).is_some(),
-            "HTTP requires {TOKEN} in the profile"
-        );
+        if kind == Transport::Http {
+            transport::validate_http_token(cfg)?;
+            ensure!(!host.is_empty(), "expected a nonempty bind address");
+        }
+        // Tokio's (host, port) resolver accepts a bare IPv6 address, while
+        // the HTTP proxy also accepts the URL spelling with brackets.
+        let host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .filter(|s| s.parse::<std::net::Ipv6Addr>().is_ok())
+            .unwrap_or(host);
         Ok((kind, host.into(), port))
     }
 }
@@ -195,7 +205,10 @@ impl Cli {
 }
 
 fn profile_path(env: Option<&Path>) -> Result<PathBuf> {
-    let file = env.map(Path::to_owned).unwrap_or_else(Config::default_path);
+    let file = match env {
+        Some(file) => file.to_owned(),
+        None => Config::default_path()?,
+    };
     std::path::absolute(file).context("cannot resolve the profile path")
 }
 
@@ -265,6 +278,27 @@ mod tests {
             assert!(Cli::try_parse_from(["tdotme", "auth", "--account", invalid]).is_err());
         }
         assert_eq!(account("Work_2").unwrap(), "work_2");
+        assert_eq!(account("Work-2").unwrap(), "work-2");
+    }
+
+    #[test]
+    fn http_checks_the_bearer_and_accepts_bracketed_ipv6() -> Result<()> {
+        let file = std::path::absolute("test.env")?;
+        let config = |secret: &str| {
+            Config::from_values(
+                [
+                    ("MCP_TRANSPORT".into(), "http".into()),
+                    ("MCP_HOST".into(), "[::1]".into()),
+                    (TOKEN.into(), secret.into()),
+                ]
+                .into(),
+                &file,
+            )
+        };
+        assert!(Serve::default().endpoint(&config("bad,token")?).is_err());
+        let (_, host, _) = Serve::default().endpoint(&config("synthetic-secret")?)?;
+        assert_eq!(host, "::1");
+        Ok(())
     }
 
     #[test]

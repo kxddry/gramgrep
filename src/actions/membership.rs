@@ -165,8 +165,12 @@ pub(super) async fn join(
             }
         }
         if joined {
+            // joinChannel may return no chat, leaving the pre-join peer above.
+            row["left"] = json!(false);
             row["in_dialogs"] = json!(true);
-            cache(op.app.mirror.upsert_chat(&op.account.label, &row));
+            if let Some(cid) = row["id"].as_i64() {
+                op.cache_chat(cid, &row);
+            }
         }
     }
     Ok(())

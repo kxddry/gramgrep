@@ -1,18 +1,5 @@
 use super::*;
-use chrono::{DateTime, NaiveDate};
-
-fn bound(v: &Value, end: bool) -> Result<i32> {
-    let Some(s) = v.as_str() else { return Ok(0) };
-    let d = if let Ok(day) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        day.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() + if end { 86399 } else { 0 }
-    } else {
-        DateTime::parse_from_rfc3339(s)
-            .context("INVALID_DATE: expected ISO date or timestamp")?
-            .timestamp()
-    };
-    d.try_into()
-        .context("INVALID_DATE: outside Telegram date range")
-}
+use crate::history::date as bound;
 fn start(keys: &[Option<(i64, i32, i32)>], after: Option<(i64, i32)>) -> Result<usize> {
     match after {
         None => Ok(0),
@@ -46,6 +33,9 @@ async fn eligible(
             {
                 let mut c = c.clone();
                 filters.apply(&mut c, &d);
+                if !filters.accepts(&c, a, false) {
+                    continue;
+                }
                 if filters
                     .selected
                     .as_ref()
@@ -54,7 +44,7 @@ async fn eligible(
                 {
                     chats::forum(app, ac, peers[&cid].0, &mut c, None, false).await?;
                 }
-                if filters.accepts(&c, a) {
+                if filters.accepts(&c, a, true) {
                     allowed.insert(cid);
                 }
             }
@@ -62,13 +52,13 @@ async fn eligible(
     }
     Ok(allowed)
 }
-pub async fn search(app: &App, ac: &Account, a: &Value) -> Result<Output> {
+pub async fn search(app: &App, ac: &Account, a: &Value, replayed: usize) -> Result<Output> {
     let q = a["query"].as_str().unwrap_or("").trim();
     ensure!(!q.is_empty(), "INVALID_ARGUMENT: empty query");
     let name = a["scope"].as_str().unwrap_or("my_chats");
-    let max = limit(a, 20, 100);
+    let max = crate::accounts::page_size(limit(a, 20, 100), replayed);
     let key = scope("search", &ac.label, ac.user_id, a);
-    let mut pos = load(&key, a)?;
+    let mut pos = app.dialog_cursors.load(&key, a)?;
     let public = name == "public_posts";
     if name != "my_chats" {
         ensure!(
@@ -100,8 +90,8 @@ pub async fn search(app: &App, ac: &Account, a: &Value) -> Result<Output> {
                 limit: 100,
             })
             .await?;
-        let peers = entities(ac, r.chats, r.users);
-        let scanned = r.results.len();
+        let peers = live_entities(app, ac, r.chats, r.users).await?;
+        let scanned = r.results.len() + r.my_results.len();
         let mut seen = HashSet::new();
         let mut out: Vec<_> = r
             .results
@@ -116,7 +106,7 @@ pub async fn search(app: &App, ac: &Account, a: &Value) -> Result<Output> {
             .filter(|n| seen.insert(*n) && app.config.visible(*n))
             .filter_map(|n| peers.get(&n).map(|p| p.1.clone()))
             .collect();
-        let more = out.len() > max || (!app.config.restricted() && scanned >= 100);
+        let more = out.len() > max || (!app.config.restricted() && r.results.len() >= 100);
         let scanned = if app.config.restricted() {
             out.len()
         } else {
@@ -154,7 +144,7 @@ pub async fn search(app: &App, ac: &Account, a: &Value) -> Result<Output> {
     let from = bound(&a["from_date"], false)?;
     let to = bound(&a["to_date"], true)?;
     ensure!(
-        to == 0 || from <= to,
+        from.zip(to).is_none_or(|(start, end)| start <= end),
         "INVALID_DATE: from_date must precede to_date"
     );
     let filters = Filters::new(app, ac, a, false).await?;
@@ -190,8 +180,8 @@ pub async fn search(app: &App, ac: &Account, a: &Value) -> Result<Output> {
                     community: None,
                     q: q.into(),
                     filter: e::MessagesFilter::InputMessagesFilterEmpty,
-                    min_date: from.saturating_sub(1).max(0),
-                    max_date: if to == 0 { 0 } else { to.saturating_add(1) },
+                    min_date: from.map_or(0, |t| t.saturating_sub(1).max(0)),
+                    max_date: to.map_or(0, |t| t.saturating_add(1)),
                     offset_rate: pos.rate,
                     offset_peer: pos.peer.clone(),
                     offset_id: pos.id,
@@ -206,24 +196,17 @@ pub async fn search(app: &App, ac: &Account, a: &Value) -> Result<Output> {
             }
             r => r?,
         };
-        let (messages, peers, next, total) = match response {
-            e::messages::Messages::Messages(x) => {
-                (x.messages, entities(ac, x.chats, x.users), None, 0)
+        let (messages, chats, users, next, total) = match response {
+            e::messages::Messages::Messages(x) => (x.messages, x.chats, x.users, None, 0),
+            e::messages::Messages::Slice(x) => {
+                (x.messages, x.chats, x.users, x.next_rate, x.count as usize)
             }
-            e::messages::Messages::Slice(x) => (
-                x.messages,
-                entities(ac, x.chats, x.users),
-                x.next_rate,
-                x.count as usize,
-            ),
-            e::messages::Messages::ChannelMessages(x) => (
-                x.messages,
-                entities(ac, x.chats, x.users),
-                None,
-                x.count as usize,
-            ),
+            e::messages::Messages::ChannelMessages(x) => {
+                (x.messages, x.chats, x.users, None, x.count as usize)
+            }
             _ => bail!("SEARCH_UNAVAILABLE: missing search page"),
         };
+        let peers = live_entities(app, ac, chats, users).await?;
         let keys: Vec<_> = messages.iter().map(parts).collect();
         let skip = start(&keys, pos.after)?;
         scanned += messages.len();
@@ -237,8 +220,8 @@ pub async fn search(app: &App, ac: &Account, a: &Value) -> Result<Output> {
             let Some((_, c)) = peers.get(&cid) else {
                 continue;
             };
-            if date < from
-                || (to != 0 && date > to)
+            if from.is_some_and(|t| date < t)
+                || to.is_some_and(|t| date > t)
                 || !allowed_message(&app.config, c, m)
                 || !kind_matches(c["type"].as_str().unwrap_or(""), a)
                 || (!public && c["left"] == true)
@@ -263,9 +246,6 @@ pub async fn search(app: &App, ac: &Account, a: &Value) -> Result<Output> {
             row["chat_title"] = c["title"].clone();
             row["chat_type"] = c["type"].clone();
             row["chat_username"] = c["username"].clone();
-            if c["is_forum"] == true && row["topic_id"].is_null() {
-                row["topic_id"] = json!(1)
-            }
             out.push(row);
             if out.len() == max && restricted {
                 resume = Some(Position {
@@ -308,7 +288,7 @@ pub async fn search(app: &App, ac: &Account, a: &Value) -> Result<Output> {
             break;
         }
     }
-    let meta = page_meta(
+    let meta = app.dialog_cursors.page_meta(
         key,
         out.len(),
         scanned,
@@ -331,7 +311,15 @@ mod tests {
     #[test]
     fn inclusive_day() {
         let d = json!("2026-04-04");
-        assert_eq!(bound(&d, true).unwrap() - bound(&d, false).unwrap(), 86399);
+        assert_eq!(
+            bound(&d, true).unwrap().unwrap() - bound(&d, false).unwrap().unwrap(),
+            86399
+        );
+        let fraction = json!("2026-04-04T01:02:03.123Z");
+        assert_eq!(
+            bound(&fraction, false).unwrap().unwrap() - bound(&fraction, true).unwrap().unwrap(),
+            1
+        );
         assert!(bound(&json!("2026-02-31"), true).is_err());
     }
 }

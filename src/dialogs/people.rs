@@ -34,7 +34,12 @@ pub(super) async fn full(app: &App, ac: &Account, p: PeerRef, c: &mut Value) -> 
                     .await?
             };
             ensure!(
-                r.full_chat.id() == p.id.bare_id_unchecked(),
+                r.full_chat.id() == p.id.bare_id_unchecked()
+                    && matches!(
+                        (&r.full_chat, c["type"].as_str()),
+                        (e::ChatFull::Full(_), Some("group"))
+                            | (e::ChatFull::ChannelFull(_), Some("supergroup" | "channel"))
+                    ),
                 "PEER_MISMATCH: unexpected chat profile"
             );
             c["about"] = json!(record::text(&r.full_chat.about()));
@@ -86,6 +91,42 @@ fn list(
     Output::new(data)
         .with_meta(json!({"returned":returned,"scanned":scanned,"truncated":truncated}))
 }
+pub(crate) fn aliases(app: &App, label: &str, a: &Value) -> Result<Output> {
+    ensure!(
+        a["cursor"].is_null(),
+        "INVALID_CURSOR: cursor requires contacts"
+    );
+    let q = a["query"].as_str().unwrap_or("").trim();
+    let max = limit(a, 50, 200);
+    let rows = app.mirror.aliases(label)?;
+    let rows = rows.as_array().context("MIRROR_ERROR: invalid aliases")?;
+    let query = q.to_lowercase();
+    let items: Vec<_> = rows
+        .iter()
+        .filter(|x| {
+            let Some(id) = x["user_id"].as_i64().or(x["chat_id"].as_i64()) else {
+                return false;
+            };
+            app.config.visible(id)
+                && (query.is_empty()
+                    || id.to_string() == query
+                    || ["alias", "username", "first_name", "last_name", "phone"]
+                        .iter()
+                        .any(|k| {
+                            x[k].as_str()
+                                .is_some_and(|s| s.to_lowercase().contains(&query))
+                        }))
+        })
+        .cloned()
+        .collect();
+    let scanned = if app.config.restricted() {
+        items.len()
+    } else {
+        rows.len()
+    };
+    Ok(list(json!({}), "aliases", items, max, scanned, false))
+}
+
 pub async fn people(app: &App, ac: &Account, a: &Value) -> Result<Output> {
     let act = a["action"].as_str().unwrap_or("resolve");
     let q = a["query"].as_str().unwrap_or("").trim();
@@ -99,26 +140,7 @@ pub async fn people(app: &App, ac: &Account, a: &Value) -> Result<Output> {
         "INVALID_ARGUMENT: choose one account"
     );
     if act == "aliases" {
-        let rows = app.mirror.aliases(&ac.label)?;
-        let rows = rows.as_array().context("MIRROR_ERROR: invalid aliases")?;
-        let query = q.to_lowercase();
-        let items: Vec<_> = rows
-            .iter()
-            .filter(|x| {
-                x["user_id"]
-                    .as_i64()
-                    .or(x["chat_id"].as_i64())
-                    .is_some_and(|n| app.config.visible(n))
-                    && x.to_string().to_lowercase().contains(&query)
-            })
-            .cloned()
-            .collect();
-        let scanned = if app.config.restricted() {
-            items.len()
-        } else {
-            rows.len()
-        };
-        return Ok(list(json!({}), "aliases", items, max, scanned, false));
+        return aliases(app, &ac.label, a);
     }
     if act == "contacts" {
         let cursor = a["cursor"].as_str().unwrap_or("0");
@@ -134,9 +156,20 @@ pub async fn people(app: &App, ac: &Account, a: &Value) -> Result<Output> {
             .invoke(&f::contacts::GetContacts { hash: 0 })
             .await?
         {
-            e::contacts::Contacts::Contacts(x) => x.users,
+            e::contacts::Contacts::Contacts(x) => {
+                let contacts: HashSet<_> = x
+                    .contacts
+                    .into_iter()
+                    .map(|e::Contact::Contact(c)| c.user_id)
+                    .collect();
+                x.users
+                    .into_iter()
+                    .filter(|u| contacts.contains(&u.id()))
+                    .collect()
+            }
             _ => vec![],
         };
+        session::warm(app, ac, &[], &users).await?;
         let scanned = users.len();
         {
             let mut db = app.mirror.lock()?;
@@ -230,7 +263,8 @@ pub async fn people(app: &App, ac: &Account, a: &Value) -> Result<Output> {
             let mut c = card(ac, &entity);
             ensure!(c["id"] == cid, "PEER_MISMATCH: unexpected peer");
             c["name"] = c["title"].clone();
-            if let Peer::User(u) = entity
+            if app.config.allows(cid, None)
+                && let Peer::User(u) = entity
                 && let e::User::User(x) = u.raw
             {
                 c["phone"] = json!(x.phone);
@@ -254,6 +288,7 @@ pub async fn people(app: &App, ac: &Account, a: &Value) -> Result<Output> {
                 })
                 .await?;
             let chats = result.chats();
+            session::warm(app, ac, &chats, &[]).await?;
             let n = chats.len();
             let more = matches!(result,e::messages::Chats::Slice(x) if x.count as usize>n);
             let items: Vec<_> = chats

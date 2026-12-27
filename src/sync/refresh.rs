@@ -52,9 +52,14 @@ struct Target {
 }
 
 impl Target {
-    fn active(&self) -> bool {
-        self.priority != Priority::Ordinary
-            || (self.chat["is_archived"] != true && self.chat["is_muted"] != true)
+    fn active(&self, cutoff: i64) -> bool {
+        let expired = self.chat["last_msg_at"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|date| date.timestamp() < cutoff);
+        !expired
+            && (self.priority != Priority::Ordinary
+                || (self.chat["is_archived"] != true && self.chat["is_muted"] != true))
     }
 }
 
@@ -73,7 +78,7 @@ impl Pass<'_> {
             .await?
             .map_err(anyhow::Error::from);
         if let Err(error) = &result {
-            self.app.limits.observe(&self.account.label, error);
+            self.app.rpc_error(self.account, error);
         }
         result
     }
@@ -87,6 +92,7 @@ impl Pass<'_> {
     }
 
     async fn drafts(&self) -> Result<()> {
+        let started = Started::now();
         let response = self.rpc("draft", rpc::GetAllDrafts {}).await?;
         let updates = match response {
             e::Updates::Updates(u) => u.updates,
@@ -94,18 +100,20 @@ impl Pass<'_> {
             _ => return Ok(()),
         };
         self.store(move |sink| {
-            let mut db = sink.mirror.lock()?;
-            let tx = db.transaction()?;
-            if !sink.config.restricted() {
-                tx.execute("DELETE FROM drafts WHERE account=?", [&sink.label])?;
-            }
-            for update in updates {
-                if let e::Update::DraftMessage(d) = update {
-                    sink.draft(&tx, &d)?;
+            sink.mirror.snapshot(&sink.label, started, |tx, changes| {
+                if changes.contains(&Change::Draft) {
+                    return Ok(());
                 }
-            }
-            tx.commit()?;
-            Ok(())
+                if !sink.config.restricted() {
+                    tx.execute("DELETE FROM drafts WHERE account=?", [&sink.label])?;
+                }
+                for update in updates {
+                    if let e::Update::DraftMessage(d) = update {
+                        sink.draft(tx, &d)?;
+                    }
+                }
+                Ok(())
+            })
         })
         .await
     }
@@ -122,6 +130,7 @@ impl Pass<'_> {
         rotation.pins.retain(|id, _| ids.contains(id));
         rotation.forums.retain(|id, _| ids.contains(id));
         self.forums(&targets, rotation).await;
+        self.app.inbox_changed();
         if self.page_size > 0 {
             self.history(&targets, &coverage).await?;
             self.pins(&targets, rotation).await;
@@ -130,8 +139,10 @@ impl Pass<'_> {
     }
 }
 
-pub async fn refresh(app: App) {
-    if !app.config.flag("TG_MIRROR_SYNC_ENABLED", true) || app.accounts.is_empty() {
+pub async fn refresh(app: App, account: Account) {
+    // The listener owns shutdown and the final checkpoint. Its supervisor
+    // drops this future when the account disconnects.
+    if !app.config.flag("TG_MIRROR_SYNC_ENABLED", true) {
         return;
     }
     let cfg = &app.config;
@@ -139,42 +150,31 @@ pub async fn refresh(app: App) {
     let days = cfg.number("TG_MIRROR_RETENTION_DAYS", 90).max(1);
     let ordinary = cfg.number("TG_MIRROR_BOOT_CHATS", 40);
     let page_size = cfg.number("TG_MIRROR_BOOT_MSGS", 30).min(PAGE as usize) as i32;
-    // Keep each account independent, including during cooldowns and reconnects.
-    let workers = app.accounts.values().map(|account| {
-        let app = &app;
-        async move {
-            let mut rotation = Rotation::default();
-            let sink = Sink::new(app, account);
-            loop {
-                let cutoff = Utc::now()
-                    .checked_sub_days(chrono::Days::new(days as u64))
-                    .map_or(i64::MIN, |d| d.timestamp());
-                let pass = Pass {
-                    app,
-                    account,
-                    sink: sink.clone(),
-                    ordinary,
-                    page_size,
-                    cutoff,
-                };
-                if pass.run(&mut rotation).await.is_err() {
-                    tracing::warn!("Mirror refresh incomplete");
-                }
-                sleep(period).await;
-            }
+    let mut rotation = Rotation::default();
+    let sink = Sink::new(&app, &account);
+    loop {
+        let cutoff = Utc::now()
+            .checked_sub_days(chrono::Days::new(days as u64))
+            .map_or(i64::MIN, |d| d.timestamp());
+        let pass = Pass {
+            app: &app,
+            account: &account,
+            sink: sink.clone(),
+            ordinary,
+            page_size,
+            cutoff,
+        };
+        // Only a worker holding this account's live session may expire its rows.
+        if pass
+            .store(move |sink| sink.mirror.prune(&sink.label, days))
+            .await
+            .is_err()
+        {
+            tracing::warn!("Mirror retention pass failed");
         }
-    });
-    let retention = async {
-        loop {
-            let mirror = app.mirror.clone();
-            if !matches!(
-                tokio::task::spawn_blocking(move || mirror.prune(days)).await,
-                Ok(Ok(()))
-            ) {
-                tracing::warn!("Mirror retention pass failed");
-            }
-            sleep(period).await;
+        if pass.run(&mut rotation).await.is_err() {
+            tracing::warn!("Mirror refresh incomplete");
         }
-    };
-    tokio::join!(futures::future::join_all(workers), retention);
+        sleep(period).await;
+    }
 }

@@ -7,7 +7,7 @@ mod motion;
 mod tests;
 
 use anyhow::{Context, Result, ensure};
-pub use motion::video;
+pub(crate) use motion::{validate_video, video};
 use regex::Regex;
 use scraper::{ElementRef, Html};
 use serde_json::{Value, json};
@@ -17,9 +17,8 @@ const INPUT_LIMIT: usize = 25 * 1024 * 1024;
 const TEXT_LIMIT: usize = 24 * 1024;
 const MAX_HTML_TAGS: usize = 32_768;
 const MAX_HTML_DEPTH: usize = 128;
-const MAX_PDF_PAGES: u32 = 512;
+const MAX_PDF_PAGES: usize = 512;
 const MAX_PDF_STREAMS: usize = 4096;
-const MAX_PDF_DEPTH: usize = 96;
 const INVALID: &str = "INVALID_DOCUMENT: Invalid or unsafe document.";
 
 fn check_size(bytes: &[u8]) -> Result<()> {
@@ -37,7 +36,9 @@ struct Excerpt {
 }
 
 fn visible(c: char) -> bool {
-    !matches!(c, '\0'..='\x08' | '\x0b' | '\x0c' | '\x0e'..='\x1f' | '\x7f' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    matches!(c, '\t' | '\n' | '\r')
+        || !(c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
 
 impl Excerpt {
@@ -124,7 +125,7 @@ pub fn document(bytes: &[u8], name: &str, mime: &str) -> Result<Value> {
         .to_ascii_lowercase();
     let kind = match (ext.as_str(), mime.as_str()) {
         ("pdf", _) | (_, "application/pdf") => {
-            return std::panic::catch_unwind(|| pdf(bytes))
+            return std::panic::catch_unwind(|| pdf_with_limit(bytes, INPUT_LIMIT))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!(INVALID)));
         }
         ("docx", _)
@@ -263,52 +264,73 @@ fn html(element: ElementRef<'_>, depth: usize, out: &mut Excerpt) -> Result<()> 
     Ok(())
 }
 
-fn pdf(bytes: &[u8]) -> Result<Value> {
-    // Use the page reader directly, avoiding recursive form rendering and
-    // extraction of every page into one unbounded string.
-    let doc = pdf_extract::Document::load_mem(bytes).context(INVALID)?;
+fn pdf_with_limit(bytes: &[u8], mut remaining: usize) -> Result<Value> {
+    // Object and cross-reference streams are inflated during loading.
+    let options = lopdf::LoadOptions::with_max_decompressed_size(remaining);
+    let mut doc = lopdf::Document::load_mem_with_options(bytes, options).context(INVALID)?;
     ensure!(!doc.is_encrypted(), INVALID);
-    let pages = doc.get_pages();
+    // Walk the actual leaves without reserving from untrusted /Count hints.
+    // lopdf rebuilds its page index on each extraction. Keep that index
+    // bounded while retaining the original Parent links for inherited fonts.
+    let mut pages = Vec::new();
+    let mut total = 0;
+    for page in doc.page_iter() {
+        total += 1;
+        if pages.len() < MAX_PDF_PAGES {
+            pages.push(page);
+        }
+    }
     ensure!(!pages.is_empty(), INVALID);
+    let tree = doc
+        .catalog()
+        .and_then(|c| c.get(b"Pages"))
+        .and_then(lopdf::Object::as_reference)
+        .context(INVALID)?;
+    let page_tree = doc.get_dictionary_mut(tree).context(INVALID)?;
+    page_tree.set(
+        "Kids",
+        pages
+            .iter()
+            .copied()
+            .map(lopdf::Object::Reference)
+            .collect::<Vec<_>>(),
+    );
+    page_tree.set("Count", pages.len() as i64);
     let mut out = Excerpt::default();
-    for (&number, &id) in &pages {
-        if out.truncated || number > MAX_PDF_PAGES {
-            out.truncated = true;
+    for (number, id) in (1u32..).zip(pages) {
+        if out.truncated {
             break;
         }
-        // The font reader recursively follows Parent links, which need not
-        // agree with the downward page tree in a malformed document.
-        let mut node = doc.get_dictionary(id).context(INVALID)?;
-        let mut depth = 0;
-        while let Ok(parent) = node.get(b"Parent") {
-            depth += 1;
-            ensure!(depth <= MAX_PDF_DEPTH, INVALID);
-            node = doc
-                .get_dictionary(parent.as_reference().context(INVALID)?)
-                .context(INVALID)?;
+        let page_limit = remaining;
+        let mut streams = doc.get_page_contents(id);
+        // lopdf adds one newline per content stream when joining a page.
+        remaining = remaining.checked_sub(streams.len()).context(INVALID)?;
+        for font in doc.get_page_fonts(id).context(INVALID)?.values() {
+            if let Ok(map) = font.get(b"ToUnicode").and_then(lopdf::Object::as_reference) {
+                streams.push(map);
+            }
         }
-        let streams = doc.get_page_contents(id);
         ensure!(streams.len() <= MAX_PDF_STREAMS, INVALID);
-        let mut size = 0;
+        // Decode once, charge every use, including repeated references on
+        // subsequent pages. The remaining document budget also bounds inflation.
         for stream in streams {
             let stream = doc
-                .get_object(stream)
-                .and_then(|o| o.as_stream())
+                .get_object_mut(stream)
+                .and_then(|o| o.as_stream_mut())
                 .context(INVALID)?;
-            if let Ok(filters) = stream.filters() {
-                ensure!(
-                    filters
-                        .iter()
-                        .filter(|&&name| matches!(name, b"FlateDecode" | b"LZWDecode"))
-                        .count()
-                        <= 1,
-                    INVALID
-                );
+            if stream.is_compressed() {
+                let plain = stream
+                    .get_plain_content_with_limit(remaining)
+                    .context(INVALID)?;
+                stream.set_plain_content(plain);
             }
-            size += stream.content.len();
-            ensure!(size <= INPUT_LIMIT, INVALID);
+            remaining = remaining
+                .checked_sub(stream.content.len())
+                .context(INVALID)?;
         }
-        let text = doc.extract_text(&[number]).context(INVALID)?;
+        let text = doc
+            .extract_text_with_limit(&[number], page_limit)
+            .context(INVALID)?;
         let text = text.trim();
         if !text.is_empty() {
             out.push(&format!("--- Page {number} ---\n"));
@@ -317,6 +339,6 @@ fn pdf(bytes: &[u8]) -> Result<Value> {
         }
     }
     Ok(
-        json!({"kind":"pdf", "pages":pages.len(), "text":out.text.trim(), "truncated":out.truncated}),
+        json!({"kind":"pdf", "pages":total, "text":out.text.trim(), "truncated":out.truncated || total > MAX_PDF_PAGES}),
     )
 }

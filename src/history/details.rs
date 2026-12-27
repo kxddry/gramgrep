@@ -78,6 +78,9 @@ impl Reader<'_> {
         for row in rows.iter_mut() {
             annotate(row, &self.peers);
         }
+        if matches!(self.mode, Mode::Scheduled) {
+            return Ok(());
+        }
         let Some(p) = self.peer else { return Ok(()) };
         for key in ["read_by", "stats"] {
             if !includes(self.args, key) {
@@ -91,7 +94,7 @@ impl Reader<'_> {
                 let mid = row["id"].as_i64().unwrap() as i32;
                 let error = format!("{key}_error");
                 if key == "stats" && p.id.kind() != PeerKind::Channel {
-                    row[&error] = json!("ChannelInvalidError");
+                    row[&error] = json!("UNSUPPORTED_STATS");
                     continue;
                 }
                 self.charge("details")?;
@@ -99,7 +102,7 @@ impl Reader<'_> {
                     Ok(value) => row[key] = value,
                     Err(err) if limited(&err) => return Err(err.into()),
                     Err(err) if err.is("CHAT_ADMIN_REQUIRED") => {
-                        row[&error] = json!("ChatAdminRequiredError");
+                        row[&error] = json!("CHAT_ADMIN_REQUIRED");
                         self.meta[&error] = row[&error].clone();
                         break;
                     }
@@ -138,6 +141,7 @@ impl Reader<'_> {
         let mut names: HashMap<i64, String> = self
             .peers
             .iter()
+            .filter(|(id, _)| self.app.config.visible(**id))
             .filter_map(|(&id, card)| Some((id, card["title"].as_str()?.to_owned())))
             .collect();
         let mut missing = HashMap::new();

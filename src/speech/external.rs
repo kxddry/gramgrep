@@ -1,6 +1,10 @@
 use super::*;
 use reqwest::multipart::{Form, Part};
-use tokio::{fs, process::Command};
+use std::sync::{Arc, Weak};
+use tokio::{
+    fs,
+    sync::{Mutex as AsyncMutex, OwnedMutexGuard},
+};
 
 const DIARIZE: &str = "gpt-4o-transcribe-diarize";
 pub(super) const MAX_BYTES: usize = 25 * 1024 * 1024;
@@ -8,6 +12,26 @@ const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 const MAX_SEGMENTS: usize = 2000;
 const MAX_SEGMENT_BYTES: usize = 256 * 1024;
 const DAY: f64 = 86400.;
+
+pub(super) type Uploads = HashMap<(String, i64, i32, i64), Weak<AsyncMutex<()>>>;
+
+// Explicit reads and background jobs use the same document cache key. The
+// caller holds this guard from the final cache lookup through the cache write.
+pub(super) async fn reserve(events: &Events, label: &str, r: Recording) -> OwnedMutexGuard<()> {
+    let lock = {
+        let mut uploads = events.speech().uploads.lock().unwrap();
+        uploads.retain(|_, guard| guard.strong_count() > 0);
+        let slot = uploads
+            .entry((label.to_owned(), r.chat, r.id, r.source))
+            .or_default();
+        slot.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(AsyncMutex::new(()));
+            *slot = Arc::downgrade(&lock);
+            lock
+        })
+    };
+    lock.lock_owned().await
+}
 
 fn segments(raw: &Value, offset: f64, model: &str) -> Vec<Value> {
     if !(0.0..=DAY).contains(&offset) {
@@ -85,26 +109,24 @@ async fn extract(bytes: &[u8]) -> Result<(Vec<u8>, f64)> {
     let input = dir.path().join("video");
     let output = dir.path().join("audio.mp3");
     fs::write(&input, bytes).await?;
-    let command = |name: &str| {
-        let mut cmd = Command::new(name);
-        cmd.kill_on_drop(true)
-            .args([
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-format_whitelist",
-                "mov,matroska,webm,avi,flv,mpeg,mpegts,ogg,gif",
-                "-max_streams",
-                "16",
-            ])
-            .stderr(std::process::Stdio::null());
-        cmd
+    let command = |name: &str| -> Result<_> {
+        let mut cmd = crate::decoder::command(name)?;
+        cmd.args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            "mov,matroska,webm,avi,flv,mpeg,mpegts,ogg,gif",
+            "-max_streams",
+            "16",
+        ]);
+        Ok(cmd)
     };
     let deadline = Duration::from_secs(15);
     let probe = timeout(
         deadline,
-        command("ffprobe")
+        command("ffprobe")?
             .args([
                 "-show_entries",
                 "stream=codec_type,width,height,start_time,duration:format=start_time,duration",
@@ -144,7 +166,7 @@ async fn extract(bytes: &[u8]) -> Result<(Vec<u8>, f64)> {
     let offset = (number(&audio["start_time"]) - number(&data["format"]["start_time"])).max(0.);
     let status = timeout(
         deadline,
-        command("ffmpeg")
+        command("ffmpeg")?
             .args(["-nostdin", "-i"])
             .arg(&input)
             .args([
@@ -182,7 +204,7 @@ pub(super) async fn recognize(
     mime: &str,
     timed: bool,
     automatic: bool,
-) -> Result<Value> {
+) -> Result<Option<Value>> {
     let cfg = &app.config;
     let key = cfg
         .get("TELEGRAM_TRANSCRIBE_OPENAI_API_KEY")
@@ -244,9 +266,13 @@ pub(super) async fn recognize(
         .multipart(form)
         .timeout(Duration::from_secs(120));
     if automatic {
-        background::verify(app, a, r).await?;
-        if let Some(data) = r.cached(app, a)? {
-            return Ok(data);
+        ensure!(
+            background::allowed(app, &a.label, r, false),
+            "ACCESS_DENIED"
+        );
+        r.verify(app, a, true).await?;
+        if r.cached(app, a)?.is_some() {
+            return Ok(None);
         }
     }
     app.audit(
@@ -288,12 +314,13 @@ pub(super) async fn recognize(
     } else {
         bail!("TRANSCRIBE_INVALID_RESPONSE: expected JSON or text")
     };
-    parse(&payload, model, timed, offset)
+    parse(&payload, model, timed, offset).map(Some)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::process::Command;
     #[tokio::test]
     async fn video_extracts_only_audio_with_offset() -> Result<()> {
         for tool in ["ffmpeg", "ffprobe"] {

@@ -34,9 +34,10 @@ fn capacity(category: &str) -> usize {
         "history" => 45,
         "sync_history" => 23,
         "dialogs" => 10,
+        "default" | "details" | "peer_dialogs" => 30,
         "sync_dialogs" => 24,
         "search" => 15,
-        "public_search" | "sync_pins" => 8,
+        "public_search" | "sync_pins" | "resolve" => 8,
         "write" => 15,
         "sync_media" => 4,
         _ => 20,
@@ -44,9 +45,17 @@ fn capacity(category: &str) -> usize {
 }
 
 impl Limits {
+    pub(crate) fn cooling_down(&self, label: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .blocked
+            .get(label)
+            .is_some_and(|deadline| *deadline > Instant::now())
+    }
     pub fn charge(&self, label: &str, category: &str, peer: Option<i64>) -> Result<()> {
-        let now = Instant::now();
         let mut state = self.0.lock().unwrap();
+        let now = Instant::now();
         if let Some(deadline) = state.blocked.get(label).filter(|&&d| d > now) {
             return Err(Limited {
                 seconds: (*deadline - now).as_secs() + 1,
@@ -62,13 +71,16 @@ impl Limits {
         } {
             budgets.push((shared, None, capacity(shared), MINUTE));
         }
-        if peer.is_some() && matches!(category, "sync_media" | "write" | "upload" | "media") {
-            let burst = match category {
-                "sync_media" => 2,
-                "write" => 5,
-                _ => 10,
-            };
-            budgets.push((category, peer, burst, Duration::from_secs(30)));
+        let burst = match category {
+            "sync_media" => Some((2, 30)),
+            "write" => Some((5, 20)),
+            "history" | "details" => Some((12, 30)),
+            "draft" => Some((8, 30)),
+            "peer_dialogs" | "upload" | "media" => Some((10, 30)),
+            _ => None,
+        };
+        if let (Some(peer), Some((max, seconds))) = (peer, burst) {
+            budgets.push((category, Some(peer), max, Duration::from_secs(seconds)));
         }
         state.calls.retain(|_, q| {
             q.back()

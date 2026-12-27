@@ -48,7 +48,7 @@ fn id(v: &Value, allow_zero: bool) -> Result<Option<i32>> {
     Ok(Some(i))
 }
 
-fn date(v: &Value, end: bool) -> Result<Option<i32>> {
+pub(crate) fn date(v: &Value, end: bool) -> Result<Option<i32>> {
     let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -199,16 +199,30 @@ fn validate(a: &Value, batch: bool) -> Result<()> {
         a["ids"].is_null() || a["around_id"].is_null(),
         "INVALID_ARGUMENT: choose ids or around_id"
     );
+    ensure!(
+        a["unread_only"] != true
+            || (a["ids"].is_null() && a["around_id"].is_null() && a["kind"] != "scheduled"),
+        "INVALID_ARGUMENT: unread_only requires a history scan of delivered messages"
+    );
+    ensure!(
+        a["kind"] != "scheduled" || !(includes(a, "read_by") || includes(a, "stats")),
+        "INVALID_ARGUMENT: read_by and stats require delivered messages"
+    );
     Ok(())
 }
 
 pub async fn run(app: &App, account: &Account, args: &Value) -> Result<Output> {
-    let multi = !args["chats"].is_null() || !args["after_map"].is_null();
-    validate(args, multi)?;
-    if multi {
-        return batch::run(app, account, args).await;
-    }
-    Ok(single(app, account, args, true).await?.0)
+    validate(args, false)?;
+    Ok(single(app, account, args).await?.0)
+}
+
+pub(crate) async fn multi(app: &App, label: &str, args: &Value) -> Result<Output> {
+    validate(args, true)?;
+    ensure!(
+        label != "all" && args["account"] != "all",
+        "INVALID_ARGUMENT: choose an account for each batch entry"
+    );
+    batch::run(app, label, args).await
 }
 
 struct Reader<'a> {
@@ -224,17 +238,15 @@ struct Reader<'a> {
     meta: Value,
     scanned: usize,
     truncated: bool,
-    prepaid: bool,
 }
 
 impl<'a> Reader<'a> {
-    fn new(app: &'a App, account: &'a Account, args: &'a Value, prepaid: bool) -> Self {
+    fn new(app: &'a App, account: &'a Account, args: &'a Value) -> Self {
         Self {
             started: Instant::now(),
             app,
             account,
             args,
-            prepaid,
             peer: None,
             from: None,
             mode: Mode::Ordinary,
@@ -246,22 +258,21 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn charge(&mut self, category: &str) -> Result<()> {
-        // App::one already charged the first history read for this account.
-        if category == "history" && std::mem::take(&mut self.prepaid) {
-            return Ok(());
-        }
+    fn charge(&self, category: &str) -> Result<()> {
         self.app
             .charge(&self.account.label, category, self.peer.map(cid))
     }
 
     fn remember(&mut self, p: Peer) {
         if let Some(id) = p.id().bot_api_dialog_id() {
-            self.peers.insert(id, record::peer(&p));
+            let mut card = record::peer(&p);
+            card["is_saved_messages"] = json!(id == self.account.user_id);
+            self.peers.insert(id, card);
         }
     }
 
-    fn entities(&mut self, chats: Vec<e::Chat>, users: Vec<e::User>) {
+    async fn entities(&mut self, chats: Vec<e::Chat>, users: Vec<e::User>) -> Result<()> {
+        session::warm(self.app, self.account, &chats, &users).await?;
         for chat in chats {
             self.remember(Peer::from_raw(&self.account.client, chat));
         }
@@ -270,6 +281,7 @@ impl<'a> Reader<'a> {
                 self.remember(Peer::User(User::from_raw(&self.account.client, user)));
             }
         }
+        Ok(())
     }
 
     async fn discussion(&mut self, channel: PeerRef, post: i32) -> Result<()> {
@@ -287,21 +299,38 @@ impl<'a> Reader<'a> {
             })
             .await?;
         let source = cid(channel);
-        ensure!(res.chats.iter().any(|c| matches!(c,e::Chat::Channel(c) if c.broadcast && Some(c.id)==channel.id.bare_id())),
-            "NO_DISCUSSION: broadcast channel missing from discussion");
+        let broadcast = res.chats.iter().any(|c| {
+            matches!(c, e::Chat::Channel(c) if c.broadcast && Some(c.id) == channel.id.bare_id())
+        });
+        ensure!(
+            broadcast,
+            "NO_DISCUSSION: broadcast channel missing from discussion"
+        );
+        let original = res
+            .messages
+            .iter()
+            .any(|m| m.id() == post && record::chat_id(m) == Some(source));
         for m in res.messages.iter().rev() {
-            let Some(group) = record::chat_id(m).filter(|id| *id != source) else {
+            let e::Message::Message(root) = m else {
                 continue;
             };
-            let Some(chat)=res.chats.iter().find(|c| matches!(c,e::Chat::Channel(c) if c.megagroup && cid(PeerRef::from(c.clone()))==group)) else {continue};
-            if m.id() <= 0 {
+            let group = record::signed(&root.peer_id);
+            if group == source || root.id <= 0 || !discussion_source(root, source, post, original) {
                 continue;
             }
+            let Some(chat) = res.chats.iter().find(|c| {
+                matches!(c, e::Chat::Channel(c) if c.megagroup && !c.broadcast && cid(PeerRef::from(c)) == group)
+            }) else {continue};
             self.app.config.require(group, None)?;
-            self.peer = Some(PeerRef::from(chat.clone()));
+            let peer = Peer::from_raw(&self.account.client, chat.clone())
+                .to_ref()
+                .await
+                .map_err(anyhow::Error::from_boxed)?
+                .context("NO_DISCUSSION: missing discussion group access hash")?;
+            self.peer = Some(peer);
             self.mode = Mode::Comments(m.id());
             self.data = json!({"channel_id":source,"comments_of":post,"thread_id":m.id()});
-            self.entities(res.chats, res.users);
+            self.entities(res.chats, res.users).await?;
             return Ok(());
         }
         bail!("NO_DISCUSSION: no linked discussion thread was returned")
@@ -383,24 +412,39 @@ impl<'a> Reader<'a> {
             {
                 return None;
             }
-            Mode::Comments(root) if matches!(record::reply(m),Some(e::MessageReplyHeader::Header(h)) if h.reply_to_top_id.or(h.reply_to_msg_id).is_some_and(|id|id!=root)) =>
-            {
+            Mode::Comments(root) if m.id() == root || !in_discussion(m, root, actual) => {
                 return None;
             }
             _ => {}
         }
-        let mut row = record::contextual(m, chat, Some(self.account.user_id));
+        let row = record::contextual(m, chat, Some(self.account.user_id));
         if self.from.is_some_and(|p| row["sender_id"] != cid(p)) {
             return None;
         }
-        if let Mode::Saved {
-            source: Some(p), ..
-        } = self.mode
-            && row["saved_peer_id"].as_i64().is_some_and(|id| id != cid(p))
-        {
-            return None;
+        if let Mode::Saved { source, tag } = &self.mode {
+            if let Some(source) = source {
+                let origin = row["saved_peer_id"]
+                    .as_i64()
+                    .or_else(|| row["forwarded_from"]["saved_from_peer"].as_i64());
+                if origin != Some(cid(*source))
+                    && !(origin.is_none()
+                        && cid(*source) == actual
+                        && row["forwarded_from"].is_null())
+                {
+                    return None;
+                }
+            }
+            if let Some(tag) = tag
+                && let Some(tags) = row["saved_tags"].as_array()
+                && !tags.contains(&Value::String(record::reaction(tag)))
+            {
+                return None;
+            }
         }
-        if matches!(self.mode, Mode::Scheduled)
+        // By-ID and scheduled RPCs have no query or media filters.
+        if (matches!(self.mode, Mode::Scheduled)
+            || !self.args["ids"].is_null()
+            || !self.args["around_id"].is_null())
             && self.args["query"].as_str().is_some_and(|q| {
                 !row["text"]
                     .as_str()
@@ -411,11 +455,23 @@ impl<'a> Reader<'a> {
         {
             return None;
         }
-        if self.args["kind"] == "pinned"
-            && self.args["ids"].is_null()
-            && self.args["around_id"].is_null()
+        if !self.args["ids"].is_null()
+            || !self.args["around_id"].is_null()
+            || self.args["kind"] == "pinned"
         {
-            row["pinned"] = json!(true);
+            let matches = match self.args["kind"].as_str() {
+                Some("pinned") => row["pinned"] == true,
+                Some("photos") => row["media"]["type"] == "photo",
+                Some("files") => row["media"]["type"] == "document",
+                Some("voice") => {
+                    matches!(row["media"]["type"].as_str(), Some("voice" | "video_note"))
+                }
+                Some("links") => row["links"].as_array().is_some_and(|v| !v.is_empty()),
+                _ => true,
+            };
+            if !matches {
+                return None;
+            }
         }
         Some(row)
     }
@@ -474,6 +530,29 @@ impl<'a> Reader<'a> {
     }
 }
 
+fn discussion_source(m: &t::Message, channel: i64, post: i32, original: bool) -> bool {
+    let Some(e::MessageFwdHeader::Header(h)) = &m.fwd_from else {
+        return original;
+    };
+    if let Some(peer) = &h.saved_from_peer {
+        return record::signed(peer) == channel && h.saved_from_msg_id == Some(post);
+    }
+    h.from_id.as_ref().map(record::signed) == Some(channel) && h.channel_post == Some(post)
+}
+
+fn in_discussion(m: &e::Message, root: i32, chat: i64) -> bool {
+    let Some(e::MessageReplyHeader::Header(h)) = record::reply(m) else {
+        return false;
+    };
+    if let Some(top) = h.reply_to_top_id {
+        return top == root;
+    }
+    h.reply_to_msg_id == Some(root)
+        && h.reply_to_peer_id
+            .as_ref()
+            .is_none_or(|peer| record::signed(peer) == chat)
+}
+
 fn project(row: &mut Value, args: &Value) {
     if let Some(obj) = row.as_object_mut() {
         if !includes(args, "reactions") {
@@ -487,14 +566,9 @@ fn project(row: &mut Value, args: &Value) {
     }
 }
 
-async fn single(
-    app: &App,
-    account: &Account,
-    args: &Value,
-    prepaid: bool,
-) -> Result<(Output, Value)> {
+async fn single(app: &App, account: &Account, args: &Value) -> Result<(Output, Value)> {
     let mut window = Window::parse(args)?;
-    let mut reader = Reader::new(app, account, args, prepaid);
+    let mut reader = Reader::new(app, account, args);
     reader.prepare(&mut window).await?;
     if let Some(p) = reader.peer
         && !args["after_map"].is_null()

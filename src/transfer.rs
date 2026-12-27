@@ -6,10 +6,33 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[cfg(any(unix, windows))]
+fn reserved_paths(cfg: &Config) -> impl Iterator<Item = PathBuf> + '_ {
+    let files = [
+        "TG_ENV_FILE",
+        "TG_AUDIT_LOG_PATH",
+        "TG_MIRROR_DB_PATH",
+        "TG_WATCH_DB_PATH",
+        "TG_SESSION_PATH",
+        "TELEGRAM_SESSION_PATH",
+    ];
+    std::iter::once(PathBuf::from(".env")).chain(
+        files
+            .into_iter()
+            .filter_map(|key| cfg.get(key))
+            .flat_map(|file| {
+                ["", "-wal", "-shm", "-journal"]
+                    .map(|suffix| PathBuf::from(format!("{file}{suffix}")))
+            }),
+    )
+}
+
 #[cfg(unix)]
 mod platform {
     use super::*;
-    use rustix::fs::{AtFlags, CWD, Mode, OFlags, mkdirat, openat, renameat, unlinkat};
+    use rustix::fs::{
+        AtFlags, CWD, Mode, OFlags, fstat, mkdirat, openat, renameat, statat, unlinkat,
+    };
     use std::{fs, os::unix::fs::MetadataExt};
 
     const DIR: OFlags = OFlags::DIRECTORY
@@ -44,10 +67,19 @@ mod platform {
     fn directory(root: &Path, rel: &Path, create: bool) -> Result<File> {
         relative(rel)?;
         let mut dir = File::from(openat(CWD, "/", DIR, Mode::empty())?);
-        for part in root.strip_prefix("/")?.iter().chain(rel.iter()) {
+        for part in root.strip_prefix("/")? {
+            dir = openat(&dir, part, DIR, Mode::empty())
+                .context(DENIED)?
+                .into();
+        }
+        for part in rel {
             let next = match openat(&dir, part, DIR, Mode::empty()) {
                 Err(rustix::io::Errno::NOENT) if create => {
-                    mkdirat(&dir, part, Mode::RWXU).context(DENIED)?;
+                    if let Err(e) = mkdirat(&dir, part, Mode::RWXU)
+                        && e != rustix::io::Errno::EXIST
+                    {
+                        return Err(e).context(DENIED);
+                    }
                     openat(&dir, part, DIR, Mode::empty())
                 }
                 result => result,
@@ -71,25 +103,9 @@ mod platform {
                 }
             }
         }
-        let mut reserved = vec![PathBuf::from(".env")];
-        for key in [
-            "TG_ENV_FILE",
-            "TG_AUDIT_LOG_PATH",
-            "TG_MIRROR_DB_PATH",
-            "TG_WATCH_DB_PATH",
-            "TG_SESSION_PATH",
-            "TELEGRAM_SESSION_PATH",
-        ] {
-            if let Some(s) = cfg.get(key).filter(|s| !s.is_empty()) {
-                reserved.push(s.into());
-                for suffix in ["-wal", "-shm", "-journal"] {
-                    reserved.push(format!("{s}{suffix}").into())
-                }
-            }
-        }
-        for path in reserved {
+        for path in reserved_paths(cfg) {
             let path = std::path::absolute(path)?;
-            ensure!(p != path, "{DENIED}");
+            ensure!(!p.starts_with(&path), "{DENIED}");
             if let Some(meta) = file {
                 match fs::metadata(path) {
                     Ok(m) => ensure!(!same(meta, &m), "{DENIED}"),
@@ -157,7 +173,13 @@ mod platform {
     }
     impl Drop for Stage {
         fn drop(&mut self) {
-            let _ = unlinkat(&self.dir, self.tmp.as_str(), AtFlags::empty());
+            // A failed commit may have detected a replaced staging path.
+            if let Ok(staged) = fstat(&self.file)
+                && let Ok(current) = statat(&self.dir, self.tmp.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                && (staged.st_dev, staged.st_ino) == (current.st_dev, current.st_ino)
+            {
+                let _ = unlinkat(&self.dir, self.tmp.as_str(), AtFlags::empty());
+            }
         }
     }
     impl Stage {
@@ -198,6 +220,7 @@ mod platform {
         pub fn commit(self, cfg: &Config) -> Result<PathBuf> {
             let name = self.dest.file_name().context(DENIED)?;
             let parent = self.dest.parent().context(DENIED)?;
+            self.file.sync_all()?;
             ensure!(
                 same(
                     &self.dir.metadata()?,
@@ -221,7 +244,6 @@ mod platform {
                 Err(e) => return Err(e).context(DENIED),
             };
             protect(cfg, &self.dest, existing.as_ref())?;
-            self.file.sync_all()?;
             renameat(&self.dir, self.tmp.as_str(), &self.dir, name)?;
             Ok(self.dest.clone())
         }
@@ -268,6 +290,32 @@ mod platform {
             let cfg = Config::from_values(Default::default(), &profile)?;
             assert!(Stage::new(&cfg, "", "test").is_err());
             assert!(upload(&cfg, path.to_str().unwrap()).is_err());
+            Ok(())
+        }
+        #[test]
+        fn cleanup_preserves_replaced_paths_and_reserved_parents() -> Result<()> {
+            let root = tempfile::tempdir()?;
+            let base = root.path().canonicalize()?;
+            let profile = base.join("settings");
+            let cfg = Config::from_values(
+                [
+                    ("TELEGRAM_ALLOWED_ROOTS".into(), base.display().to_string()),
+                    ("TELEGRAM_EXPOSED_TOOLS".into(), "all".into()),
+                ]
+                .into(),
+                &profile,
+            )?;
+            assert!(Stage::new(&cfg, "settings/nested", "media.bin").is_err());
+            assert!(!profile.exists());
+            let stage = Stage::new(&cfg, "", "media.bin")?;
+            let temp = base.join(&stage.tmp);
+            fs::remove_file(&temp)?;
+            fs::write(&temp, "unrelated")?;
+            assert!(stage.commit(&cfg).is_err());
+            assert_eq!(fs::read(&temp)?, b"unrelated");
+            assert!(!base.join("media.bin").exists());
+            assert!(directory(&base.join("missing"), Path::new("new"), true).is_err());
+            assert!(!base.join("missing").exists());
             Ok(())
         }
         #[test]

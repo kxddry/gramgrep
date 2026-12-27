@@ -81,39 +81,44 @@ impl Sink {
         if !self.config.visible(cid) || u.msg_id <= 0 {
             return Ok(());
         }
-        let chat = self.known_chat(cid)?;
-        let saved=self.mirror.lock()?.query_row("SELECT topic_id,is_deleted FROM messages WHERE account=? AND chat_id=? AND msg_id=?",
-            params![self.label,cid,u.msg_id],|r|Ok((r.get::<_,Option<i32>>(0)?,r.get::<_,bool>(1)?))).optional()?;
-        if saved.is_some_and(|(_, deleted)| deleted) {
+        let saved = self.mirror.update(&self.label, |db, changes| {
+            let chat = self.known_chat_on(db, cid)?;
+            let saved = db.query_row(
+                "SELECT topic_id,is_deleted FROM messages WHERE account=? AND chat_id=? AND msg_id=?",
+                params![self.label,cid,u.msg_id],
+                |r| Ok((r.get::<_,Option<i32>>(0)?, r.get::<_,bool>(1)?)),
+            ).optional()?;
+            if saved.is_some_and(|(_, deleted)| deleted) {
+                return Ok(None);
+            }
+            let known = saved.and_then(|(topic, _)| topic);
+            // An unverified top_msg_id can identify an ordinary discussion.
+            // A cleared topic on a known message can indicate a denied move.
+            let topic = (chat["is_forum"] == true)
+                .then(|| known.or(u.top_msg_id.filter(|&t| t > 0))).flatten();
+            if known.zip(u.top_msg_id).is_some_and(|(a, b)| a != b)
+                || (!self.config.allows(cid, None) && saved.is_some() && known.is_none())
+                || !self.config.allows(cid, topic)
+            {
+                return Ok(None);
+            }
+            let mut event = json!({"kind":"reaction","account":self.label,"chat_id":cid,"msg_id":u.msg_id,
+                "chat_type":chat["chat_type"],"chat_title":chat["title"],"chat_username":chat["username"],
+                "topic_id":topic,"date_utc":Utc::now().to_rfc3339()});
+            let e::MessageReactions::Reactions(raw) = &u.reactions;
+            record::reactions(&mut event, raw);
+            // A notification alone is neither a message snapshot nor evidence of an edit.
+            changes.push(Change::Message(cid, u.msg_id));
+            db.execute(
+                "UPDATE messages SET reactions_json=?,recent_reactions_json=?,saved_tags_json=?
+                 WHERE account=? AND chat_id=? AND msg_id=? AND is_deleted=0",
+                params![event["reactions"],event.get("recent_reactions"),event.get("saved_tags"),self.label,cid,u.msg_id],
+            )?;
+            Ok(Some((chat,event)))
+        })?;
+        let Some((chat, mut event)) = saved else {
             return Ok(());
-        }
-        let known = saved.and_then(|(topic, _)| topic);
-        let explicit = u.top_msg_id.filter(|&t| {
-            t > 0 && chat["is_forum"] != false && (t != 1 || chat["is_forum"] == true)
-        });
-        let topic = known.or(explicit);
-        if known.zip(u.top_msg_id).is_some_and(|(a, b)| a != b) || !self.config.allows(cid, topic) {
-            return Ok(());
-        }
-        let mut event = json!({"kind":"reaction","account":self.label,"chat_id":cid,"msg_id":u.msg_id,
-            "chat_type":chat["chat_type"],"chat_title":chat["title"],"chat_username":chat["username"],
-            "topic_id":topic,"date_utc":Utc::now().to_rfc3339()});
-        let e::MessageReactions::Reactions(raw) = &u.reactions;
-        record::reactions(&mut event, raw);
-        // Patch just the reaction fields. A notification alone is not a message
-        // snapshot, nor evidence of an edit.
-        self.mirror.lock()?.execute(
-            "UPDATE messages SET reactions_json=?,recent_reactions_json=?,saved_tags_json=?
-            WHERE account=? AND chat_id=? AND msg_id=? AND is_deleted=0",
-            params![
-                event["reactions"],
-                event.get("recent_reactions"),
-                event.get("saved_tags"),
-                self.label,
-                cid,
-                u.msg_id
-            ],
-        )?;
+        };
         let previous = self
             .events
             .previous_reaction(&self.label, cid, u.msg_id)

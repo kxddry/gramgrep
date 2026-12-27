@@ -192,3 +192,130 @@ fn speech_credentials_only_travel_over_tls_or_loopback() {
         assert!(profile(Path::new("."), &[("TELEGRAM_TRANSCRIBE_OPENAI_URL", url)]).is_err());
     }
 }
+
+#[tokio::test]
+async fn short_deadline_allows_fast_steps() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = App::start(
+        profile(dir.path(), &[("TELEGRAM_TOOL_TIMEOUT_SECONDS", "2")])?,
+        true,
+    )
+    .await?;
+    let result = app
+        .call(
+            "batch",
+            json!({"steps":[{"id":"s","tool":"sql","args":{"sql":"select 1"}}]}),
+        )
+        .await?;
+    assert_eq!(result.data["results"]["s"]["rows"], json!([[1]]));
+    assert_eq!(result.meta["steps_completed"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn enum_parameters_only_accept_strings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = App::start(
+        profile(dir.path(), &[("TELEGRAM_EXPOSED_TOOLS", "all")])?,
+        true,
+    )
+    .await?;
+    for (tool, invalid) in [
+        ("people", json!({"action":{"profile":null}})),
+        ("triage", json!({"action":{"block":null}})),
+        ("send", json!({"chat":123,"file_mode":{"document":null}})),
+        ("messages", json!({"chat":123,"include":[{"read_by":null}]})),
+    ] {
+        let error = app.call(tool, invalid).await.err().unwrap();
+        assert_eq!(
+            failure(&error)["error"]["code"],
+            "INVALID_ARGUMENT",
+            "{tool}"
+        );
+    }
+    let valid = app
+        .call("people", json!({"action":"profile"}))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(failure(&valid)["error"]["code"], "ACCOUNT_OFFLINE");
+    let tool = app
+        .tools()
+        .into_iter()
+        .find(|t| t.name == "triage")
+        .unwrap();
+    let action = &tool.input_schema["properties"]["action"];
+    assert_eq!(action["type"], "string");
+    assert!(action["enum"].as_array().unwrap().contains(&json!("block")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn workers_dont_keep_the_server_alive() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = App::start(
+        profile(dir.path(), &[("TELEGRAM_EXPOSED_TOOLS", "watch")])?,
+        false,
+    )
+    .await?;
+    let config = std::sync::Arc::downgrade(&app.config);
+    drop(app);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while config.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn aliases_use_only_local_and_authorized_rows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = profile(
+        dir.path(),
+        &[
+            ("TELEGRAM_SESSION_NAME", "local"),
+            ("TELEGRAM_SESSION_NAME_Z", "work"),
+            ("TELEGRAM_ALLOWED_CHAT_IDS", "10,12"),
+        ],
+    )?;
+    let app = App::start(cfg, true).await?;
+    app.mirror.set_alias("default", 10, Some("Friend"))?;
+    app.mirror.set_alias("z", 11, Some("Excluded"))?;
+    app.mirror.set_alias("z", 12, Some("Work"))?;
+    let visible = app
+        .call("people", json!({"action":"aliases","account":"all"}))
+        .await?;
+    assert_eq!(visible.meta["returned"], 2);
+    assert!(!visible.envelope().to_string().contains("Excluded"));
+    let limited = app
+        .call(
+            "people",
+            json!({"action":"aliases","account":"all","limit":1}),
+        )
+        .await?;
+    assert_eq!(limited.meta["returned"], 1);
+    assert_eq!(limited.meta["truncated"], true);
+    let status = app.call("health", json!({})).await?;
+    assert_eq!(status.data["rate_limits"], json!({}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_all_account_modes_fail_before_access() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = App::start(profile(dir.path(), &[])?, true).await?;
+    for args in [
+        json!({"after_map":{"101":1}}),
+        json!({"chats":[101]}),
+        json!({"chat":101,"comments_of":1}),
+        json!({"chat":"me","saved_peer":101}),
+    ] {
+        let mut query = args;
+        query["account"] = json!("all");
+        let err = app.call("messages", query).await.err().unwrap();
+        assert_eq!(failure(&err)["error"]["code"], "INVALID_ARGUMENT");
+    }
+    Ok(())
+}

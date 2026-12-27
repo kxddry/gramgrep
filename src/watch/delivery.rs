@@ -1,6 +1,7 @@
-use super::{Rule, allowed, endpoint, matches, store, text};
+use super::{Rule, allowed, endpoint, matches, pattern, store, text};
 use crate::App;
 use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Utc};
 use futures::{StreamExt, stream::FuturesUnordered};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
@@ -11,11 +12,11 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::broadcast::error::RecvError,
+    sync::broadcast::{Receiver, error::RecvError},
     time::{Instant, sleep},
 };
 
-fn payload(r: &Rule, events: &[Arc<Value>]) -> Value {
+fn payload(r: &Rule, events: &[Arc<Value>], boot_id: &str) -> Value {
     let v = &r.view;
     let id = text(v, "id");
     let last = events.last().map(Arc::as_ref).unwrap_or(v);
@@ -31,8 +32,8 @@ fn payload(r: &Rule, events: &[Arc<Value>]) -> Value {
         let mut s = format!("{key}:{}", last["msg_id"]);
         match text(last, "kind") {
             "new" => (),
-            "reaction" => s.push_str(&format!(":r:{}", last["seq"])),
-            kind => s.push_str(&format!(":{kind}:{}", last["seq"])),
+            "reaction" => s.push_str(&format!(":r:{boot_id}:{}", last["seq"])),
+            kind => s.push_str(&format!(":{kind}:{boot_id}:{}", last["seq"])),
         }
         s
     };
@@ -70,14 +71,50 @@ fn signature(secret: &str, body: &[u8]) -> String {
     mac.update(body);
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
 }
+
+fn same_rule(a: &Rule, b: &Rule) -> bool {
+    a.url == b.url
+        && a.secret == b.secret
+        && [
+            "id",
+            "created_at",
+            "name",
+            "account",
+            "chat_id",
+            "topic_id",
+            "sender_id",
+            "direction",
+            "kinds",
+            "contains",
+            "settle_sec",
+            "one_shot",
+            "expires_at",
+        ]
+        .iter()
+        .all(|k| a.view[*k] == b.view[*k])
+}
+
+fn recheck(app: &App, rule: &Rule, test: bool) -> Result<()> {
+    let id = text(&rule.view, "id");
+    let current = store::list(&store::open(&app.config.data_dir)?, test, Some(id))?
+        .pop()
+        .context("WATCH_NOT_FOUND: watch expired or removed")?;
+    ensure!(
+        same_rule(&current, rule) && allowed(&app.config, &current.view),
+        "ACCESS_DENIED: watch changed"
+    );
+    Ok(())
+}
+
 pub(super) async fn send(app: &App, r: &Rule, events: &[Arc<Value>]) -> Result<Value> {
-    let data = payload(r, events);
+    let data = payload(r, events, app.events.boot_id());
     let id = text(&data, "watch_id");
     let account = text(&data, "account");
     let chat = data["chat_id"].as_i64().unwrap_or_default();
     let test = events.is_empty();
     let action = if test { "test" } else { "fire" };
     let body = serde_json::to_vec(&data)?;
+    recheck(app, r, test)?;
     let mut status = None;
     let mut attempts = 0;
     let mut error = None;
@@ -86,20 +123,18 @@ pub(super) async fn send(app: &App, r: &Rule, events: &[Arc<Value>]) -> Result<V
             sleep(Duration::from_secs(delay)).await
         }
         ensure!(app.enabled("watch"), "WEBHOOKS_DISABLED: disabled");
-        app.audit("watch", account, chat, action)?;
+        let attempt = app.begin_audit("watch", account, chat, action)?;
         let Ok((client, url)) = endpoint::client(&app.config, &r.url).await else {
+            app.audit_outcome(attempt, false);
             error = Some("WEBHOOK_SSRF_BLOCKED: destination unavailable".to_string());
             break;
         };
-        let current = store::list(&store::open(&app.config.data_dir)?, test, Some(id))?
-            .pop()
-            .context("WATCH_NOT_FOUND: watch expired or removed")?;
-        ensure!(
-            current.url == r.url
-                && current.secret == r.secret
-                && allowed(&app.config, &current.view),
-            "ACCESS_DENIED: watch changed"
-        );
+        // DNS and retries can take seconds. Never switch destinations or send
+        // old content after a selector change, expiry or deletion.
+        if let Err(e) = recheck(app, r, test) {
+            app.audit_outcome(attempt, false);
+            return Err(e);
+        }
         let mut request = client
             .post(url)
             .header("content-type", "application/json; charset=utf-8")
@@ -119,6 +154,7 @@ pub(super) async fn send(app: &App, r: &Rule, events: &[Arc<Value>]) -> Result<V
             .await
             .ok()
             .map(|r| r.status().as_u16());
+        app.audit_outcome(attempt, matches!(status, Some(200..=299)));
         match status {
             Some(200..=299) => {
                 error = None;
@@ -136,13 +172,6 @@ pub(super) async fn send(app: &App, r: &Rule, events: &[Arc<Value>]) -> Result<V
     if !test {
         store::fired(&store::open(&app.config.data_dir)?, id, error.as_deref())?
     }
-    let outcome = match (test, error.is_none()) {
-        (true, true) => "test_ok",
-        (true, false) => "test_failed",
-        (false, true) => "fire_ok",
-        (false, false) => "fire_failed",
-    };
-    app.audit("watch", account, chat, outcome)?;
     Ok(
         json!({"watch_id":id,"event":data["event"],"delivered":error.is_none(),"status_code":status,"attempts":attempts,"webhook_url_redacted":r.view["webhook_url_redacted"],"error":error}),
     )
@@ -152,35 +181,71 @@ const MAX_EVENTS: usize = 200;
 const MAX_PENDING: usize = 2048;
 const CONCURRENCY: usize = 8;
 struct Burst {
+    rule: Arc<Rule>,
     first: Instant,
     due: Instant,
     events: Vec<Arc<Value>>,
 }
-async fn deliver(app: &App, id: String, events: Vec<Arc<Value>>) -> String {
-    let result: Result<()> = async {
-        let Some(rule) = store::list(&store::open(&app.config.data_dir)?, false, Some(&id))?.pop()
-        else {
-            return Ok(());
-        };
-        if allowed(&app.config, &rule.view)
-            && events
-                .iter()
-                .all(|e| allowed(&app.config, e) && matches(&rule.view, e))
-        {
-            send(app, &rule, &events).await?;
-        }
-        Ok(())
-    }
-    .await;
-    if result.is_err() {
+async fn deliver(app: &App, id: String, burst: Burst) -> String {
+    if send(app, &burst.rule, &burst.events).await.is_err() {
         tracing::warn!("watch delivery cancelled or unavailable")
     }
     id
 }
+
+struct Active {
+    rule: Arc<Rule>,
+    created: DateTime<Utc>,
+    expires: Option<DateTime<Utc>>,
+    contains: Option<regex::Regex>,
+}
+
+impl Active {
+    fn new(rule: Rule) -> Result<Self> {
+        let view = &rule.view;
+        let created = text(view, "created_at").parse()?;
+        let expires = view["expires_at"].as_str().map(str::parse).transpose()?;
+        let filter = text(view, "contains");
+        let contains = (!filter.is_empty()).then(|| pattern(filter)).transpose()?;
+        Ok(Self {
+            rule: Arc::new(rule),
+            created,
+            expires,
+            contains,
+        })
+    }
+}
+
+// This read connection never writes. SQLite changes data_version on commits
+// from other connections, so bursts need only a cheap version check per event.
+#[derive(Default)]
+struct Rules {
+    version: Option<i64>,
+    active: Vec<Active>,
+}
+impl Rules {
+    fn load(&mut self, db: &rusqlite::Connection) -> Result<&[Active]> {
+        let version = db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))?;
+        if self.version != Some(version) {
+            self.active = store::list(db, false, None)?
+                .into_iter()
+                .filter_map(|r| {
+                    Active::new(r)
+                        .map_err(|_| tracing::warn!("invalid stored watch"))
+                        .ok()
+                })
+                .collect();
+            self.version = Some(version);
+        }
+        Ok(&self.active)
+    }
+}
+
 type Queue = HashMap<(String, String, i64, u64), Burst>;
 fn enqueue(
     app: &App,
-    db: &rusqlite::Connection,
+    rules: &[Active],
+    published: DateTime<Utc>,
     e: Arc<Value>,
     pending: &mut Queue,
     serial: &mut u64,
@@ -191,14 +256,14 @@ fn enqueue(
     if !allowed(&app.config, &e) {
         return;
     }
-    let Ok(rules) = store::list(db, false, None) else {
-        tracing::warn!("watch store unavailable");
-        return;
-    };
     let now = Instant::now();
-    for r in rules {
-        let v = &r.view;
-        if !allowed(&app.config, v) || !matches(v, &e) {
+    for active in rules {
+        let v = &active.rule.view;
+        if published < active.created
+            || active.expires.is_some_and(|at| published >= at)
+            || !allowed(&app.config, v)
+            || !matches(v, &e, active.contains.as_ref())
+        {
             continue;
         }
         let settle =
@@ -217,7 +282,14 @@ fn enqueue(
             tracing::warn!("watch queue full");
             continue;
         }
+        if pending
+            .get(&key)
+            .is_some_and(|b| !same_rule(&b.rule, &active.rule))
+        {
+            pending.remove(&key);
+        }
         let burst = pending.entry(key.clone()).or_insert_with(|| Burst {
+            rule: active.rule.clone(),
             first: now,
             due: now,
             events: vec![],
@@ -235,11 +307,16 @@ fn enqueue(
     }
 }
 
-pub async fn dispatch(app: App) {
+pub fn dispatch(app: App) -> impl Future<Output = ()> {
+    let rx = app.events.subscribe_watches();
+    listen(app, rx)
+}
+
+async fn listen(app: App, mut rx: Receiver<(DateTime<Utc>, Arc<Value>)>) {
     if !app.enabled("watch") {
         return;
     }
-    let mut rx = app.events.subscribe();
+    let mut rules = Rules::default();
     let mut pending = Queue::new();
     let Ok(db) = store::open(&app.config.data_dir) else {
         tracing::error!("watch store unavailable");
@@ -255,7 +332,10 @@ pub async fn dispatch(app: App) {
             Some(id) = tasks.next(), if !tasks.is_empty() => { busy.remove(&id); }
             _ = tick.tick() => {}
             msg = rx.recv() => match msg {
-                Ok(event) => enqueue(&app, &db, Arc::new(event), &mut pending, &mut serial),
+                Ok((published,event)) => match rules.load(&db) {
+                    Ok(rules) => enqueue(&app, rules, published, event, &mut pending, &mut serial),
+                    Err(_) => tracing::warn!("watch store unavailable"),
+                },
                 Err(RecvError::Closed) => break,
                 Err(RecvError::Lagged(n)) => tracing::warn!(n, "watch events lost"),
             }
@@ -265,14 +345,14 @@ pub async fn dispatch(app: App) {
             let Some(key) = pending
                 .iter()
                 .filter(|(k, b)| !busy.contains(&k.0) && b.due <= Instant::now())
-                .min_by_key(|(_, b)| b.due)
+                .min_by_key(|(_, b)| (b.due, b.events[0]["seq"].as_u64()))
                 .map(|(k, _)| k.clone())
             else {
                 break;
             };
             let burst = pending.remove(&key).unwrap();
             busy.insert(key.0.clone());
-            tasks.push(deliver(&app, key.0, burst.events));
+            tasks.push(deliver(&app, key.0, burst));
         }
     }
 }
@@ -289,8 +369,12 @@ mod tests {
         let e = Arc::new(
             json!({"account":"a","kind":"reaction","seq":7,"msg_id":4,"chat_id":3,"reactions":[1],"internal":"never"}),
         );
-        let body = payload(&rule, &[e]);
-        assert_eq!(body["replay_key"], "tg:w:a:3:4:r:7");
+        let body = payload(&rule, std::slice::from_ref(&e), "first");
+        assert_eq!(body["replay_key"], "tg:w:a:3:4:r:first:7");
+        assert_ne!(
+            body["replay_key"],
+            payload(&rule, &[e], "second")["replay_key"]
+        );
         assert_eq!(body["messages"][0]["reactions"], json!([1]));
         for value in ["private", "sensitive", "never"] {
             assert!(!body.to_string().contains(value))
@@ -320,18 +404,121 @@ mod tests {
             secret: String::new(),
         };
         store::insert(&mut db, &rule, 1)?;
+        let mut rules = Rules::default();
+        let active = rules.load(&db)?;
         let mut pending = Queue::new();
         let mut serial = 0;
+        enqueue(
+            &app,
+            active,
+            active[0].created - chrono::TimeDelta::seconds(1),
+            Arc::new(json!({"account":"a","chat_id":42,"kind":"new","topic_id":7,"out":false})),
+            &mut pending,
+            &mut serial,
+        );
+        assert!(pending.is_empty());
         for (account, topic) in [("a", 7), ("a", 8), ("b", 7), ("a", 7)] {
             let event = Arc::new(
                 json!({"account":account,"chat_id":42,"kind":"new","topic_id":topic,"out":false}),
             );
-            enqueue(&app, &db, event, &mut pending, &mut serial);
+            enqueue(
+                &app,
+                active,
+                active[0].created,
+                event,
+                &mut pending,
+                &mut serial,
+            );
         }
         assert_eq!(pending.len(), 2);
         let burst = &pending[&("w".into(), "a".into(), 42, 0)];
         assert_eq!(burst.events.len(), 2);
         assert!(burst.due >= burst.first + Duration::from_secs(8));
+        recheck(&app, &burst.rule, false)?;
+        let writer = store::open(&app.config.data_dir)?;
+        writer.execute("UPDATE watches SET contains='changed'", [])?;
+        assert!(recheck(&app, &burst.rule, false).is_err());
+        let active = rules.load(&db)?;
+        assert!(active[0].contains.as_ref().unwrap().is_match("CHANGED"));
+        writer.execute(
+            "UPDATE watches SET contains='', webhook_url='https://example.org/replaced'",
+            [],
+        )?;
+        assert!(recheck(&app, &burst.rule, false).is_err());
+        writer.execute("DELETE FROM watches", [])?;
+        assert!(rules.load(&db)?.is_empty());
+        assert!(recheck(&app, &burst.rule, false).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn early_event_is_delivered_once_with_signed_redacted_payload() -> Result<()> {
+        use axum::{Router, body::Bytes, http::HeaderMap, routing::post};
+        let dir = tempfile::tempdir()?;
+        let cfg = crate::Config::from_values(
+            [("TELEGRAM_EXPOSED_TOOLS".into(), "watch".into())].into(),
+            &dir.path().join(".env"),
+        )?;
+        let app = App::start(cfg, true).await?;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = format!("http://{}/private-key", listener.local_addr()?);
+        let (tx, mut requests) = tokio::sync::mpsc::channel(2);
+        let router = Router::new().route(
+            "/private-key",
+            post(move |headers: HeaderMap, body: Bytes| async move {
+                tx.try_send((headers, body)).unwrap();
+            }),
+        );
+        let created = app
+            .call(
+                "watch",
+                json!({"action":"create","chat":42,"webhook_url":url,
+            "secret":"test-key","settle_sec":0,"one_shot":true}),
+            )
+            .await?;
+        let id = text(&created.data["watch"], "id").to_owned();
+        let ready = dispatch(app.clone());
+        for msg in [1, 2] {
+            app.events.publish(
+                json!({"kind":"new","chat_id":42,"account":"default","msg_id":msg,
+                "out":false,"text":"fixture","media":{"source_id":33,"file_reference":"private"}}),
+            );
+        }
+        let db = store::open(&app.config.data_dir)?;
+        let verify = async {
+            let (headers, body) = requests.recv().await.context("missing POST")?;
+            assert_eq!(headers["x-tg-mcp-signature"], signature("test-key", &body));
+            let payload: Value = serde_json::from_slice(&body)?;
+            assert_eq!(payload["replay_key"], format!("tg:{id}:default:42:1"));
+            assert_eq!(payload["messages"][0]["text"], "fixture");
+            assert!(payload["messages"][0].get("media").is_none());
+            assert!(!payload.to_string().contains("private"));
+            while !store::list(&db, false, None)?.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(store::list(&db, true, None)?[0].view["fired_count"], 1);
+            assert!(requests.try_recv().is_err());
+            let log = std::fs::read_to_string(app.config.data_dir.join("audit.jsonl"))?;
+            for value in ["private-key", "test-key", "fixture"] {
+                assert!(!log.contains(value));
+            }
+            let audit = log
+                .lines()
+                .map(serde_json::from_str::<Value>)
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(audit.len(), 4);
+            assert_eq!(audit[0]["action"], "create");
+            assert_eq!(audit[0]["id"], audit[1]["id"]);
+            assert_eq!(audit[2]["action"], "fire");
+            assert_eq!(audit[2]["id"], audit[3]["id"]);
+            assert_eq!(audit[3]["ok"], true);
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            _=ready=>anyhow::bail!("dispatcher stopped"),
+            _=axum::serve(listener,router)=>anyhow::bail!("test server stopped"),
+            result=tokio::time::timeout(Duration::from_secs(5),verify)=>result??,
+        }
         Ok(())
     }
 }

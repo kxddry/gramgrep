@@ -26,7 +26,8 @@ type Object = BTreeMap<String, Value>;
 macro_rules! options {
     ($($name:ident { $($item:ident),+ })+) => {$(
         #[derive(Deserialize,JsonSchema)]
-        #[serde(rename_all="snake_case")]
+        // The MCP schema permits strings only, including for unit variants.
+        #[serde(variant_identifier, rename_all="snake_case")]
         enum $name { $($item),+ }
     )+};
 }
@@ -101,7 +102,7 @@ fn compact(value: &mut Value) {
 macro_rules! catalog {
     ($($name:literal $ty:ident $desc:literal { $($key:ident:$field:ty),* $(,)? })+) => {
         $(
-        #[allow(dead_code)]
+        #[allow(dead_code, reason="deserialization validates the original arguments without erasing explicit nulls")]
         #[derive(Deserialize,JsonSchema)]
         #[serde(deny_unknown_fields)]
         struct $ty { $($key:$field),* }

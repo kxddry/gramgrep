@@ -5,7 +5,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::io::AsyncReadExt;
 
 const BAD: &str =
     "VIDEO_UNSUPPORTED: cannot verify video, use file_mode=document for original bytes";
@@ -21,7 +21,8 @@ async fn run(
     args: &[&str],
 ) -> Result<Vec<u8>> {
     file.rewind()?;
-    let mut child = Command::new(program)
+    let mut child = crate::decoder::command(program)
+        .context("VIDEO_UNAVAILABLE: decoder unavailable")?
         .args([
             "-v",
             "error",
@@ -42,9 +43,6 @@ async fn run(
         ])
         .args(args)
         .stdin(Stdio::from(file.try_clone()?))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
         .spawn()
         .context("VIDEO_UNAVAILABLE: decoder unavailable")?;
     let mut out = vec![];
@@ -217,8 +215,19 @@ pub(super) fn verify(report: &mut Value, media: &e::MessageMedia) -> bool {
     {
         for attr in &doc.attributes {
             if let e::DocumentAttribute::Video(v) = attr {
-                report["telegram"] = json!({"width":v.w,"height":v.h,"duration":v.duration,"mime":doc.mime_type,"type":"video"});
-                let matches = !v.round_message
+                let kind = if doc
+                    .attributes
+                    .iter()
+                    .any(|a| matches!(a, e::DocumentAttribute::Animated))
+                {
+                    "animation"
+                } else if d.round || v.round_message {
+                    "video_note"
+                } else {
+                    "video"
+                };
+                report["telegram"] = json!({"width":v.w,"height":v.h,"duration":v.duration,"mime":doc.mime_type,"type":kind});
+                let matches = kind == "video"
                     && v.duration > 0.
                     && report["width"] == v.w
                     && report["height"] == v.h
@@ -339,5 +348,49 @@ mod tests {
     fn waveform_is_little_endian_five_bit() {
         assert_eq!(pack(&[0., 0., 0.]), [255, 127]);
         assert_eq!(pack(&[f64::NEG_INFINITY; 100]), vec![0; 63]);
+    }
+
+    #[test]
+    fn animation_is_not_a_verified_video_even_with_matching_dimensions() {
+        let attr = t::DocumentAttributeVideo {
+            round_message: false,
+            nosound: true,
+            supports_streaming: true,
+            duration: 3.,
+            w: 720,
+            h: 1280,
+            preload_prefix_size: None,
+            video_start_ts: None,
+            video_codec: None,
+        };
+        let mut report = json!({"width":720,"height":1280,"duration":3.});
+        let doc = t::Document {
+            id: 10,
+            access_hash: 3,
+            file_reference: vec![],
+            date: 1,
+            mime_type: "video/mp4".into(),
+            size: 512,
+            thumbs: None,
+            video_thumbs: None,
+            dc_id: 2,
+            attributes: vec![attr.into(), e::DocumentAttribute::Animated],
+        };
+        let media = t::MessageMediaDocument {
+            nopremium: false,
+            spoiler: false,
+            video: true,
+            round: false,
+            voice: false,
+            document: Some(doc.into()),
+            alt_documents: None,
+            video_cover: None,
+            video_timestamp: None,
+            ttl_seconds: None,
+        }
+        .into();
+        assert!(!verify(&mut report, &media));
+        assert_eq!(report["telegram"]["type"], "animation");
+        assert_eq!(report["verified"], false);
     }
 }

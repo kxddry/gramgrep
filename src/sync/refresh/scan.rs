@@ -25,7 +25,7 @@ impl Pass<'_> {
         )
         .await?;
         if let Err(error) = &result {
-            self.app.limits.observe(&self.account.label, error);
+            self.app.rpc_error(self.account, error);
         }
         result
     }
@@ -49,6 +49,7 @@ impl Pass<'_> {
             self.store(move |sink| sink.folders(&folders)).await?;
         }
         let mut complete = true;
+        let started = Started::now();
         for folder in [0, 1] {
             match self.list(folder, &mut scan).await {
                 Ok(done) => complete &= done,
@@ -59,14 +60,21 @@ impl Pass<'_> {
             }
         }
         if complete && !self.app.config.restricted() {
-            let ids = scan.seen;
+            let mut ids = scan.seen;
             self.store(move |sink| {
-                sink.mirror.lock()?.execute(
-                    "UPDATE chats SET in_dialogs=0 WHERE account=? AND in_dialogs=1
-                    AND chat_id NOT IN (SELECT value FROM json_each(?))",
-                    params![sink.label, json!(ids)],
-                )?;
-                Ok(())
+                sink.mirror.snapshot(&sink.label, started, |tx, changes| {
+                    for change in changes {
+                        if let Change::Chat(chat) = change {
+                            ids.insert(*chat);
+                        }
+                    }
+                    tx.execute(
+                        "UPDATE chats SET in_dialogs=0 WHERE account=? AND in_dialogs=1
+                        AND chat_id NOT IN (SELECT value FROM json_each(?))",
+                        params![sink.label, json!(ids)],
+                    )?;
+                    Ok(())
+                })
             })
             .await?;
         }
@@ -104,13 +112,13 @@ impl Pass<'_> {
                 e::messages::Dialogs::Dialogs(d) => (d.dialogs, d.messages, d.chats, d.users, true),
                 e::messages::Dialogs::Slice(d) => {
                     // The initial count includes pins. Later pages exclude them.
-                    let expected = *total.get_or_insert(d.count as usize);
-                    (d.dialogs, d.messages, d.chats, d.users, scanned >= expected)
+                    total.get_or_insert(usize::try_from(d.count)?);
+                    (d.dialogs, d.messages, d.chats, d.users, false)
                 }
                 e::messages::Dialogs::NotModified(_) => return Ok(false),
             };
             if dialogs.is_empty() {
-                return Ok(done && valid);
+                return Ok(done && valid && total.is_none_or(|n| n == scanned));
             }
             crate::session::warm(self.app, self.account, &chats, &users).await?;
             let entities = dialogs::entities(self.account, chats, users);
@@ -193,6 +201,14 @@ impl Pass<'_> {
                     chat["unread_reactions_count"] = json!(d.unread_reactions_count);
                     if chat["is_forum"] == true {
                         chat["raw_dialog_unread_count"] = json!(d.unread_count);
+                        // Only a topic refresh can replace verified forum totals.
+                        for field in [
+                            "unread_count",
+                            "unread_mentions_count",
+                            "unread_reactions_count",
+                        ] {
+                            chat[field] = Value::Null;
+                        }
                     }
                     chat["last_msg_id"] = json!(d.top_message);
                 }
@@ -224,18 +240,13 @@ impl Pass<'_> {
                     // Read the previous watermark before the preview can invalidate
                     // coverage. Limit the lookup to the peers on this page.
                     let coverage = sink.coverage(&cards)?;
-                    for card in &cards {
-                        sink.mirror.upsert_chat(&sink.label, card)?;
-                    }
-                    sink.mirror
-                        .upsert_snapshot(&sink.label, &previews, started)?;
-                    sink.update_coverage(&cards)?;
+                    sink.store_dialogs(&cards, &previews, started)?;
                     Ok(coverage)
                 })
                 .await?;
             scan.coverage.extend(coverage);
             if done || total == Some(scanned) {
-                return Ok(valid && within_limit);
+                return Ok(valid && within_limit && total.is_none_or(|n| n == scanned));
             }
             if let Some(cursor) = next.filter(|cursor| *cursor != offset) {
                 offset = cursor;
@@ -272,29 +283,76 @@ impl Sink {
         Ok(())
     }
 
-    fn update_coverage(&self, cards: &[Value]) -> Result<()> {
-        let mut db = self.mirror.lock()?;
-        let tx = db.transaction()?;
-        for card in cards {
-            let id = card["id"].as_i64().context("missing chat id")?;
-            tx.execute(
-                "UPDATE chats SET history_complete=0 WHERE account=? AND chat_id=?
-                AND (NOT ? OR coalesce(last_msg_id,0)>coalesce(backfill_msg_id,0))",
-                params![self.label, id, self.config.allows(id, None)],
-            )?;
-            if id > 0 && card["in_dialogs"] == true {
-                mirror::upsert(
-                    &tx,
-                    "contacts",
-                    &[
-                        ("account", self.label.clone().into()),
-                        ("user_id", id.into()),
-                    ],
-                    &json!({"first_name":card["title"],"username":card["username"],"is_bot":card["is_bot"],"last_interaction_at":card["last_msg_at"]}),
-                )?;
+    fn store_dialogs(&self, cards: &[Value], previews: &[Value], started: Started) -> Result<()> {
+        self.mirror.snapshot(&self.label, started, |tx, changes| {
+            for card in cards {
+                let id = card["id"].as_i64().context("missing chat id")?;
+                if changes.contains(&Change::Chat(id)) {
+                    continue;
+                }
+                Mirror::put_chat(tx, &self.label, card)?;
+                if !self.config.allows(id, None) {
+                    tx.execute("UPDATE chats SET history_complete=0 WHERE account=? AND chat_id=?", params![self.label,id])?;
+                }
+                if card["is_forum"] == true && let Some(top) = card["last_msg_id"].as_i64() {
+                    tx.execute("DELETE FROM sync_state WHERE key=? AND ? > (
+                        SELECT coalesce(max(top_message_id),0) FROM topics WHERE account=? AND chat_id=?)",
+                        params![self.topics_key(id),top,self.label,id])?;
+                }
+                if id > 0 && card["in_dialogs"] == true {
+                    mirror::upsert(
+                        tx,
+                        "contacts",
+                        &[
+                            ("account", self.label.clone().into()),
+                            ("user_id", id.into()),
+                        ],
+                        &json!({"first_name":card["title"],"username":card["username"],"is_bot":card["is_bot"],"last_interaction_at":card["last_msg_at"]}),
+                    )?;
+                }
             }
-        }
-        tx.commit()?;
+            Mirror::put_messages(tx, &self.label, previews, changes, false)?;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialog_and_topic_snapshots_cannot_reverse_a_live_read() -> Result<()> {
+        let (_dir, sink) = crate::sync::tests::fixture("")?;
+        let cid = channel(888);
+        let card =
+            json!({"id":cid,"is_forum":true,"in_dialogs":true,"last_msg_id":7,"unread_count":3});
+        sink.mirror.upsert_chat("a", &card)?;
+        let topics = [json!({"id":1,"top_message_id":7,"unread_count":3})];
+        sink.mirror
+            .save_topics("a", cid, &topics, true, Started::now())?;
+        assert_eq!(sink.mirror.inbox()?["count"], 1);
+        let started = Started::now();
+        sink.receive(
+            &t::UpdateReadChannelInbox {
+                channel_id: 888,
+                max_id: 7,
+                still_unread_count: 0,
+                pts: 1,
+                folder_id: None,
+            }
+            .into(),
+            None,
+        )?;
+        sink.store_dialogs(&[card], &[], started)?;
+        sink.mirror.save_topics("a", cid, &topics, true, started)?;
+        assert_eq!(sink.mirror.inbox()?["count"], 0);
+        assert_eq!(
+            sink.mirror
+                .lock()?
+                .query_row("SELECT unread_count FROM chats", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
         Ok(())
     }
 }

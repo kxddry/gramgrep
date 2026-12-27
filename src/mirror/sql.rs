@@ -2,10 +2,12 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{
     Row,
+    config::DbConfig,
     hooks::{AuthAction, AuthContext, Authorization},
     limits::Limit::*,
     types::ValueRef,
 };
+use std::time::Duration;
 
 fn field(row: &Row<'_>, i: usize) -> rusqlite::Result<Value> {
     Ok(match row.get_ref(i)? {
@@ -127,19 +129,40 @@ impl Mirror {
         );
         let cap = cfg.number("TG_SQL_MAX_ROWS", 200).max(1);
         let rows = (args["max_rows"].as_u64().unwrap_or(200) as usize).clamp(1, cap);
-        self.read(
+        self.read_until(
             args,
             rows,
             cfg.number("TG_SQL_MAX_BYTES", 65536),
             cfg.number("TG_SQL_STEP_LIMIT", 500000),
+            Instant::now()
+                + Duration::from_secs(cfg.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as u64),
         )
     }
+
+    #[cfg(test)]
     pub(super) fn read(
         &self,
         args: &Value,
         rows: usize,
         bytes: usize,
         steps: usize,
+    ) -> Result<Output> {
+        self.read_until(
+            args,
+            rows,
+            bytes,
+            steps,
+            Instant::now() + Duration::from_secs(55),
+        )
+    }
+
+    pub(super) fn read_until(
+        &self,
+        args: &Value,
+        rows: usize,
+        bytes: usize,
+        steps: usize,
+        deadline: Instant,
     ) -> Result<Output> {
         let sql = args["sql"]
             .as_str()
@@ -150,6 +173,7 @@ impl Mirror {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .context("MIRROR_UNAVAILABLE: cannot open mirror")?;
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
         db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN")?;
         identity(&db)?;
         // Virtual table construction may request schema authorizations.
@@ -177,6 +201,7 @@ impl Mirror {
             (SQLITE_LIMIT_COMPOUND_SELECT, 50),
             (SQLITE_LIMIT_VDBE_OP, 100000),
             (SQLITE_LIMIT_ATTACHED, 0),
+            (SQLITE_LIMIT_WORKER_THREADS, 0),
         ] {
             db.set_limit(limit, size)?;
         }
@@ -185,7 +210,9 @@ impl Mirror {
             100,
             Some(move || {
                 left = left.saturating_sub(100);
-                left == 0
+                // A tool timeout drops the async join handle. The blocking
+                // SQLite worker must release its WAL snapshot independently.
+                left == 0 || Instant::now() >= deadline
             }),
         )?;
         db.authorizer(Some(authorize))?;
@@ -195,6 +222,9 @@ impl Mirror {
             };
             let msg = e.to_string();
             let code = match e.sqlite_error_code() {
+                Some(rusqlite::ErrorCode::OperationInterrupted) if Instant::now() >= deadline => {
+                    "TIMEOUT"
+                }
                 Some(rusqlite::ErrorCode::OperationInterrupted) => "SQL_STEP_LIMIT",
                 Some(rusqlite::ErrorCode::AuthorizationForStatementDenied) => "SQL_FORBIDDEN",
                 _ if msg.contains("not authorized") || msg.contains("prohibited") => {
@@ -264,6 +294,13 @@ fn execute(
         bytes += 3;
         let mut values = Vec::new();
         for i in 0..columns.len() {
+            // Avoid cloning and encoding a large cell that cannot fit even
+            // before JSON escaping or base64 expansion.
+            if matches!(row.get_ref(i)?, ValueRef::Text(s) | ValueRef::Blob(s) if s.len() > max_bytes.saturating_sub(bytes))
+            {
+                truncated = true;
+                break 'outer;
+            }
             let v = field(row, i)?;
             bytes += serde_json::to_vec(&v)?.len() + 1;
             if bytes > max_bytes {

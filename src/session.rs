@@ -6,22 +6,17 @@ use grammers_client::{
     client::ClientConfiguration,
     message::Message,
     peer::{Peer, User},
-    sender::{SenderPoolFatHandle, UpdatesConfiguration},
+    sender::{ConnectionParams, NoRetries, SenderPoolFatHandle, UpdatesConfiguration},
     tl::{enums as e, functions as f},
 };
 use grammers_session::{
-    Session,
     types::{PeerId, PeerInfo, PeerKind, PeerRef},
     updates::UpdatesLike,
 };
 use regex::Regex;
 use serde_json::Value;
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::{Arc, LazyLock, Mutex, Weak},
-};
-use tokio::sync::mpsc::Receiver;
+use std::sync::{Arc, LazyLock};
+use tokio::{sync::mpsc::Receiver, task::JoinSet};
 
 mod auth;
 mod storage;
@@ -30,24 +25,30 @@ mod tests;
 use storage::NativeSession;
 
 pub use auth::login;
-pub type Updates = grammers_client::client::UpdateStream;
+pub use storage::validate_file;
+pub type Updates = grammers_client::sender::UpdatesReceiver;
 
-// Client does not expose its session. Keep only weak references so the pool
-// remains the owner of the file lock and each account uses its own access hashes.
-static SESSIONS: LazyLock<Mutex<HashMap<PathBuf, Weak<NativeSession>>>> =
-    LazyLock::new(Default::default);
+fn connection_params() -> ConnectionParams {
+    // The pool cannot distinguish reads from writes. AutoSleep can replay an
+    // ambiguous write after an I/O error. New calls still reconnect on demand.
+    ConnectionParams {
+        retry_policy: Box::new(NoRetries),
+        ..Default::default()
+    }
+}
 
 fn start(
     session: &Arc<NativeSession>,
     api_id: i32,
     auto_cache_peers: bool,
+    tasks: &mut JoinSet<()>,
 ) -> (Client, SenderPoolFatHandle, Receiver<UpdatesLike>) {
     let SenderPool {
         runner,
         handle,
         updates,
-    } = SenderPool::new(session.clone(), api_id);
-    tokio::spawn(runner.run());
+    } = SenderPool::with_configuration(session.clone(), api_id, connection_params());
+    tasks.spawn(runner.run());
     let client =
         Client::with_configuration(handle.clone(), ClientConfiguration { auto_cache_peers });
     (client, handle, updates)
@@ -58,16 +59,26 @@ fn check_label(cfg: &Config, label: &str) -> Result<()> {
         cfg.labels.iter().any(|name| name == label),
         "UNKNOWN_ACCOUNT: use a configured account label"
     );
+    // Login also runs outside App::start, before the mirror checks this root.
+    ensure!(
+        !cfg.data_dir.is_symlink(),
+        "SESSION_INVALID: data directory must not be a symlink"
+    );
     Ok(())
 }
 
 fn matches_name(expected: &str, primary: Option<&str>, names: &[e::Username]) -> bool {
     let expected = expected.trim().trim_start_matches('@');
-    !expected.is_empty()
-        && (primary.is_some_and(|s| s.eq_ignore_ascii_case(expected))
-            || names.iter().any(|e::Username::Username(name)| {
-                name.active && !name.expired && name.username.eq_ignore_ascii_case(expected)
-            }))
+    if expected.is_empty() {
+        return false;
+    }
+    if let Some(e::Username::Username(name)) = names
+        .iter()
+        .find(|e::Username::Username(name)| name.username.eq_ignore_ascii_case(expected))
+    {
+        return name.active && !name.expired;
+    }
+    primary.is_some_and(|s| s.eq_ignore_ascii_case(expected))
 }
 
 async fn identity(cfg: &Config, label: &str, session: &NativeSession, user: User) -> Result<i64> {
@@ -94,35 +105,40 @@ async fn identity(cfg: &Config, label: &str, session: &NativeSession, user: User
 
 pub(crate) async fn connect(cfg: &Config, label: &str) -> Result<(Account, Updates, User)> {
     check_label(cfg, label)?;
-    let path = cfg.session_path(label);
-    let session = NativeSession::open(path.clone(), false).await?;
+    let session = NativeSession::open(cfg.session_path(label), false).await?;
     ensure!(
         session.has_auth_key()?,
         "AUTH_REQUIRED: missing Telegram authorization key"
     );
+    // Abort the runner on cancellation (including the connection deadline).
+    // It may still be connecting and holding the session file lock.
+    let mut tasks = JoinSet::new();
     // Under an allowlist, filter raw dialog and username results before
     // caching. The automatic cache would also retain unrelated participants.
-    let (client, _, rx) = start(&session, cfg.api_id(label)?, !cfg.restricted());
+    let (client, handle, rx) = start(&session, cfg.api_id(label)?, !cfg.restricted(), &mut tasks);
     ensure!(
         client.is_authorized().await?,
         "AUTH_REQUIRED: Telegram session expired"
     );
     let user = client.get_me().await?;
     let user_id = identity(cfg, label, &session, user.clone()).await?;
-    let updates = client
-        .stream_updates(rx, UpdatesConfiguration { catch_up: true })
-        .await
-        .map_err(anyhow::Error::from_boxed)?;
-    let mut sessions = SESSIONS
-        .lock()
-        .map_err(|_| anyhow::anyhow!("SESSION_ERROR: cache unavailable"))?;
-    sessions.retain(|_, session| session.strong_count() != 0);
-    sessions.insert(path, Arc::downgrade(&session));
+    // Keep batches intact so the mirror can commit all their messages before
+    // checkpointing the corresponding Telegram update position.
+    let updates = Updates::create(
+        handle.thin.clone(),
+        handle.session.clone(),
+        rx,
+        UpdatesConfiguration { catch_up: true },
+    )
+    .await
+    .map_err(anyhow::Error::from_boxed)?;
+    tasks.detach_all();
     Ok((
         Account {
             label: label.to_owned(),
             client,
             user_id,
+            session: handle.session,
         },
         updates,
         user,
@@ -139,6 +155,16 @@ enum Target<'a> {
     Id(PeerId),
     Username(&'a str),
     Phone(String),
+}
+
+// grammers 0.12's PeerId::channel eagerly evaluates the signed ID even
+// for out-of-range values. A link or session file can contain any i64.
+fn channel_id(bare: i64) -> Option<PeerId> {
+    const CHANNEL_BASE: i64 = -1_000_000_000_000;
+    if bare <= 0 {
+        return None;
+    }
+    PeerId::from_bot_api_dialog_id(CHANNEL_BASE.checked_sub(bare)?)
 }
 
 fn target<'a>(
@@ -192,7 +218,7 @@ fn target<'a>(
                 .as_str()
                 .parse()
                 .ok()
-                .and_then(PeerId::channel)
+                .and_then(channel_id)
                 .map(Target::Id)
                 .context(INVALID_CHAT);
         }
@@ -211,15 +237,6 @@ fn target<'a>(
     Ok(Target::Username(name))
 }
 
-fn live_session(app: &App, account: &Account) -> Result<Arc<NativeSession>> {
-    SESSIONS
-        .lock()
-        .map_err(|_| anyhow::anyhow!("SESSION_ERROR: cache unavailable"))?
-        .get(&app.config.session_path(&account.label))
-        .and_then(Weak::upgrade)
-        .context("SESSION_ERROR: account session unavailable")
-}
-
 pub(crate) async fn warm(
     app: &App,
     account: &Account,
@@ -232,20 +249,27 @@ pub(crate) async fn warm(
         .chain(users.iter().map(PeerInfo::from))
         .filter(|p| {
             p.auth().is_some()
-                && p.id()
-                    .bot_api_dialog_id()
+                && storage::peer_id(p)
+                    .and_then(PeerId::bot_api_dialog_id)
                     .is_some_and(|id| app.config.visible(id))
         })
         .collect();
-    live_session(app, account)?.cache_peers(peers).await?;
-    Ok(())
+    account
+        .session
+        .cache_peers(peers)
+        .await
+        .map_err(anyhow::Error::from_boxed)
 }
 
 async fn numeric(app: &App, account: &Account, id: PeerId) -> Result<PeerRef> {
     let cid = id.bot_api_dialog_id().context(INVALID_CHAT)?;
     ensure!(app.config.visible(cid), "{DENIED}");
-    let session = live_session(app, account)?;
-    if let Some(peer) = session.peer_ref(id).await? {
+    let session = &account.session;
+    if let Some(peer) = session
+        .peer_ref(id)
+        .await
+        .map_err(anyhow::Error::from_boxed)?
+    {
         return Ok(peer);
     }
     if id.kind() == PeerKind::Chat || cid == account.user_id {
@@ -271,14 +295,22 @@ async fn numeric(app: &App, account: &Account, id: PeerId) -> Result<PeerRef> {
         e::messages::Dialogs::Slice(d) => warm(app, account, &d.chats, &d.users).await?,
         e::messages::Dialogs::NotModified(_) => {}
     }
-    if let Some(peer) = session.peer_ref(id).await? {
+    if let Some(peer) = session
+        .peer_ref(id)
+        .await
+        .map_err(anyhow::Error::from_boxed)?
+    {
         return Ok(peer);
     }
     let peer = account.client.resolve_peer(id.to_ambient_ref()).await?;
     let info = PeerInfo::from(&peer);
-    ensure!(info.id() == id && info.auth().is_some(), "{NOT_FOUND}");
-    session.cache_peer(info).await?;
-    session.peer_ref(id).await?.context(NOT_FOUND)
+    ensure!(storage::peer_id(&info) == Some(id), "{NOT_FOUND}");
+    let auth = info.auth().context(NOT_FOUND)?;
+    session
+        .cache_peer(info)
+        .await
+        .map_err(anyhow::Error::from_boxed)?;
+    Ok(PeerRef { id, auth })
 }
 
 /// Resolves only the peer. The caller must authorize the actual topic or
@@ -303,11 +335,14 @@ pub async fn resolve(app: &App, account: &Account, chat: &Value) -> Result<PeerR
                 .client
                 .invoke(&f::contacts::ResolvePhone { phone })
                 .await?;
-            let id = PeerId::from(&found.peer);
+            let e::Peer::User(peer) = found.peer else {
+                anyhow::bail!("{NOT_FOUND}");
+            };
+            let id = PeerId::user(peer.user_id).context(NOT_FOUND)?;
             let user = found
                 .users
                 .into_iter()
-                .find(|u| PeerId::user(u.id()) == Some(id))
+                .find(|u| matches!(u, e::User::User(user) if !user.deleted && PeerId::user(user.id) == Some(id)))
                 .context(NOT_FOUND)?;
             Peer::User(User::from_raw(&account.client, user))
         }
@@ -320,7 +355,11 @@ pub async fn resolve(app: &App, account: &Account, chat: &Value) -> Result<PeerR
     if cache_manually {
         let info = PeerInfo::from(&peer);
         if info.auth().is_some() {
-            live_session(app, account)?.cache_peer(info).await?;
+            account
+                .session
+                .cache_peer(info)
+                .await
+                .map_err(anyhow::Error::from_boxed)?;
         }
     }
     peer.to_ref()

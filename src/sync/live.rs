@@ -14,7 +14,10 @@ impl Sink {
             U::DeleteMessages(u) => self.deleted(None, &u.messages),
             U::DeleteChannelMessages(u) => self.deleted(Some(channel(u.channel_id)), &u.messages),
             U::MessageReactions(u) => self.reaction(u),
-            U::DraftMessage(u) => self.draft(&*self.mirror.lock()?, u),
+            U::DraftMessage(u) => self.mirror.update(&self.label, |tx, changes| {
+                changes.push(Change::Draft);
+                self.draft(tx, u)
+            }),
             U::ReadHistoryInbox(u) if u.top_msg_id.is_none() => self.metadata(
                 record::signed(&u.peer),
                 json!({"read_inbox_max_id":u.max_id,"unread_count":u.still_unread_count}),
@@ -66,33 +69,38 @@ impl Sink {
     fn metadata(&self, chat: i64, mut patch: Value) -> Result<()> {
         if self.config.allows(chat, None) {
             patch["id"] = json!(chat);
-            self.mirror.upsert_chat(&self.label, &patch)?;
-            if patch.get("unread_count").is_some() {
-                self.invalidate_topics(chat)?;
-            }
+            self.mirror.update(&self.label, |db, changes| {
+                changes.push(Change::Chat(chat));
+                Mirror::put_chat(db, &self.label, &patch)?;
+                if patch.get("unread_count").is_some() {
+                    db.execute(
+                        "DELETE FROM sync_state WHERE key=?",
+                        [self.topics_key(chat)],
+                    )?;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
 
     fn pinned(&self, chat: i64, ids: &[i32], pinned: bool) -> Result<()> {
         if self.config.allows(chat, None) {
-            self.mirror.lock()?.execute("UPDATE messages SET is_pinned=? WHERE account=? AND chat_id=? AND msg_id IN (SELECT value FROM json_each(?))",
-                params![pinned,self.label,chat,json!(ids)])?;
+            self.mirror.set_pinned(&self.label, chat, ids, pinned)?;
         }
-        Ok(())
-    }
-
-    fn invalidate_topics(&self, chat: i64) -> Result<()> {
-        self.mirror.lock()?.execute(
-            "DELETE FROM sync_state WHERE key=?",
-            [self.topics_key(chat)],
-        )?;
         Ok(())
     }
 
     fn topic_change(&self, chat: i64, topic: Option<i32>) -> Result<()> {
         if self.config.allows(chat, topic) {
-            self.invalidate_topics(chat)?;
+            self.mirror.update(&self.label, |db, changes| {
+                changes.push(Change::Chat(chat));
+                db.execute(
+                    "DELETE FROM sync_state WHERE key=?",
+                    [self.topics_key(chat)],
+                )?;
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -101,11 +109,7 @@ impl Sink {
         let Some(cid) = record::chat_id(raw).filter(|id| self.config.visible(*id)) else {
             return Ok(());
         };
-        let card = |id: i64| {
-            peers?
-                .get(PeerId::from_bot_api_dialog_id(id)?)
-                .map(record::peer)
-        };
+        let card = |id: i64| peers?.get(&id).map(|(_, card)| card.clone());
         let peer = card(cid);
         let chat = match &peer {
             Some(p) => p.clone(),
@@ -117,28 +121,35 @@ impl Sink {
             }
             return Ok(());
         };
-        if let Some(p) = peer {
-            self.mirror.upsert_chat(&self.label, &p)?;
-        }
         let sender = row["sender_id"].as_i64().and_then(card);
         if let Some(s) = &sender {
             row["sender_name"] = s["title"].clone();
             row["sender_username"] = s["username"].clone();
         }
-        if edit {
-            self.mirror
-                .live_edit(&self.label, cid, raw.id(), Some(&row))?;
-        } else {
-            self.mirror
-                .upsert_messages(&self.label, std::slice::from_ref(&row))?;
-        }
-        if edit && matches!(raw,e::Message::Message(m) if m.edit_hide) {
+        let saved = self.mirror.update(&self.label, |tx, changes| {
+            if let Some(p) = peer {
+                Mirror::put_chat(tx, &self.label, &p)?;
+            }
+            if !Mirror::put_messages(
+                tx,
+                &self.label,
+                std::slice::from_ref(&row),
+                &Default::default(),
+                edit,
+            )? {
+                return Ok(false);
+            }
+            changes.push(Change::Message(cid, raw.id()));
+            if !edit {
+                changes.push(Change::Chat(cid));
+                self.touch(tx, &row, chat["is_forum"] == true)?;
+            }
+            Ok(true)
+        })?;
+        if !saved || (edit && matches!(raw,e::Message::Message(m) if m.edit_hide)) {
             return Ok(());
         }
         let out = row["out"] == true;
-        if !edit {
-            self.touch(&row, chat["is_forum"] == true)?;
-        }
         // The bus also feeds webhooks. Only share the identity needed to
         // revalidate audio, never contact cards, coordinates or link previews.
         if let Some(media) = row["media"].as_object_mut() {
@@ -161,12 +172,10 @@ impl Sink {
         Ok(())
     }
 
-    fn touch(&self, row: &Value, forum: bool) -> Result<()> {
+    fn touch(&self, tx: &Connection, row: &Value, forum: bool) -> Result<()> {
         let chat = row["chat_id"].as_i64().unwrap();
         let id = row["id"].as_i64().unwrap();
         let incoming = row["out"] == false;
-        let mut db = self.mirror.lock()?;
-        let tx = db.transaction()?;
         tx.execute(
             "UPDATE chats SET last_msg_id=?3,last_msg_at=?4,last_msg_out=?5,
             unread_count=coalesce(unread_count,0)+(?6 AND ?3>coalesce(read_inbox_max_id,0)),
@@ -198,7 +207,6 @@ impl Sink {
                 )?;
             }
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -208,14 +216,24 @@ impl Sink {
         }
         // Ordinary dialogs share an ID namespace. A channel never participates
         // in an unscoped deletion, even if its message number happens to match.
-        let known = {
-            let db = self.mirror.lock()?;
+        let (groups, known) = self.mirror.update(&self.label, |db, changes| {
+            // A direct transcription may exist before the first history page.
+            // Its identity is also enough to resolve an ordinary deletion.
             let mut query = db.prepare(
-                "SELECT msg_id,chat_id,topic_id FROM messages
-                WHERE account=?1 AND ((?2 IS NULL AND chat_id>?4) OR chat_id=?2)
-                AND msg_id IN (SELECT value FROM json_each(?3)) GROUP BY msg_id HAVING count(*)=1",
+                "WITH ids AS (SELECT value FROM json_each(?3)), candidates AS (
+                    SELECT account,chat_id,msg_id FROM messages
+                    WHERE account=?1 AND ((?2 IS NULL AND chat_id>?4) OR chat_id=?2)
+                    AND msg_id IN ids
+                    UNION
+                    SELECT account,chat_id,msg_id FROM transcripts
+                    WHERE ?2 IS NULL AND account=?1 AND chat_id>?4 AND msg_id IN ids
+                )
+                SELECT d.msg_id,d.chat_id,CASE WHEN c.is_forum=1 THEN m.topic_id END
+                FROM candidates d LEFT JOIN messages m USING(account,chat_id,msg_id)
+                LEFT JOIN chats c USING(account,chat_id)
+                GROUP BY d.msg_id HAVING count(*)=1",
             )?;
-            query
+            let known = query
                 .query_map(
                     params![self.label, channel, json!(ids), super::channel(1)],
                     |r| {
@@ -225,23 +243,33 @@ impl Sink {
                         ))
                     },
                 )?
-                .collect::<rusqlite::Result<HashMap<_, _>>>()?
-        };
-        let mut groups = BTreeMap::<i64, Vec<i32>>::new();
-        for &id in ids.iter().filter(|&&id| id > 0) {
-            let (cid, topic) = known
-                .get(&id)
-                .copied()
-                .unwrap_or((channel.unwrap_or(0), None));
-            if self.config.allows(cid, topic) && (cid != 0 || !self.config.restricted()) {
-                groups.entry(cid).or_default().push(id);
+                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+            let mut groups = BTreeMap::<i64, Vec<i32>>::new();
+            for &id in ids.iter().filter(|&&id| id > 0) {
+                let (cid, topic) = known
+                    .get(&id)
+                    .copied()
+                    .unwrap_or((channel.unwrap_or(0), None));
+                if !known.contains_key(&id) {
+                    // In-flight pages may contain a deletion with no cached peer
+                    // or topic. Fence the page even when no event can be exposed.
+                    changes.push(match channel {
+                        Some(cid) => Change::Message(cid, id),
+                        None => Change::UnscopedDelete(id),
+                    });
+                }
+                if self.config.allows(cid, topic) && (cid != 0 || !self.config.restricted()) {
+                    groups.entry(cid).or_default().push(id);
+                }
             }
-        }
+            for (&cid, ids) in &groups {
+                if cid != 0 {
+                    Mirror::mark_deleted(db, changes, &self.label, cid, ids)?;
+                }
+            }
+            Ok((groups, known))
+        })?;
         for (cid, ids) in groups {
-            if cid != 0 {
-                self.mirror.delete(&self.label, cid, &ids)?;
-                self.invalidate_topics(cid)?;
-            }
             let chat = self.known_chat(cid)?;
             for id in ids {
                 self.events.publish(json!({"kind":"delete","account":self.label,"chat_id":cid,

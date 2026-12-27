@@ -2,11 +2,8 @@ use crate::{App, Output};
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::{
-    collections::HashSet,
-    sync::LazyLock,
-    time::{Duration, Instant},
-};
+use std::{collections::HashSet, sync::LazyLock, time::Duration};
+use tokio::time::{Instant, timeout_at};
 
 const MAX_ITEMS: usize = 15;
 const MAX_IMAGES: usize = 2;
@@ -146,7 +143,7 @@ fn matches(row: &Value, filter: &Value) -> bool {
 fn primary(v: &Value) -> Option<&'static str> {
     [
         "messages", "chats", "results", "drafts", "contacts", "aliases", "photos", "stories",
-        "rows",
+        "rows", "items", "topics",
     ]
     .into_iter()
     .find(|k| v[*k].is_array())
@@ -419,8 +416,9 @@ pub async fn run(app: &App, args: &Value) -> Result<Output> {
         .as_i64()
         .unwrap_or(96000)
         .clamp(4096, 200000) as usize;
-    let start = Instant::now();
-    let timeout = app.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55);
+    // Keep a little time to return the results of completed steps.
+    let budget = Duration::from_secs(app.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as u64);
+    let deadline = Instant::now() + budget - Duration::from_millis(250);
     let mut meta = json!({"steps_total":steps.len(),"truncated":false});
     let mut env = json!({});
     let mut errors = vec![];
@@ -475,22 +473,13 @@ pub async fn run(app: &App, args: &Value) -> Result<Output> {
             let mut budget = MAX_EXPANSION;
             resolve(&mut input, &env, &mut budget)?;
             guard(&s.tool, &mut input, false)?;
-            let call = app.call(&s.tool, input);
-            let result = if timeout == 0 {
-                call.await
-            } else {
-                let remaining = Duration::from_secs(timeout as u64).saturating_sub(start.elapsed());
-                if remaining < Duration::from_secs(3) {
-                    meta["stopped_reason"] = json!("timeout_budget");
-                    break;
-                }
-                match tokio::time::timeout(remaining - Duration::from_millis(250), call).await {
-                    Ok(r) => r,
-                    Err(_) => {
-                        meta["stopped_reason"] = json!("timeout_budget");
-                        break;
-                    }
-                }
+            let Ok(result) = timeout_at(deadline, app.call(&s.tool, input)).await else {
+                ensure!(
+                    !order.is_empty() || !results.is_empty(),
+                    "TIMEOUT: no batch step finished before the deadline"
+                );
+                meta["stopped_reason"] = json!("timeout_budget");
+                break;
             };
             match result {
                 Err(e) => {

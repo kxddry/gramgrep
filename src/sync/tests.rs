@@ -271,14 +271,14 @@ fn topic_totals_are_idempotent_and_invalidated_on_structural_changes() -> Result
     let cid = channel(888);
     sink.mirror
         .upsert_chat("a", &json!({"id":cid,"is_forum":true}))?;
-    crate::dialogs::topic_snapshot(
-        &sink.mirror,
+    sink.mirror.save_topics(
         "a",
         cid,
         &[
             json!({"id":1,"top_message_id":4,"read_inbox_max_id":4,"unread_count":0,"unread_mentions_count":0}),
         ],
         true,
+        std::time::Instant::now(),
     )?;
     let peer = e::Peer::Channel(t::PeerChannel { channel_id: 888 });
     let mut m = message(peer.clone(), 7, "mention");
@@ -311,5 +311,226 @@ fn topic_totals_are_idempotent_and_invalidated_on_structural_changes() -> Result
         None,
     )?;
     assert!(!trusted()?);
+    Ok(())
+}
+
+#[test]
+fn topic_move_revokes_reaction_and_delete_context() -> Result<()> {
+    let (_dir, sink) = fixture("-1000000000888:5")?;
+    let cid = channel(888);
+    let peer = e::Peer::Channel(t::PeerChannel { channel_id: 888 });
+    let mut msg = message(peer.clone(), 7, "topic five");
+    let mut header = t::MessageReplyHeader::from_bytes(&0u32.to_bytes())?;
+    header.forum_topic = true;
+    header.reply_to_top_id = Some(5);
+    header.reply_to_msg_id = Some(6);
+    msg.reply_to = Some(header.clone().into());
+    sink.receive(&incoming(msg.clone()), None)?;
+    sink.receive(&reaction(peer.clone(), Some(5), 1, false), None)?;
+    assert_eq!(sink.events.last_seq(), 0);
+    sink.mirror
+        .upsert_chat("a", &json!({"id":cid,"is_forum":true}))?;
+    let mut rx = sink.events.subscribe();
+    sink.receive(&incoming(msg.clone()), None)?;
+    assert_eq!(rx.try_recv()?["reply_to_id"], 6);
+    let started = std::time::Instant::now();
+    header.reply_to_top_id = Some(8);
+    msg.reply_to = Some(header.into());
+    sink.receive(&edit(msg), None)?;
+    sink.mirror
+        .upsert_snapshot("a", &[json!({"chat_id":cid,"id":7,"topic_id":5})], started)?;
+    for topic in [None, Some(5), Some(8)] {
+        sink.receive(&reaction(peer.clone(), topic, 2, false), None)?;
+    }
+    sink.receive(
+        &t::UpdateDeleteChannelMessages {
+            channel_id: 888,
+            messages: vec![7],
+            pts: 3,
+            pts_count: 1,
+        }
+        .into(),
+        None,
+    )?;
+    assert!(rx.try_recv().is_err());
+    let topic: Option<i32> =
+        sink.mirror
+            .lock()?
+            .query_row("SELECT topic_id FROM messages WHERE msg_id=7", [], |r| {
+                r.get(0)
+            })?;
+    assert_eq!(topic, None);
+    Ok(())
+}
+
+#[test]
+fn unscoped_delete_before_history_only_fences_the_ordinary_namespace() -> Result<()> {
+    let (_dir, sink) = fixture("")?;
+    let started = std::time::Instant::now();
+    sink.receive(
+        &t::UpdateDeleteMessages {
+            messages: vec![7],
+            pts: 1,
+            pts_count: 1,
+        }
+        .into(),
+        None,
+    )?;
+    sink.mirror.upsert_snapshot(
+        "a",
+        &[
+            json!({"chat_id":101,"id":7,"text":"deleted"}),
+            json!({"chat_id":channel(888),"id":7,"text":"channel"}),
+            json!({"chat_id":101,"id":8,"text":"neighbor"}),
+        ],
+        started,
+    )?;
+    sink.mirror.upsert_snapshot(
+        "b",
+        &[json!({"chat_id":101,"id":7,"text":"other"})],
+        started,
+    )?;
+    let (n, deleted): (i64, i64) = sink.mirror.lock()?.query_row(
+        "SELECT count(*),sum(text='deleted') FROM messages",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!((n, deleted), (3, 0));
+    Ok(())
+}
+
+#[test]
+fn stale_history_cannot_undo_reactions_or_publish_a_deleted_message() -> Result<()> {
+    let (_dir, sink) = fixture("")?;
+    let peer = e::Peer::User(t::PeerUser { user_id: 101 });
+    let new = incoming(message(peer.clone(), 7, "original"));
+    sink.receive(&new, None)?;
+    let started = std::time::Instant::now();
+    sink.receive(&reaction(peer.clone(), None, 3, false), None)?;
+    sink.mirror.upsert_snapshot(
+        "a",
+        &[json!({"chat_id":101,"id":7,"reactions":[]})],
+        started,
+    )?;
+    let count: i32 = sink.mirror.lock()?.query_row(
+        "SELECT json_extract(reactions_json,'$[0].count') FROM messages",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count, 3);
+    sink.receive(
+        &t::UpdateDeleteMessages {
+            messages: vec![7],
+            pts: 2,
+            pts_count: 1,
+        }
+        .into(),
+        None,
+    )?;
+    let mut rx = sink.events.subscribe();
+    sink.receive(&new, None)?;
+    sink.receive(&edit(message(peer, 7, "stale edit")), None)?;
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        sink.mirror
+            .lock()?
+            .query_row("SELECT text FROM messages", [], |r| r.get::<_, String>(0))?,
+        "original"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn listener_checkpoints_only_after_the_entire_batch_commits() -> Result<()> {
+    use grammers_client::{
+        SenderPool,
+        sender::{UpdatesConfiguration, UpdatesReceiver},
+    };
+    use grammers_session::{storages::MemorySession, updates::UpdatesLike};
+
+    for fail_second in [true, false] {
+        let dir = tempdir()?;
+        let cfg = Config::from_values(Default::default(), &dir.path().join("test.env"))?;
+        let app = App::start(cfg, true).await?;
+        if fail_second {
+            app.mirror.lock()?.execute_batch(
+                "CREATE TRIGGER reject_second BEFORE INSERT ON messages WHEN new.msg_id=8
+                 BEGIN SELECT raise(ABORT,'rollback'); END;",
+            )?;
+        }
+        let account = Account::offline("a", 42);
+        // Keep the entire test offline. Neither pool has a running sender.
+        let pool = SenderPool::new(Arc::new(MemorySession::default()), 1);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let updates = UpdatesReceiver::create(
+            pool.handle.thin.clone(),
+            account.session.clone(),
+            rx,
+            UpdatesConfiguration { catch_up: false },
+        )
+        .await
+        .map_err(anyhow::Error::from_boxed)?;
+        let peer = e::Peer::User(t::PeerUser { user_id: 101 });
+        let first = incoming(message(peer.clone(), 7, "first"));
+        let second = t::UpdateNewMessage {
+            message: message(peer, 8, "second").into(),
+            pts: 2,
+            pts_count: 1,
+        }
+        .into();
+        tx.send(UpdatesLike::Updates(
+            t::Updates {
+                updates: vec![first, second],
+                users: vec![],
+                chats: vec![],
+                date: 123,
+                seq: 1,
+            }
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let mut events = app.events.subscribe();
+        let listener = tokio::spawn(listen(app.clone(), account.clone(), updates));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            events.recv().await.unwrap();
+            if !fail_second {
+                // Even a stop requested while the batch is in progress must
+                // finish committing it before the checkpoint.
+                app.stop.cancel();
+            }
+            listener.await.unwrap();
+        })
+        .await?;
+        let state = account
+            .session
+            .updates_state()
+            .await
+            .map_err(anyhow::Error::from_boxed)?;
+        assert_eq!(state.pts, if fail_second { 0 } else { 2 });
+        assert_eq!(app.events.last_seq(), if fail_second { 1 } else { 2 });
+    }
+    Ok(())
+}
+
+#[test]
+fn private_delete_also_resolves_a_transcript_written_before_ingestion() -> Result<()> {
+    let (_dir, sink) = fixture("")?;
+    let text = json!({"text":"orphan"});
+    for chat in [101, channel(888)] {
+        sink.mirror.save_transcript("a", chat, 7, 33, &text)?;
+    }
+    sink.receive(
+        &t::UpdateDeleteMessages {
+            messages: vec![7],
+            pts: 1,
+            pts_count: 1,
+        }
+        .into(),
+        None,
+    )?;
+    assert!(sink.mirror.transcript("a", 101, 7, 33)?.is_none());
+    assert!(sink.mirror.save_transcript("a", 101, 7, 33, &text).is_err());
+    assert!(sink.mirror.transcript("a", channel(888), 7, 33)?.is_some());
     Ok(())
 }

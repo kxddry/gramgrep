@@ -64,21 +64,7 @@ fn select<'a>(markup: &'a e::ReplyMarkup, args: &Value) -> Result<Button<'a>> {
 }
 
 fn reply(peer: PeerRef, topic: Option<i32>, text: &str) -> rpc::SendMessage {
-    let reply_to = topic.filter(|t| *t != 1).map(|id| {
-        t::InputReplyToMessage {
-            reply_to_msg_id: id,
-            top_msg_id: Some(id),
-            reply_to_peer_id: None,
-            quote_text: None,
-            quote_entities: None,
-            quote_offset: None,
-            monoforum_peer_id: None,
-            todo_item_id: None,
-            poll_option: None,
-            quote_rich: None,
-        }
-        .into()
-    });
+    let reply_to = crate::compose::header(topic, None).map(Into::into);
     rpc::SendMessage {
         peer: peer.into(),
         message: text.to_owned(),
@@ -132,19 +118,17 @@ pub(super) async fn click(
         }
         Button::Reply(text) => {
             grant(op.app, "send")?;
-            let forum = src.topic.is_some()
-                || msg
-                    .peer()
-                    .is_some_and(|p| record::peer(p)["is_forum"] == true);
-            let topic = record::topic_in(&msg.raw, forum);
-            ensure!(
-                src.topic.is_none() || src.topic == topic,
-                "TOPIC_ACCESS_DENIED: reply topic mismatch"
-            );
+            let topic = src.message_topic(msg);
             op.app.config.require(src.cid, topic)?;
             let request = reply(src.peer, topic, text);
-            let result = op.apply(&request).await.map_err(messages::send_error)?;
-            messages::confirmed(&result, &[request.random_id])?;
+            let result = op.apply(&request).await?;
+            let receipt = delivery::confirm(
+                &result,
+                &[request.random_id],
+                Target { topic, ..src },
+                delivery::Kind::Send,
+            )?;
+            out["message_id"] = json!(receipt.ids[0]);
             out["keyboard"] = json!("reply");
             out["sent"] = json!(true);
         }
@@ -223,6 +207,7 @@ pub(super) async fn vote(
     msg: &mut Message,
     options: &Value,
     out: &mut Value,
+    started: std::time::Instant,
 ) -> Result<()> {
     let msg_id = msg.id();
     let e::Message::Message(t::Message {
@@ -259,11 +244,11 @@ pub(super) async fn vote(
                 media.poll = poll.clone();
             }
             media.results = change.results.clone();
-            cache(
-                op.app
-                    .mirror
-                    .upsert_messages(&op.account.label, &[record::message(msg)]),
-            );
+            cache(op.app.mirror.upsert_snapshot(
+                &op.account.label,
+                &[record::message(msg)],
+                started,
+            ));
             break;
         }
     }
@@ -379,7 +364,7 @@ mod tests {
         assert!(request.entities.is_none() && !request.clear_draft && request.no_webpage);
         assert_eq!(request.message, label);
         assert!(
-            matches!(request.reply_to,Some(e::InputReplyTo::Message(h)) if h.top_msg_id==Some(7) && h.reply_to_msg_id==7)
+            matches!(request.reply_to,Some(e::InputReplyTo::Message(h)) if h.top_msg_id.is_none() && h.reply_to_msg_id==7)
         );
         assert!(reply(peer, Some(1), label).reply_to.is_none());
     }

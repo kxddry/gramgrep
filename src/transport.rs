@@ -44,6 +44,11 @@ fn token(cfg: &Config) -> Result<&str> {
     }
 }
 
+/// Validate credentials before the CLI opens sessions or registers a proxy.
+pub fn validate_http_token(cfg: &Config) -> Result<()> {
+    token(cfg).map(|_| ())
+}
+
 struct Server {
     app: App,
     info: ServerConfig,
@@ -219,9 +224,18 @@ impl ServerHandler for Server {
             .filter(|uri| uris.iter().any(|s| s == uri))
             .collect();
         let mut events = self.app.events.subscribe();
+        let mut inbox = self.app.inbox_updates();
         loop {
             let event = tokio::select! {
                 _ = context.cancelled() => return Ok(()),
+                // Changes such as a committed read marker don't produce
+                // message events and only affect the inbox resource.
+                changed = inbox.changed(), if updates.contains(&INBOX) => {
+                    if changed.is_err() || context.sink().notify_resource_updated(INBOX).await.is_err() {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 event = events.recv() => event,
             };
             match event {

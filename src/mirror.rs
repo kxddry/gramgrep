@@ -5,13 +5,15 @@ use rusqlite::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, LazyLock, Mutex, MutexGuard},
     time::Instant,
 };
 
+mod changes;
+pub(crate) use changes::Change;
 mod sql;
 #[cfg(test)]
 mod tests;
@@ -26,8 +28,7 @@ pub struct Mirror {
 struct Edit {
     at: Instant,
     account: String,
-    chat: i64,
-    id: i32,
+    change: Change,
 }
 
 const RECENT_EDITS: usize = 4096;
@@ -59,15 +60,6 @@ pub fn identity(db: &Connection) -> Result<()> {
 
 fn index(db: &Connection, table: &str, fields: &str) -> Result<()> {
     let fts = format!("{table}_fts");
-    let existing = db.query_row(
-        "SELECT group_concat(name) FROM pragma_table_info(?)",
-        [&fts],
-        |r| r.get::<_, Option<String>>(0),
-    )?;
-    let triggers:i64=db.query_row("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN (?1||'_ai',?1||'_ad',?1||'_au')",[table],|r|r.get(0))?;
-    if existing.as_deref() == Some(fields) && triggers == 3 {
-        return Ok(());
-    }
     let qualify = |prefix: &str| {
         fields
             .split(',')
@@ -80,19 +72,38 @@ fn index(db: &Connection, table: &str, fields: &str) -> Result<()> {
     let insert = format!("INSERT INTO {fts}(rowid,{fields}) VALUES(new.rowid,{new});");
     let delete =
         format!("INSERT INTO {fts}({fts},rowid,{fields}) VALUES('delete',old.rowid,{old});");
+    let create = format!(
+        r#"CREATE VIRTUAL TABLE {fts} USING fts5({fields},content='{table}',content_rowid='rowid',
+          tokenize="unicode61 categories 'L* N* Co So Sk'")"#
+    );
+    let insert_trigger =
+        format!("CREATE TRIGGER {table}_ai AFTER INSERT ON {table} BEGIN {insert} END");
+    let delete_trigger =
+        format!("CREATE TRIGGER {table}_ad AFTER DELETE ON {table} BEGIN {delete} END");
+    let update_trigger = format!(
+        "CREATE TRIGGER {table}_au AFTER UPDATE OF {fields} ON {table}
+          WHEN ({old}) IS NOT ({new}) BEGIN {delete} {insert} END"
+    );
+    // Trigger names alone do not prove that the correct fields are indexed.
+    // Compare the stored definitions without scanning the message corpus.
+    let matched: i64 = db.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE sql IN (?,?,?,?)",
+        params![create, insert_trigger, delete_trigger, update_trigger],
+        |r| r.get(0),
+    )?;
+    if matched == 4 {
+        return Ok(());
+    }
     db.execute_batch(&format!(
-        r#"
-      DROP TRIGGER IF EXISTS {table}_ai;
-      DROP TRIGGER IF EXISTS {table}_ad;
-      DROP TRIGGER IF EXISTS {table}_au;
-      DROP TABLE IF EXISTS {fts};
-      CREATE VIRTUAL TABLE {fts} USING fts5({fields},content='{table}',content_rowid='rowid',
-          tokenize="unicode61 categories 'L* N* Co So Sk'");
-      CREATE TRIGGER {table}_ai AFTER INSERT ON {table} BEGIN {insert} END;
-      CREATE TRIGGER {table}_ad AFTER DELETE ON {table} BEGIN {delete} END;
-      CREATE TRIGGER {table}_au AFTER UPDATE OF {fields} ON {table}
-          WHEN ({old}) IS NOT ({new}) BEGIN {delete} {insert} END;
-      INSERT INTO {fts}({fts}) VALUES('rebuild');"#
+        "DROP TRIGGER IF EXISTS {table}_ai;
+         DROP TRIGGER IF EXISTS {table}_ad;
+         DROP TRIGGER IF EXISTS {table}_au;
+         DROP TABLE IF EXISTS {fts};
+         {create};
+         {insert_trigger};
+         {delete_trigger};
+         {update_trigger};
+         INSERT INTO {fts}({fts}) VALUES('rebuild');"
     ))?;
     Ok(())
 }
@@ -119,10 +130,24 @@ fn initialize(db: &mut Connection) -> Result<()> {
     } else {
         identity(&tx)?;
     }
+    // Account-wide deletion updates do not carry the peer for ordinary dialogs.
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_id ON messages(account,msg_id,chat_id)",
+        [],
+    )?;
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_transcripts_id ON transcripts(account,msg_id,chat_id)",
+        [],
+    )?;
     index(&tx, "messages", SEARCH)?;
     index(&tx, "transcripts", "text")?;
     tx.commit()?;
     Ok(())
+}
+
+fn is_channel(id: i64) -> bool {
+    use grammers_client::session::types::{PeerId, PeerKind};
+    PeerId::from_bot_api_dialog_id(id).is_some_and(|p| p.kind() == PeerKind::Channel)
 }
 
 fn clean(s: &str) -> String {
@@ -143,7 +168,23 @@ fn scalar(v: &Value) -> Result<Sql> {
     })
 }
 
-// Only names from compiled-in schema definitions become SQL identifiers.
+// Ask SQLite to parse the compiled schema once. Neither data keys nor
+// identifiers from an existing file can introduce SQL into the upsert.
+static COLUMNS: LazyLock<Result<BTreeMap<String, Vec<String>>>> = LazyLock::new(|| {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(SCHEMA)?;
+    let mut stmt = db.prepare(
+        "SELECT s.name, c.name FROM sqlite_schema s JOIN pragma_table_info(s.name) c
+         WHERE s.type='table' ORDER BY s.name,c.cid",
+    )?;
+    let mut columns = BTreeMap::<String, Vec<String>>::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        columns.entry(row.get(0)?).or_default().push(row.get(1)?);
+    }
+    Ok(columns)
+});
+
 pub(crate) fn upsert(
     db: &Connection,
     table: &str,
@@ -153,22 +194,19 @@ pub(crate) fn upsert(
     let mut names = keys.iter().map(|(k, _)| *k).collect::<Vec<_>>();
     let mut values = keys.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>();
     let mut updates = vec![];
-    let ddl = SCHEMA
-        .split_once(&format!("CREATE TABLE IF NOT EXISTS {table} ("))
-        .context("MIRROR_ERROR: unknown table")?
-        .1
-        .split_once(");")
-        .unwrap()
-        .0;
-    let columns = ddl.lines().filter_map(|s| s.split_whitespace().next());
+    let columns = COLUMNS
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("MIRROR_ERROR: invalid schema: {e}"))?
+        .get(table)
+        .context("MIRROR_ERROR: unknown table")?;
     ensure!(
         names
             .iter()
-            .all(|key| columns.clone().any(|name| name == *key)),
+            .all(|key| columns.iter().any(|name| name == key)),
         "MIRROR_ERROR: unknown key"
     );
-    for name in columns {
-        if names.contains(&name) || name == "PRIMARY" {
+    for name in columns.iter().map(String::as_str) {
+        if names.contains(&name) {
             continue;
         }
         let value = if name == "updated_at" {
@@ -318,12 +356,36 @@ impl Mirror {
             .map_err(|_| anyhow::anyhow!("MIRROR_UNAVAILABLE: writer failed"))
     }
     pub fn upsert_chat(&self, label: &str, chat: &Value) -> Result<()> {
+        self.update(label, |tx, changes| {
+            Self::put_chat(tx, label, chat)?;
+            if chat.get("in_dialogs").is_some()
+                || chat.get("last_msg_id").is_some()
+                || chat.get("unread_count").is_some()
+            {
+                let id = chat["chat_id"]
+                    .as_i64()
+                    .or(chat["id"].as_i64())
+                    .context("INVALID_ARGUMENT: missing chat id")?;
+                changes.push(Change::Chat(id));
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn put_chat(tx: &Connection, label: &str, chat: &Value) -> Result<()> {
         let id = chat["chat_id"]
             .as_i64()
             .or(chat["id"].as_i64())
             .context("INVALID_ARGUMENT: missing chat id")?;
-        let mut db = self.lock()?;
-        let tx = db.transaction()?;
+        let forum = chat["is_forum"].as_bool();
+        let forum_changed = if let Some(forum) = forum {
+            tx.prepare_cached("SELECT is_forum IS NOT ? FROM chats WHERE account=? AND chat_id=?")?
+                .query_row(params![forum, label, id], |r| r.get::<_, bool>(0))
+                .optional()?
+                .unwrap_or(false)
+        } else {
+            false
+        };
         let mut chat = chat.clone();
         if chat["left"] == true || chat["deactivated"] == true || chat["migrated_to"].is_i64() {
             chat["in_dialogs"] = json!(false);
@@ -332,81 +394,49 @@ impl Mirror {
             chat["is_bot"] = json!(true);
         }
         upsert(
-            &tx,
+            tx,
             "chats",
             &[("account", Sql::Text(label.into())), ("chat_id", id.into())],
             &chat,
         )?;
-        if let Some(forum) = chat["is_forum"].as_bool() {
-            tx.execute("UPDATE messages SET topic_id=CASE WHEN ?3 THEN coalesce(topic_id,1) END WHERE account=?1 AND chat_id=?2 AND (topic_id IS NULL)=?3",params![label,id,forum])?;
+        if forum_changed {
+            tx.execute("UPDATE messages SET topic_id=CASE WHEN ?3 THEN 1 END WHERE account=?1 AND chat_id=?2 AND (topic_id IS NULL)=?3",params![label,id,forum])?;
+            tx.execute(
+                "DELETE FROM sync_state WHERE key=?",
+                [format!("topics:{label}:{id}")],
+            )?;
         }
+        if let Some(last) = chat["last_msg_id"].as_i64() {
+            tx.execute(
+                "UPDATE chats SET history_complete=0 WHERE account=? AND chat_id=?
+                        AND coalesce(backfill_msg_id,0)<?",
+                params![label, id, last],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_messages(&self, label: &str, rows: &[Value]) -> Result<()> {
+        let mut db = self.lock()?;
+        let tx = db.transaction()?;
+        Self::put_messages(&tx, label, rows, &BTreeSet::new(), false)?;
         tx.commit()?;
         Ok(())
     }
-    pub fn upsert_messages(&self, label: &str, rows: &[Value]) -> Result<()> {
-        self.store_messages(label, rows, None, None)
-    }
 
     pub fn live_edit(&self, label: &str, chat: i64, id: i32, row: Option<&Value>) -> Result<()> {
-        if let Some(row) = row {
-            ensure!(
-                row["chat_id"] == chat && row.get("msg_id").unwrap_or(&row["id"]) == id,
-                "MIRROR_ERROR: edit identity mismatch"
-            );
-        }
-        self.store_messages(
-            label,
-            row.map(std::slice::from_ref).unwrap_or_default(),
-            None,
-            Some((chat, id)),
-        )
-    }
-
-    pub fn upsert_snapshot(&self, label: &str, rows: &[Value], started: Instant) -> Result<()> {
-        self.store_messages(label, rows, Some(started), None)
-    }
-
-    fn store_messages(
-        &self,
-        label: &str,
-        rows: &[Value],
-        started: Option<Instant>,
-        edit: Option<(i64, i32)>,
-    ) -> Result<()> {
-        let mut db = self.lock()?;
-        let tx = db.transaction()?;
-        // Read and publish edit fences under the writer lock. If the bounded
-        // log wrapped during an RPC, its entire result may be stale.
-        let mut edits = self
-            .edits
-            .lock()
-            .map_err(|_| anyhow::anyhow!("MIRROR_ERROR: edit log unavailable"))?;
-        let mut changed = BTreeSet::new();
-        if let Some(start) = started {
-            if edits.len() == RECENT_EDITS && edits[0].at >= start {
-                return Ok(());
-            }
-            for entry in edits.iter().rev().take_while(|entry| entry.at >= start) {
-                if entry.account == label {
-                    changed.insert((entry.chat, i64::from(entry.id)));
-                }
-            }
-        }
-        if let Some((chat, id)) = edit {
-            if edits.len() == RECENT_EDITS {
-                edits.pop_front();
-            }
-            edits.push_back(Edit {
-                at: Instant::now(),
-                account: label.to_owned(),
-                chat,
-                id,
-            });
-            if rows.is_empty() {
-                // A move outside the allowed topics must also invalidate any
-                // recognition result still in flight for the old recording.
+        self.update(label, |tx, changes| {
+            changes.push(Change::Message(chat, id));
+            if let Some(row) = row {
+                ensure!(
+                    row["chat_id"] == chat && row.get("msg_id").unwrap_or(&row["id"]) == id,
+                    "MIRROR_ERROR: edit identity mismatch"
+                );
+                Self::put_messages(tx, label, std::slice::from_ref(row), &BTreeSet::new(), true)?;
+            } else {
+                // Invalidate recognition in flight after a move outside allowed topics.
                 tx.execute(
-                    "UPDATE messages SET media_json=NULL WHERE account=? AND chat_id=? AND msg_id=?",
+                    "UPDATE messages SET topic_id=NULL,media_json=NULL,media_type=NULL WHERE account=? AND chat_id=? AND msg_id=?",
                     params![label,chat,id],
                 )?;
                 tx.execute(
@@ -414,9 +444,28 @@ impl Mirror {
                     params![label, chat, id],
                 )?;
             }
-        }
-        drop(edits);
-        let mut chats = BTreeSet::new();
+            Ok(())
+        })
+    }
+
+    pub fn upsert_snapshot(&self, label: &str, rows: &[Value], started: Instant) -> Result<()> {
+        self.snapshot(label, started, |tx, changes| {
+            Self::put_messages(tx, label, rows, changes, false)?;
+            Ok(())
+        })
+    }
+
+    // Return false when a page cannot attest to every requested message.
+    pub(crate) fn put_messages(
+        tx: &Connection,
+        label: &str,
+        rows: &[Value],
+        changed: &BTreeSet<Change>,
+        live_edit: bool,
+    ) -> Result<bool> {
+        let mut accepted = true;
+        let mut chats = BTreeMap::new();
+        let mut recount = BTreeSet::new();
         for row in rows {
             let id = row["chat_id"]
                 .as_i64()
@@ -425,7 +474,11 @@ impl Mirror {
                 .as_i64()
                 .or(row["id"].as_i64())
                 .context("INVALID_ARGUMENT: missing message id")?;
-            if changed.contains(&(id, mid)) {
+            let mid = i32::try_from(mid).context("INVALID_ARGUMENT: message id out of range")?;
+            if changed.contains(&Change::Message(id, mid))
+                || (changed.contains(&Change::UnscopedDelete(mid)) && !is_channel(id))
+            {
+                accepted = false;
                 continue;
             }
             let mut data = row.clone();
@@ -464,26 +517,49 @@ impl Mirror {
                     data[field] = row[key].clone();
                 }
             }
-            // An older page can arrive after a visible edit was already committed.
-            if snapshot && edit.is_none() && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE account=? AND chat_id=? AND msg_id=?
-                 AND (is_deleted=1 OR julianday(edit_date_utc)>julianday(?)))",
-                params![label,id,mid,data["edit_date_utc"].as_str()],|r|r.get::<_,bool>(0)
-            )? { continue }
-            let forum = tx
+            // SQL comparisons with NULL are unknown. A snapshot with no visible
+            // edit date must not replace a committed, visibly edited message.
+            let previous = tx
+                .prepare_cached(
+                    "SELECT is_deleted OR (julianday(edit_date_utc) IS NOT NULL AND
+                   (julianday(edit_date_utc)>julianday(?4) OR (?5 AND julianday(?4) IS NULL))),
+                   date_utc FROM messages WHERE account=?1 AND chat_id=?2 AND msg_id=?3",
+                )?
                 .query_row(
-                    "SELECT is_forum FROM chats WHERE account=? AND chat_id=?",
-                    params![label, id],
-                    |r| r.get::<_, Option<bool>>(0),
+                    params![
+                        label,
+                        id,
+                        mid,
+                        data["edit_date_utc"].as_str(),
+                        snapshot && !live_edit
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<bool>>(0)?.unwrap_or(false),
+                            r.get::<_, Option<String>>(1)?,
+                        ))
+                    },
                 )
-                .optional()?
-                .flatten();
-            if chats.insert(id) {
-                tx.execute(
-                    "INSERT OR IGNORE INTO chats(account,chat_id,is_forum) VALUES(?,?,NULL)",
-                    params![label, id],
-                )?;
+                .optional()?;
+            if previous.as_ref().is_some_and(|(stale, _)| *stale) {
+                accepted = false;
+                continue;
             }
+            let forum = match chats.entry(id) {
+                Entry::Occupied(e) => *e.get(),
+                Entry::Vacant(e) => {
+                    tx.prepare_cached(
+                        "INSERT OR IGNORE INTO chats(account,chat_id,is_forum) VALUES(?,?,NULL)",
+                    )?
+                    .execute(params![label, id])?;
+                    *e.insert(
+                        tx.prepare_cached(
+                            "SELECT is_forum FROM chats WHERE account=? AND chat_id=?",
+                        )?
+                        .query_row(params![label, id], |r| r.get::<_, Option<bool>>(0))?,
+                    )
+                }
+            };
             if forum == Some(false) {
                 data["topic_id"] = Value::Null;
             } else if forum == Some(true) && data["topic_id"].is_null() {
@@ -499,6 +575,13 @@ impl Mirror {
                     .flatten()
                 };
                 data["topic_id"] = json!(old.unwrap_or(1));
+            }
+            let deleted = row["is_deleted"] == true || row["is_deleted"] == 1;
+            if deleted {
+                tx.execute(
+                    "DELETE FROM transcripts WHERE account=? AND chat_id=? AND msg_id=?",
+                    params![label, id, mid],
+                )?;
             }
             if let Some(media) = row.get("media") {
                 for key in ["poll", "todo"] {
@@ -528,7 +611,7 @@ impl Mirror {
                 tx.execute("DELETE FROM transcripts WHERE account=? AND chat_id=? AND msg_id=? AND (source_id IS NOT ? OR source_id IS NULL)",params![label,id,mid,source])?;
             }
             upsert(
-                &tx,
+                tx,
                 "messages",
                 &[
                     ("account", Sql::Text(label.into())),
@@ -537,34 +620,72 @@ impl Mirror {
                 ],
                 &data,
             )?;
+            let date = row["date_utc"].as_str();
+            if deleted
+                || previous
+                    .as_ref()
+                    .is_some_and(|(_, old)| row.get("date_utc").is_some() && old.as_deref() != date)
+            {
+                recount.insert(id);
+            } else if previous.is_none() {
+                // Avoid a scan of the entire dialog on each incoming message.
+                tx.prepare_cached(
+                    "UPDATE chats SET synced_messages_count=coalesce(synced_messages_count,0)+1,
+                      oldest_synced_msg_id=min(coalesce(oldest_synced_msg_id,?3),?3),
+                      oldest_synced_date_utc=CASE WHEN nullif(?4,'') IS NOT NULL AND
+                       (oldest_synced_date_utc IS NULL OR oldest_synced_date_utc>?4) THEN ?4 ELSE oldest_synced_date_utc END,
+                      history_complete=history_complete AND ?3<=coalesce(backfill_msg_id,0)
+                      WHERE account=?1 AND chat_id=?2"
+                )?.execute(params![label,id,mid,date])?;
+            }
         }
-        for id in chats {
+        for id in recount {
             tx.execute(
                 &format!("{COVERAGE} WHERE account=? AND chat_id=?"),
                 params![label, id],
             )?;
         }
-        tx.commit()?;
-        Ok(())
+        Ok(accepted)
     }
     pub fn delete(&self, label: &str, chat_id: i64, ids: &[i32]) -> Result<()> {
-        let mut db = self.lock()?;
-        let tx = db.transaction()?;
+        self.update(label, |tx, changes| {
+            Self::mark_deleted(tx, changes, label, chat_id, ids)
+        })
+    }
+
+    pub(crate) fn mark_deleted(
+        tx: &Connection,
+        changes: &mut Vec<Change>,
+        label: &str,
+        chat_id: i64,
+        ids: &[i32],
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        changes.push(Change::Chat(chat_id));
+        tx.execute(
+            "DELETE FROM sync_state WHERE key=?",
+            [format!("topics:{label}:{chat_id}")],
+        )?;
         for id in ids {
-            tx.execute("INSERT INTO messages(account,chat_id,msg_id,is_deleted,date_utc) VALUES(?,?,?,1,strftime('%Y-%m-%dT%H:%M:%SZ','now')) ON CONFLICT DO UPDATE SET is_deleted=1",params![label,chat_id,id])?;
-            tx.execute(
+            changes.push(Change::Message(chat_id, *id));
+            tx.prepare_cached("INSERT INTO messages(account,chat_id,msg_id,is_deleted,date_utc) VALUES(?,?,?,1,strftime('%Y-%m-%dT%H:%M:%SZ','now')) ON CONFLICT DO UPDATE SET is_deleted=1,date_utc=coalesce(nullif(date_utc,''),excluded.date_utc)")?
+                .execute(params![label,chat_id,id])?;
+            tx.prepare_cached(
                 "DELETE FROM transcripts WHERE account=? AND chat_id=? AND msg_id=?",
-                params![label, chat_id, id],
-            )?;
+            )?
+            .execute(params![label, chat_id, id])?;
         }
         tx.execute(
             &format!("{COVERAGE} WHERE account=? AND chat_id=?"),
             params![label, chat_id],
         )?;
-        tx.commit()?;
+        tx.execute("UPDATE chats SET history_complete=0 WHERE account=? AND chat_id=? AND synced_messages_count=0",
+            params![label,chat_id])?;
         Ok(())
     }
-    pub fn prune(&self, days: usize) -> Result<()> {
+    pub(crate) fn prune(&self, label: &str, days: usize) -> Result<()> {
         let mut db = self.lock()?;
         let tx = db.transaction()?;
         let cutoff = chrono::Utc::now()
@@ -572,14 +693,22 @@ impl Mirror {
             .context("INVALID_ARGUMENT: retention")?
             .format("%Y-%m-%dT%H:%M:%SZ")
             .to_string();
-        tx.execute("UPDATE chats SET history_complete=0 WHERE (account,chat_id) IN (SELECT account,chat_id FROM messages WHERE date_utc!='' AND date_utc<?)",[&cutoff])?;
-        tx.execute("DELETE FROM transcripts WHERE (account,chat_id,msg_id) IN (SELECT account,chat_id,msg_id FROM messages WHERE date_utc!='' AND date_utc<?1) OR (created_at<?1 AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.account=transcripts.account AND m.chat_id=transcripts.chat_id AND m.msg_id=transcripts.msg_id))",[&cutoff])?;
-        if tx.execute(
-            "DELETE FROM messages WHERE date_utc!='' AND date_utc<?",
-            [cutoff],
-        )? > 0
-        {
-            tx.execute(COVERAGE, [])?;
+        let affected = tx.prepare("UPDATE chats SET history_complete=0
+            WHERE account=?1 AND chat_id IN (SELECT chat_id FROM messages WHERE account=?1 AND date_utc!='' AND date_utc<?2)
+            RETURNING chat_id")?
+            .query_map(params![label,cutoff], |r|r.get::<_,i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.execute("DELETE FROM transcripts WHERE account=?1 AND (
+            (chat_id,msg_id) IN (SELECT chat_id,msg_id FROM messages WHERE account=?1 AND date_utc!='' AND date_utc<?2)
+            OR (created_at<?2 AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.account=?1
+                AND m.chat_id=transcripts.chat_id AND m.msg_id=transcripts.msg_id)))",params![label,cutoff])?;
+        tx.execute(
+            "DELETE FROM messages WHERE account=? AND date_utc!='' AND date_utc<?",
+            params![label, cutoff],
+        )?;
+        for chat in affected {
+            tx.prepare_cached(&format!("{COVERAGE} WHERE account=? AND chat_id=?"))?
+                .execute(params![label, chat])?;
         }
         tx.commit()?;
         Ok(())
@@ -652,6 +781,39 @@ impl Mirror {
         source_id: i64,
         v: &Value,
     ) -> Result<()> {
+        self.store_transcript(label, chat_id, msg_id, source_id, None, v)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_auto_transcript(
+        &self,
+        label: &str,
+        chat_id: i64,
+        msg_id: i32,
+        source_id: i64,
+        topic_id: Option<i32>,
+        incoming_only: bool,
+        v: &Value,
+    ) -> Result<()> {
+        self.store_transcript(
+            label,
+            chat_id,
+            msg_id,
+            source_id,
+            Some((topic_id, incoming_only)),
+            v,
+        )
+    }
+
+    fn store_transcript(
+        &self,
+        label: &str,
+        chat_id: i64,
+        msg_id: i32,
+        source_id: i64,
+        automatic: Option<(Option<i32>, bool)>,
+        v: &Value,
+    ) -> Result<()> {
         let text = clean(v["text"].as_str().unwrap_or_default());
         let text = text.trim();
         ensure!(source_id != 0, "INVALID_MEDIA: missing document identity");
@@ -672,17 +834,25 @@ impl Mirror {
             "INVALID_ARGUMENT: oversized transcript segments"
         );
         let mut db = self.lock()?;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let source = source_id.to_string();
         // A live request can precede ingestion. If the message is already
         // mirrored, reject late results after deletion or media replacement.
-        let stale: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE account=? AND chat_id=? AND msg_id=?
-             AND (is_deleted OR CAST(json_extract(media_json,'$.source_id') AS TEXT) IS NOT ?))",
-            params![label, chat_id, msg_id, source],
-            |r| r.get(0),
-        )?;
-        ensure!(!stale, "STALE_RECORDING: recording changed");
+        let (topic, incoming_only) = automatic.unwrap_or_default();
+        let current = tx.query_row(
+            "SELECT is_deleted=0 AND CAST(json_extract(media_json,'$.source_id') AS TEXT) IS ?4
+             AND (NOT ?5 OR (topic_id IS ?6 AND (NOT ?7 OR out=0)
+                  AND coalesce(json_extract(media_json,'$.kind'),json_extract(media_json,'$.type'),'') IN ('voice','video_note')
+                  AND coalesce(json_extract(media_json,'$.ttl_seconds'),0)=0
+                  AND coalesce(json_extract(media_json,'$.ttl_period'),0)=0))
+             FROM messages WHERE account=?1 AND chat_id=?2 AND msg_id=?3",
+            params![label, chat_id, msg_id, source, automatic.is_some(), topic, incoming_only],
+            |r| r.get::<_, bool>(0),
+        ).optional()?;
+        ensure!(
+            current.unwrap_or(automatic.is_none()),
+            "STALE_RECORDING: recording changed"
+        );
         if origin == "telegram"
             && tx.execute(
                 "UPDATE transcripts SET telegram_text=? WHERE account=? AND chat_id=? AND msg_id=?

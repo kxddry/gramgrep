@@ -14,15 +14,15 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
-dotenvy = "0.15"
 futures = "0.3"
 grammers-client = { version = "0.12", features = ["html", "markdown", "parse_invite_link"] }
 grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
 hex = "0.4"
 hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+lopdf = { version = "0.48", default-features = false }
 mime_guess = "2"
-pdf-extract = "0.10"
+mise-dotenv = "2026.11.2"
 qrcode = { version = "0.14", default-features = false }
 quick-xml = "0.38"
 rand = "0.9"

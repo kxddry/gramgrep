@@ -34,6 +34,9 @@ fn acquire(file: &File) -> io::Result<bool> {
 
 impl Control {
     fn open(dir: &Path, create: bool) -> io::Result<Self> {
+        if !dir.symlink_metadata()?.is_dir() {
+            return Err(io::Error::other("expected a real data directory"));
+        }
         let open = |name| profile::lock_file(&dir.join(name), create);
         Ok(Self {
             running: open(".tdotme-http.lock")?,
@@ -150,6 +153,19 @@ pub(super) async fn serve(cfg: Config, args: Serve) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn stop_rejects_a_link_to_another_data_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        let control = Control::register(&real)?;
+        std::os::unix::fs::symlink(&real, &link)?;
+        assert!(timeout(Duration::from_secs(1), stop(&link)).await?.is_err());
+        assert!(!control.requested()?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn stop_only_targets_the_registered_directory() -> Result<()> {

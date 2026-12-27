@@ -1,11 +1,9 @@
 use super::*;
 use crate::{Config, record::tests::fixture};
 use grammers_client::{
-    Client, SenderPool,
-    session::{storages::MemorySession, types::PeerId},
+    session::types::PeerId,
     tl::{Deserializable, Serializable},
 };
-use std::sync::Arc;
 
 #[test]
 fn bounds_and_ascending_defaults() {
@@ -71,13 +69,7 @@ async fn offline() -> (tempfile::TempDir, App, Account) {
     )
     .unwrap();
     let app = App::start(cfg, true).await.unwrap();
-    // No runner, network or credentials. All inputs are synthetic TL values.
-    let pool = SenderPool::new(Arc::new(MemorySession::default()), 1);
-    let account = Account {
-        label: "default".into(),
-        client: Client::new(pool.handle),
-        user_id: 2,
-    };
+    let account = Account::offline("default", 2);
     (root, app, account)
 }
 
@@ -85,7 +77,7 @@ async fn offline() -> (tempfile::TempDir, App, Account) {
 async fn restricted_history_keeps_foreign_messages_out_of_records_and_metadata() {
     let (_root, app, account) = offline().await;
     let args = json!({"chat":12});
-    let mut r = Reader::new(&app, &account, &args, true);
+    let mut r = Reader::new(&app, &account, &args);
     r.peer = Some(PeerId::user(12).unwrap().to_ambient_ref());
     let window = Window::parse(&args).unwrap();
     let foreign = fixture(t::PeerUser { user_id: 14 }.into(), 42);
@@ -112,7 +104,7 @@ async fn restricted_history_keeps_foreign_messages_out_of_records_and_metadata()
 async fn scoped_calls_do_not_reveal_scan_boundaries() {
     let (_root, app, account) = offline().await;
     let args = json!({"kind":"calls"});
-    let mut r = Reader::new(&app, &account, &args, true);
+    let mut r = Reader::new(&app, &account, &args);
     r.mode = Mode::Calls;
     r.scanned = 500;
     r.continuation(&[], true, false, 78);
@@ -128,7 +120,7 @@ async fn scoped_calls_do_not_reveal_scan_boundaries() {
 async fn topic_scoped_scheduled_messages_are_filtered_and_never_indexed() {
     let (_root, app, account) = offline().await;
     let args = json!({"chat":-1000000000081_i64,"topic_id":7,"kind":"scheduled"});
-    let mut r = Reader::new(&app, &account, &args, true);
+    let mut r = Reader::new(&app, &account, &args);
     r.peer = Some(PeerId::channel(81).unwrap().to_ambient_ref());
     r.mode = Mode::Scheduled;
     let mut msg = fixture(t::PeerChannel { channel_id: 81 }.into(), 11);
@@ -158,7 +150,7 @@ async fn topic_scoped_scheduled_messages_are_filtered_and_never_indexed() {
 async fn late_history_cannot_overwrite_a_live_edit() {
     let (_root, app, account) = offline().await;
     let args = json!({"chat":12});
-    let mut r = Reader::new(&app, &account, &args, true);
+    let mut r = Reader::new(&app, &account, &args);
     r.peer = Some(PeerId::user(12).unwrap().to_ambient_ref());
     let msg = fixture(t::PeerUser { user_id: 12 }.into(), 41);
     let row = r.serialize(&msg.into(), Window::default()).unwrap();
@@ -187,7 +179,7 @@ async fn cached_reader_names_and_bounded_detail_requests() {
         .set_alias(&account.label, 55, Some("private"))
         .unwrap();
     let args = json!({"chat":12,"include":["reactions","stats"]});
-    let mut r = Reader::new(&app, &account, &args, true);
+    let mut r = Reader::new(&app, &account, &args);
     r.peer = Some(PeerId::user(12).unwrap().to_ambient_ref());
     let mut rows: Vec<_> = (1..=6)
         .map(|id| json!({"id":id,"recent_reactions":[{"peer_id":12,"emoji":"👍"},{"peer_id":55,"emoji":"👍"}]}))
@@ -196,6 +188,144 @@ async fn cached_reader_names_and_bounded_detail_requests() {
     assert_eq!(r.meta["stats_capped_at"], 5);
     assert_eq!(rows[0]["recent_reactions"][0]["name"], "reader");
     assert!(rows[0]["recent_reactions"][1].get("name").is_none());
-    assert_eq!(rows[4]["stats_error"], "ChannelInvalidError");
+    assert_eq!(rows[4]["stats_error"], "UNSUPPORTED_STATS");
     assert!(rows[5].get("stats_error").is_none());
+}
+
+#[tokio::test]
+async fn local_filters_reject_foreign_unpinned_and_nonmatching_id_results() {
+    let (_root, app, account) = offline().await;
+    let args = json!({"chat":12,"kind":"pinned","ids":[91],"query":"hello"});
+    let mut r = Reader::new(&app, &account, &args);
+    r.peer = Some(PeerId::user(12).unwrap().to_ambient_ref());
+    let mut m = fixture(t::PeerUser { user_id: 12 }.into(), 91);
+    m.message = "HeLLo".into();
+    let w = Window::parse(&args).unwrap();
+    assert!(r.serialize(&m.clone().into(), w).is_none());
+    m.pinned = true;
+    assert_eq!(r.serialize(&m.clone().into(), w).unwrap()["pinned"], true);
+    m.message = "different".into();
+    assert!(r.serialize(&m.clone().into(), w).is_none());
+    m.message = "hello".into();
+    m.peer_id = t::PeerUser { user_id: 15 }.into();
+    assert!(r.serialize(&m.into(), w).is_none());
+}
+
+#[tokio::test]
+async fn scheduled_context_uses_only_the_matching_scheduled_peer() {
+    let (_root, app, account) = offline().await;
+    let args = json!({"chat":12,"kind":"scheduled","around_id":91,"limit":1});
+    let mut r = Reader::new(&app, &account, &args);
+    r.peer = Some(PeerId::user(12).unwrap().to_ambient_ref());
+    r.mode = Mode::Scheduled;
+    let messages: Vec<_> = [
+        (12, 95),
+        (12, 90),
+        (12, 93),
+        (14, 91),
+        (12, 91),
+        (12, 87),
+        (14, 92),
+    ]
+    .into_iter()
+    .map(|(user_id, id)| fixture(t::PeerUser { user_id }.into(), id).into())
+    .collect();
+    let w = Window::parse(&args).unwrap();
+    let rows = r.scheduled_context(91, w, &messages).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|v| v["id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [90, 91, 93]
+    );
+    assert!(r.scheduled_context(92, w, &messages).is_err());
+    for key in ["stats", "read_by"] {
+        assert!(
+            validate(
+                &json!({"chat":12,"kind":"scheduled","include":[key]}),
+                false
+            )
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn saved_source_needs_a_matching_origin_and_known_tags_must_agree() {
+    let (_root, app, mut account) = offline().await;
+    account.user_id = 12;
+    let args = json!({"chat":"me", "saved_peer":14,"saved_tag":"custom:666"});
+    let mut r = Reader::new(&app, &account, &args);
+    r.peer = Some(PeerId::user(12).unwrap().to_ambient_ref());
+    r.mode = Mode::Saved {
+        source: Some(PeerId::user(14).unwrap().to_ambient_ref()),
+        tag: Some(tag("custom:666").unwrap()),
+    };
+    let mut m = fixture(t::PeerUser { user_id: 12 }.into(), 8);
+    assert!(r.serialize(&m.clone().into(), Window::default()).is_none());
+    m.saved_peer_id = Some(t::PeerUser { user_id: 15 }.into());
+    assert!(r.serialize(&m.clone().into(), Window::default()).is_none());
+    m.saved_peer_id = Some(t::PeerUser { user_id: 14 }.into());
+    let reactions = |id| {
+        t::MessageReactions {
+            min: false,
+            can_see_list: false,
+            reactions_as_tags: true,
+            top_reactors: None,
+            recent_reactions: None,
+            results: vec![
+                t::ReactionCount {
+                    chosen_order: Some(0),
+                    count: 1,
+                    reaction: t::ReactionCustomEmoji { document_id: id }.into(),
+                }
+                .into(),
+            ],
+        }
+        .into()
+    };
+    m.reactions = Some(reactions(888));
+    assert!(r.serialize(&m.clone().into(), Window::default()).is_none());
+    m.reactions = Some(reactions(666));
+    assert_eq!(
+        r.serialize(&m.into(), Window::default()).unwrap()["saved_peer_id"],
+        14
+    );
+}
+
+#[test]
+fn post_and_comment_ids_are_scoped_to_their_own_peers() {
+    let mut m = fixture(t::PeerChannel { channel_id: 81 }.into(), 123);
+    let mut fwd = t::MessageFwdHeader::from_bytes(&0i64.to_bytes()).unwrap();
+    fwd.from_id = Some(t::PeerChannel { channel_id: 82 }.into());
+    fwd.channel_post = Some(8);
+    m.fwd_from = Some(fwd.into());
+    assert!(discussion_source(&m, -1000000000082, 8, false));
+    assert!(!discussion_source(&m, -1000000000082, 9, true));
+    assert!(!discussion_source(&m, -1000000000083, 8, true));
+    let mut h = t::MessageReplyHeader::from_bytes(&0u32.to_bytes()).unwrap();
+    h.reply_to_msg_id = Some(77);
+    h.reply_to_peer_id = Some(t::PeerChannel { channel_id: 82 }.into());
+    m.reply_to = Some(h.clone().into());
+    assert!(!in_discussion(&m.clone().into(), 77, -1000000000081));
+    h.reply_to_top_id = Some(22);
+    m.reply_to = Some(h.into());
+    assert!(in_discussion(&m.clone().into(), 22, -1000000000081));
+    assert!(!in_discussion(&m.into(), 77, -1000000000081));
+}
+
+#[tokio::test]
+async fn batch_resolves_accounts_per_target_even_with_an_offline_default() {
+    let (_root, app, _) = offline().await;
+    let args = json!({"chats":[12,{"account":"missing","chat":12}]});
+    let out = app.call("messages", args).await.unwrap();
+    assert_eq!(out.data["errors"][0]["code"], "ACCOUNT_OFFLINE");
+    assert_eq!(out.data["errors"][1]["code"], "UNKNOWN_ACCOUNT");
+    assert_eq!(out.data["errors"][1]["account"], "missing");
+    assert!(multi(&app, "all", &json!({"chats":[12]})).await.is_err());
+    assert!(
+        multi(&app, "default", &json!({"chat":12,"chats":[12]}))
+            .await
+            .is_err()
+    );
 }

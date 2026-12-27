@@ -137,7 +137,7 @@ fn scope_sparse_coverage_and_retention() -> Result<()> {
         )?,
         json!([[1, 1]])
     );
-    db.prune(1)?;
+    db.prune("a", 1)?;
     assert_eq!(
         rows(
             &db,
@@ -410,5 +410,244 @@ fn label_cannot_rebind_an_existing_history() -> Result<()> {
         rows(&db, "SELECT user_id,name,is_premium FROM accounts")?,
         json!([[10, "New name", 1]])
     );
+    Ok(())
+}
+
+#[test]
+fn edit_timestamps_tombstones_and_rollback_protect_both_indexes() -> Result<()> {
+    let (dir, db) = setup()?;
+    let mut row = json!({"chat_id":9, "id":1, "date_utc":"2020-01-01T00:00:00Z",
+        "edit_date":"2020-01-02T00:00:00Z", "text":"latest", "media":{"kind":"voice","source_id":34}});
+    db.live_edit("a", 9, 1, Some(&row))?;
+    db.save_auto_transcript("a", 9, 1, 34, Some(1), true, &json!({"text":"recording"}))?;
+    row["text"] = json!("obsolete");
+    row["media"] = Value::Null;
+    row["edit_date"] = json!("2020-01-01T01:00:00+00:00");
+    db.live_edit("a", 9, 1, Some(&row))?;
+    row.as_object_mut().unwrap().remove("edit_date");
+    db.upsert_snapshot("a", std::slice::from_ref(&row), Instant::now())?;
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT text FROM messages_fts WHERE messages_fts MATCH 'latest'"
+        )?,
+        json!([["latest"]])
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT text FROM transcripts_fts WHERE transcripts_fts MATCH 'recording'"
+        )?,
+        json!([["recording"]])
+    );
+
+    let start = Instant::now();
+    db.lock()?.execute_batch("CREATE TRIGGER reject_edit AFTER UPDATE ON messages BEGIN SELECT raise(ABORT,'rollback'); END;")?;
+    row["edit_date"] = json!("2020-01-03T00:00:00Z");
+    assert!(db.live_edit("a", 9, 1, Some(&row)).is_err());
+    assert!(db.transcript("a", 9, 1, 34)?.is_some());
+    db.lock()?.execute_batch("DROP TRIGGER reject_edit")?;
+    row["text"] = json!("fresh");
+    db.upsert_snapshot("a", std::slice::from_ref(&row), start)?;
+    assert_eq!(rows(&db, "SELECT text FROM messages")?, json!([["fresh"]]));
+    assert!(db.transcript("a", 9, 1, 34)?.is_none());
+    db.delete("a", 9, &[1])?;
+    drop(db);
+    let db = Mirror::open(dir.path())?;
+    db.upsert_messages("a", &[json!({"chat_id":9,"id":1,"text":"resurrected"})])?;
+    db.live_edit(
+        "a",
+        9,
+        1,
+        Some(&json!({"chat_id":9,"id":1,"text":"resurrected"})),
+    )?;
+    assert_eq!(
+        rows(&db, "SELECT text,is_deleted FROM messages")?,
+        json!([["fresh", 1]])
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'resurrected'"
+        )?,
+        json!([[0]])
+    );
+    Ok(())
+}
+
+#[test]
+fn automatic_recognition_requires_the_current_eligible_message() -> Result<()> {
+    let (_dir, db) = setup()?;
+    let save = |id, source, topic, incoming| {
+        db.save_auto_transcript(
+            "a",
+            9,
+            id,
+            source,
+            topic,
+            incoming,
+            &json!({"text":"speech"}),
+        )
+    };
+    assert!(save(2, 33, Some(1), true).is_err());
+    assert!(save(1, 34, Some(1), true).is_err());
+    assert!(save(1, 33, None, true).is_err());
+    save(1, 33, Some(1), true)?;
+    db.upsert_messages("a", &[json!({"chat_id":9,"id":1,"out":true,"topic_id":3})])?;
+    assert!(save(1, 33, Some(1), false).is_err());
+    assert!(save(1, 33, Some(3), true).is_err());
+    save(1, 33, Some(3), false)?;
+    for media in [
+        json!({"kind":"audio","source_id":33}),
+        json!({"kind":"voice","source_id":33,"ttl_seconds":1}),
+    ] {
+        db.upsert_messages("a", &[json!({"chat_id":9,"id":1,"media":media})])?;
+        assert!(save(1, 33, Some(3), false).is_err());
+    }
+    db.upsert_messages(
+        "a",
+        &[json!({"chat_id":9,"id":1,"media":{"kind":"video_note","source_id":34},"out":false})],
+    )?;
+    save(1, 34, Some(3), true)?;
+    db.delete("a", 9, &[1])?;
+    assert!(save(1, 34, Some(3), false).is_err());
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT count(*) FROM transcripts_fts WHERE transcripts_fts MATCH 'speech'"
+        )?,
+        json!([[0]])
+    );
+    Ok(())
+}
+
+#[test]
+fn trigger_drift_rebuilds_once_and_reopen_keeps_valid_fts() -> Result<()> {
+    let (dir, db) = setup()?;
+    db.lock()?.execute_batch(
+        "DROP TRIGGER messages_au;
+        CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN SELECT 1; END;
+        UPDATE messages SET text='reindex';",
+    )?;
+    drop(db);
+    let db = Mirror::open(dir.path())?;
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT text FROM messages_fts WHERE messages_fts MATCH 'reindex'"
+        )?,
+        json!([["reindex"]])
+    );
+    let version = |db: &Mirror| -> Result<i64> {
+        Ok(db
+            .lock()?
+            .pragma_query_value(None, "schema_version", |r| r.get(0))?)
+    };
+    let schema = version(&db)?;
+    drop(db);
+    let db = Mirror::open(dir.path())?;
+    assert_eq!(version(&db)?, schema);
+    Ok(())
+}
+
+#[test]
+fn oversized_cells_and_expired_queries_release_the_read_transaction() -> Result<()> {
+    let (_dir, db) = setup()?;
+    let out = db.read(
+        &json!({"sql":"SELECT 1 UNION ALL SELECT CAST(printf('%200000s','v') AS BLOB)"}),
+        2,
+        1024,
+        500000,
+    )?;
+    assert_eq!(out.data["rows"], json!([[1]]));
+    assert_eq!(out.meta["truncated"], true);
+    let err = db.read_until(&json!({"sql":"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n) SELECT sum(i) FROM n"}),
+        1,1024,500000,Instant::now()).err().unwrap();
+    assert!(err.to_string().starts_with("TIMEOUT"), "{err}");
+    db.upsert_messages("a", &[json!({"id":1,"chat_id":9,"text":"updated"})])?;
+    assert_eq!(
+        db.lock()?
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r
+                .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn wrapped_change_log_rejects_the_entire_snapshot() -> Result<()> {
+    let (_dir, db) = setup()?;
+    let started = Instant::now();
+    db.set_pinned(
+        "a",
+        9,
+        &(1..=RECENT_EDITS as i32 + 1).collect::<Vec<_>>(),
+        true,
+    )?;
+    let err = db
+        .upsert_snapshot("a", &[json!({"chat_id":9,"id":2})], started)
+        .unwrap_err();
+    assert!(err.to_string().starts_with("STALE_SNAPSHOT"));
+    assert_eq!(
+        rows(&db, "SELECT msg_id,is_pinned FROM messages")?,
+        json!([[1, 1]])
+    );
+    Ok(())
+}
+
+#[test]
+fn retained_counters_match_raw_rows_across_mixed_writes() -> Result<()> {
+    let (_dir, db) = setup()?;
+    // Exercise repeated IDs in one transaction, sparse patches, changed dates,
+    // deletions of unseen IDs, and independent accounts sharing a chat.
+    for step in 1..=36 {
+        let label = if step % 3 == 0 { "b" } else { "a" };
+        let id = (step % 7) + 1;
+        match step % 6 {
+            0 => db.prune(label, 1)?,
+            1 => db.delete(label, 9, &[id])?,
+            2 => db.upsert_messages(label, &[json!({"id":id,"chat_id":9,"text":"sparse"})])?,
+            3 => db.upsert_messages(label, &[json!({"id":id,"chat_id":9,"date_utc":null})])?,
+            _ => db.upsert_messages(
+                label,
+                &[
+                    json!({"id":id,"chat_id":9,"date_utc":"2000-01-01T00:00:00Z"}),
+                    json!({"id":id,"chat_id":9,"date_utc":"2099-01-01T00:00:00Z"}),
+                    json!({"id":id+1,"chat_id":9,"date_utc":"2001-01-01T00:00:00Z"}),
+                ],
+            )?,
+        }
+        let mismatches: i64 = db.lock()?.query_row(
+            "SELECT count(*) FROM chats c WHERE
+            (c.synced_messages_count,c.oldest_synced_msg_id,c.oldest_synced_date_utc) IS NOT
+            (SELECT count(*),min(msg_id),min(nullif(date_utc,'')) FROM messages
+             WHERE account=c.account AND chat_id=c.chat_id AND is_deleted=0)",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(mismatches, 0, "step {step}");
+    }
+    db.lock()?.execute(
+        "INSERT INTO messages_fts(messages_fts,rank) VALUES('integrity-check',1)",
+        [],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn retention_only_touches_the_connected_owner() -> Result<()> {
+    let (_dir, db) = setup()?;
+    for label in ["a", "b"] {
+        db.upsert_chat(label, &json!({"id":9,"title":"Chat"}))?;
+        db.upsert_messages(label,&[json!({"chat_id":9,"id":2,"date_utc":"2000-01-02T03:04:05Z","media":{"kind":"voice","source_id":33}})])?;
+        db.save_transcript(label, 9, 2, 33, &json!({"text":"test"}))?;
+    }
+    db.prune("a", 1)?;
+    for table in ["messages", "transcripts"] {
+        assert_eq!(
+            rows(&db, &format!("SELECT account,msg_id FROM {table}"))?,
+            json!([["b", 2]])
+        );
+    }
     Ok(())
 }

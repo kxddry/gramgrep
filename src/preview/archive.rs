@@ -16,6 +16,7 @@ const MAX_LISTED: usize = 128;
 const MAX_PART: u64 = 8 * 1024 * 1024;
 const TOTAL_XML: u64 = 16 * 1024 * 1024;
 const MAX_SHEETS: usize = 12;
+const MAX_COLUMNS: usize = 16_384;
 const MAX_STRINGS: usize = 50_000;
 const MAX_EXPANSION: u64 = 200;
 const MAX_EVENTS: usize = 300_000;
@@ -126,6 +127,26 @@ fn attr(element: &BytesStart<'_>, key: &[u8]) -> Result<Option<String>> {
     Ok(None)
 }
 
+fn hidden(el: &BytesStart<'_>) -> Result<bool> {
+    Ok(matches!(
+        attr(el, b"hidden")?.as_deref(),
+        Some("true" | "1")
+    ))
+}
+
+fn column(reference: &str, previous: usize) -> Result<usize> {
+    let mut index = 0;
+    for ch in reference.bytes().take_while(u8::is_ascii_alphabetic) {
+        index = index * 26 + usize::from(ch.to_ascii_uppercase() - b'A' + 1);
+        ensure!(index <= MAX_COLUMNS, INVALID);
+    }
+    if reference.is_empty() {
+        index = previous + 1;
+    }
+    ensure!((1..=MAX_COLUMNS).contains(&index), INVALID);
+    Ok(index)
+}
+
 impl Office<'_> {
     fn part(
         &mut self,
@@ -213,8 +234,18 @@ impl Office<'_> {
 
     fn word(&mut self) -> Result<Value> {
         let mut out = Excerpt::default();
+        let mut hidden_run = false;
+        let mut removed = 0;
         self.part("word/document.xml", |tag, event| {
             match (tag, event) {
+                (b"del" | b"moveFrom", Xml::Start(_)) => removed += 1,
+                (b"del" | b"moveFrom", Xml::End) => removed -= 1,
+                (b"r", Xml::Start(_) | Xml::End) => hidden_run = false,
+                (b"vanish", Xml::Start(el)) => {
+                    hidden_run =
+                        !matches!(attr(el, b"val")?.as_deref(), Some("0" | "false" | "off"));
+                }
+                _ if hidden_run || removed > 0 => (),
                 (b"t", Xml::Text(text)) => out.push(text),
                 (b"tab" | b"tc", Xml::End) => out.push("\t"),
                 (b"p" | b"br" | b"cr" | b"tr", Xml::End) => out.push("\n"),
@@ -295,19 +326,41 @@ impl Office<'_> {
             shown.push(title);
             let mut cell = None;
             let mut value = String::new();
+            let mut hidden_columns = vec![false; MAX_COLUMNS];
+            let mut hidden_row = false;
+            let mut col = 0;
             self.part(path, |tag, event| {
                 match (tag, event) {
+                    (b"col", Xml::Start(el)) if hidden(el)? => {
+                        let min = attr(el, b"min")?
+                            .context(INVALID)?
+                            .parse::<usize>()
+                            .context(INVALID)?;
+                        let max = attr(el, b"max")?
+                            .context(INVALID)?
+                            .parse::<usize>()
+                            .context(INVALID)?;
+                        ensure!(min > 0 && min <= max && max <= MAX_COLUMNS, INVALID);
+                        hidden_columns[min - 1..max].fill(true);
+                    }
+                    (b"row", Xml::Start(el)) => {
+                        ensure!(cell.is_none(), INVALID);
+                        hidden_row = hidden(el)?;
+                        col = 0;
+                    }
                     (b"c", Xml::Start(el)) => {
                         ensure!(cell.is_none(), INVALID);
-                        cell = Some((
-                            attr(el, b"r")?.unwrap_or_default(),
-                            attr(el, b"t")?.unwrap_or_default(),
-                        ));
+                        let reference = attr(el, b"r")?.unwrap_or_default();
+                        col = column(&reference, col)?;
+                        cell = Some((reference, attr(el, b"t")?.unwrap_or_default()));
                         value.clear();
                     }
                     (b"v" | b"t", Xml::Text(text)) if cell.is_some() => value.push_str(text),
                     (b"c", Xml::End) => {
                         let (reference, kind) = cell.take().context(INVALID)?;
+                        if hidden_row || hidden_columns[col - 1] {
+                            return Ok(());
+                        }
                         let stored = match (kind.as_str(), value.as_str()) {
                             ("s", index) if !index.is_empty() => {
                                 ensure!(
@@ -330,7 +383,12 @@ impl Office<'_> {
                             out.push("\t");
                         }
                     }
-                    (b"row", Xml::End) => out.push("\n"),
+                    (b"row", Xml::End) => {
+                        if !hidden_row {
+                            out.push("\n");
+                        }
+                        hidden_row = false;
+                    }
                     _ => {}
                 }
                 Ok(())

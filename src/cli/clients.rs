@@ -158,11 +158,10 @@ fn codex_home() -> Result<PathBuf> {
 
 // Keep the client's config and diagnostics private. Pass arguments verbatim,
 // without a shell or the Telegram variables from the invoking environment.
-async fn codex(args: &[&str]) -> Result<Vec<u8>> {
+async fn codex(home: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let mut cmd = Command::new("codex");
     cmd.env_clear();
-    let home = codex_home()?;
-    cmd.env("CODEX_HOME", &home);
+    cmd.env("CODEX_HOME", home);
     if let Some(parent) = home.parent() {
         cmd.current_dir(parent);
     }
@@ -202,8 +201,8 @@ async fn codex(args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-async fn inspect() -> Result<Option<Value>> {
-    let servers: Vec<Value> = serde_json::from_slice(&codex(&["list", "--json"]).await?)
+async fn inspect(home: &Path) -> Result<Option<Value>> {
+    let servers: Vec<Value> = serde_json::from_slice(&codex(home, &["list", "--json"]).await?)
         .context("could not verify the Codex server list")?;
     ensure!(
         servers.iter().all(|server| server["name"].is_string()),
@@ -212,7 +211,7 @@ async fn inspect() -> Result<Option<Value>> {
     if !servers.iter().any(|server| server["name"] == NAME) {
         return Ok(None);
     }
-    let entry = serde_json::from_slice(&codex(&["get", NAME, "--json"]).await?)
+    let entry = serde_json::from_slice(&codex(home, &["get", NAME, "--json"]).await?)
         .context("could not verify the Codex entry")?;
     Ok(Some(entry))
 }
@@ -227,11 +226,22 @@ fn owned(file: &Path, entry: &Value, receipt: &str) -> Result<bool> {
             || Launch::new(file, Mode::Proxy)?.matches(entry)))
 }
 
+// All profiles targeting this Codex installation share the same server name.
+// Serialize the whole inspect/add/verify sequence, including across directories.
+fn registration_lock(home: &Path) -> Result<fs::File> {
+    profile::private_dir(home)?;
+    let lock = profile::lock_file(&home.join(".tdotme-codex.lock"), true)?;
+    lock.try_lock()
+        .context("another Codex setup is in progress")?;
+    Ok(lock)
+}
+
 pub(super) async fn change(file: &Path, mode: Option<Mode>) -> Result<()> {
     let dir = file.parent().context("missing profile directory")?;
     // A user can have multiple profiles and multiple CODEX_HOME directories.
     // The same server command in another Codex installation is unmanaged.
-    let scope = fingerprint(&json!([text(file)?, text(&codex_home()?)?]));
+    let home = codex_home()?;
+    let scope = fingerprint(&json!([text(file)?, text(&home)?]));
     let receipt = dir.join(format!(".tdotme-codex-{scope}.sha256"));
     if mode.is_none() && !receipt.try_exists()? {
         println!("No managed Codex connection.");
@@ -241,9 +251,7 @@ pub(super) async fn change(file: &Path, mode: Option<Mode>) -> Result<()> {
         dir.symlink_metadata()?.is_dir(),
         "expected a private profile directory"
     );
-    let lock = profile::lock_file(&dir.join(".tdotme-codex.lock"), true)?;
-    lock.try_lock()
-        .context("another Codex setup is in progress")?;
+    let _lock = registration_lock(&home)?;
     ensure!(
         !receipt.is_symlink(),
         "refusing a linked registration record"
@@ -264,7 +272,7 @@ pub(super) async fn change(file: &Path, mode: Option<Mode>) -> Result<()> {
         None
     };
 
-    let current = inspect().await?;
+    let current = inspect(&home).await?;
     if let Some(mode) = mode {
         let launch = Launch::new(file, mode)?;
         if let Some(entry) = current {
@@ -281,8 +289,8 @@ pub(super) async fn change(file: &Path, mode: Option<Mode>) -> Result<()> {
         );
         let mut args = vec!["add", NAME, "--", &launch.command];
         args.extend(launch.args.iter().map(String::as_str));
-        codex(&args).await?;
-        let entry = inspect()
+        codex(&home, &args).await?;
+        let entry = inspect(&home)
             .await?
             .context("Codex did not report the new entry")?;
         ensure!(
@@ -298,9 +306,9 @@ pub(super) async fn change(file: &Path, mode: Option<Mode>) -> Result<()> {
                 owned(file, &entry, &prior)?,
                 "Codex entry changed or belongs to a different profile, leaving it untouched"
             );
-            codex(&["remove", NAME]).await?;
+            codex(&home, &["remove", NAME]).await?;
             ensure!(
-                inspect().await?.is_none(),
+                inspect(&home).await?.is_none(),
                 "Codex still reports the tdotme entry"
             );
         }
@@ -341,6 +349,18 @@ mod tests {
             let open: Value = serde_json::from_str(&launch.snippet(Client::Opencode)?)?;
             assert_eq!(open["mcp"][NAME]["command"][0], launch.command);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn setup_serializes_changes_per_codex_home() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("codex");
+        let lock = registration_lock(&home)?;
+        assert!(registration_lock(&home).is_err());
+        drop(registration_lock(&dir.path().join("other"))?);
+        drop(lock);
+        drop(registration_lock(&home)?);
         Ok(())
     }
 

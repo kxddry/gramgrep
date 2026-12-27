@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use tokio::{
     sync::{Notify, broadcast},
@@ -23,9 +24,11 @@ pub struct Events(Arc<Bus>);
 
 struct Bus {
     boot_id: String,
-    ring: Mutex<VecDeque<Value>>,
+    ring: Mutex<VecDeque<Arc<Value>>>,
     changed: Notify,
     live: broadcast::Sender<Value>,
+    watches: broadcast::Sender<(DateTime<Utc>, Arc<Value>)>,
+    speech: crate::speech::State,
 }
 
 impl Default for Events {
@@ -41,6 +44,8 @@ impl Events {
             ring: Mutex::new(VecDeque::with_capacity(CAPACITY)),
             changed: Notify::new(),
             live: broadcast::Sender::new(CAPACITY),
+            watches: broadcast::Sender::new(CAPACITY),
+            speech: Default::default(),
         }))
     }
 
@@ -50,11 +55,21 @@ impl Events {
 
     pub fn last_seq(&self) -> u64 {
         let ring = self.0.ring.lock().unwrap();
-        ring.back().map_or(0, seq)
+        ring.back().map_or(0, |event| seq(event))
+    }
+
+    // Delivery can lag behind watch creation. Telegram's message date is
+    // unsuitable here, particularly for edits of older messages.
+    pub(crate) fn subscribe_watches(&self) -> broadcast::Receiver<(DateTime<Utc>, Arc<Value>)> {
+        self.0.watches.subscribe()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.0.live.subscribe()
+    }
+
+    pub(crate) fn speech(&self) -> &crate::speech::State {
+        &self.0.speech
     }
 
     pub(crate) fn previous_reaction(&self, label: &str, chat: i64, id: i32) -> Option<Value> {
@@ -64,6 +79,7 @@ impl Events {
             .unwrap()
             .iter()
             .rev()
+            .map(Arc::as_ref)
             .find(|row| {
                 row["kind"] == "reaction"
                     && row["account"] == label
@@ -74,10 +90,53 @@ impl Events {
     }
 
     pub fn publish(&self, mut event: Value) {
+        let temporary = crate::speech::temporary(&event);
+        if event["is_deleted"] == true && event["kind"] != "delete" {
+            return;
+        }
         let Some(fields) = event.as_object_mut() else {
             return;
         };
-        fields.retain(|_, value| !value.is_null());
+        // A message row may also contain contact details, locations, file
+        // credentials and cached speech. Keep only the public event fields.
+        fields.retain(|key, value| match key.as_str() {
+            "account" | "kind" | "chat_id" | "chat_type" | "chat_title" | "chat_username"
+            | "msg_id" | "topic_id" | "date_utc" | "sender_id" | "sender_name"
+            | "sender_username" | "sender_bot" | "out" | "addressed" | "reply_to_id" | "text"
+            | "media_type" | "ttl_period" => scalar(value),
+            "media" => value.as_object_mut().is_some_and(|media| {
+                media.retain(|k, v| {
+                    matches!(
+                        k.as_str(),
+                        "kind" | "source_id" | "ttl_seconds" | "ttl_period"
+                    ) && scalar(v)
+                        && (!temporary || k != "source_id")
+                });
+                !media.is_empty()
+            }),
+            "reactions" | "recent_reactions" => value.as_array_mut().is_some_and(|rows| {
+                rows.retain_mut(|row| {
+                    row.as_object_mut().is_some_and(|entry| {
+                        entry.retain(|k, v| {
+                            matches!(
+                                k.as_str(),
+                                "emoji"
+                                    | "count"
+                                    | "chosen"
+                                    | "peer_id"
+                                    | "date"
+                                    | "my"
+                                    | "big"
+                                    | "unread"
+                            ) && scalar(v)
+                        });
+                        !entry.is_empty()
+                    })
+                });
+                true
+            }),
+            _ => false,
+        });
         if let Some(name) = fields.get("chat_username").and_then(Value::as_str) {
             let name = name.trim().trim_start_matches('@');
             if name.is_empty() {
@@ -87,26 +146,24 @@ impl Events {
             }
         }
         let mut ring = self.0.ring.lock().unwrap();
-        fields.insert("seq".into(), json!(ring.back().map_or(0, seq) + 1));
+        fields.insert(
+            "seq".into(),
+            json!(ring.back().map_or(0, |event| seq(event)) + 1),
+        );
         if ring.len() == CAPACITY {
             ring.pop_front();
         }
-        ring.push_back(event.clone());
+        let published = Arc::new(event.clone());
+        ring.push_back(published.clone());
         // Keep replay and broadcast in identical order across account tasks.
         let _ = self.0.live.send(event);
+        let _ = self.0.watches.send((Utc::now(), published));
         drop(ring);
         self.0.changed.notify_waiters();
     }
 
     async fn poll(&self, filter: Filter<'_>, allowed: impl Fn(i64, Option<i32>) -> bool) -> Value {
-        let reset = filter
-            .boot_id
-            .is_some_and(|id| !id.is_empty() && id != self.boot_id());
-        let mut cursor = match filter.after_seq {
-            -1 => self.last_seq(),
-            _ if reset => 0,
-            n => n.max(0) as u64,
-        };
+        let mut cursor = filter.cursor;
         let deadline = Instant::now() + filter.timeout;
         let mut quiet = None;
         let mut events = Vec::new();
@@ -124,7 +181,7 @@ impl Events {
                     for event in ring.range(start..) {
                         cursor = seq(event);
                         if filter.matches(event, &allowed) {
-                            let mut row = event.clone();
+                            let mut row = event.as_ref().clone();
                             if !filter.include_text {
                                 row.as_object_mut().unwrap().remove("text");
                             }
@@ -152,14 +209,15 @@ impl Events {
             }
             let _ = timeout_at(until, changed).await;
         };
-        if events.is_empty() {
-            cursor = cursor.min(self.last_seq());
-        }
         json!({
-            "boot_id": self.boot_id(), "last_seq": cursor, "reset": reset, "gap": gap,
+            "boot_id": self.boot_id(), "last_seq": cursor, "reset": filter.reset, "gap": gap,
             "settled": settled, "events": events,
         })
     }
+}
+
+fn scalar(value: &Value) -> bool {
+    matches!(value, Value::Bool(_) | Value::Number(_) | Value::String(_))
 }
 
 fn seq(event: &Value) -> u64 {
@@ -170,8 +228,8 @@ struct Filter<'a> {
     account: Option<&'a str>,
     chat_id: Option<i64>,
     kinds: Vec<String>,
-    after_seq: i64,
-    boot_id: Option<&'a str>,
+    cursor: u64,
+    reset: bool,
     settle: Duration,
     timeout: Duration,
     limit: usize,
@@ -179,7 +237,18 @@ struct Filter<'a> {
 }
 
 impl<'a> Filter<'a> {
-    fn parse(args: &'a Value, max_timeout: f64) -> Result<Self> {
+    fn parse(args: &'a Value, max_timeout: f64, bus: &Events) -> Result<Self> {
+        // Snapshot the tail before resolving usernames. A future cursor must
+        // not swallow events arriving during the call, including after restart.
+        let tail = bus.last_seq();
+        let reset = args["boot_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty() && id != bus.boot_id());
+        let cursor = match args["after_seq"].as_i64().unwrap_or(-1) {
+            -1 => tail,
+            _ if reset => 0,
+            n => (n.max(0) as u64).min(tail),
+        };
         let mut kinds = Vec::new();
         if args["kinds"].is_null() {
             kinds.push("new".into());
@@ -224,8 +293,8 @@ impl<'a> Filter<'a> {
                 }
             }),
             kinds,
-            after_seq: args["after_seq"].as_i64().unwrap_or(-1),
-            boot_id: args["boot_id"].as_str(),
+            cursor,
+            reset,
             settle: Duration::from_secs_f64(settle),
             timeout: Duration::from_secs_f64(timeout),
             limit: args["limit"].as_i64().unwrap_or(50).clamp(1, 200) as usize,
@@ -252,7 +321,7 @@ impl<'a> Filter<'a> {
 pub async fn wait(app: &App, args: &Value) -> Result<Output> {
     let max =
         (app.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as f64 - 5.0).clamp(1.0, 90.0);
-    let mut filter = Filter::parse(args, max)?;
+    let mut filter = Filter::parse(args, max, &app.events)?;
     if let Some(label) = filter.account {
         ensure!(
             app.config.labels.iter().any(|a| a == label),
@@ -265,10 +334,11 @@ pub async fn wait(app: &App, args: &Value) -> Result<Output> {
             "ACCESS_DENIED: chat is outside the allowlist"
         );
     } else if !args["chat"].is_null() {
-        let account = app.account(filter.account.unwrap_or(&app.config.default_account))?;
-        let peer = crate::session::resolve(app, account, &args["chat"]).await?;
+        let label = filter.account.unwrap_or(&app.config.default_account);
+        let account = app.account(label)?;
+        let peer = crate::session::resolve(app, &account, &args["chat"]).await?;
         filter.chat_id = Some(peer.id.bot_api_dialog_id().unwrap_or(account.user_id));
-        filter.account = Some(&account.label);
+        filter.account = Some(label);
     }
     let label = filter.account;
     let result = app

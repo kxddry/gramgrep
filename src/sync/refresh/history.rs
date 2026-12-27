@@ -9,6 +9,7 @@ pub(super) struct Coverage {
     newest: Option<i32>,
     pending: Option<i32>,
     complete: bool,
+    retained_start: Option<i32>,
     last: Option<String>,
 }
 
@@ -49,6 +50,9 @@ impl Coverage {
             newest,
             pending,
             complete,
+            retained_start: self
+                .retained_start
+                .filter(|_| !matches!(window, Window::First)),
             last: None,
         }
     }
@@ -61,6 +65,7 @@ struct Page {
     expired: bool,
     newest: Option<i32>,
     oldest: Option<i32>,
+    total: Option<i32>,
 }
 
 impl Pass<'_> {
@@ -90,26 +95,29 @@ impl Pass<'_> {
                 m.inexact,
                 m.offset_id_offset,
             ),
-            M::NotModified(m) if m.count == 0 => {
-                (Vec::new(), Vec::new(), Vec::new(), None, false, None)
-            }
             _ => anyhow::bail!("DIALOG_STATE_UNAVAILABLE: missing message page"),
         };
         let senders = dialogs::entities(self.account, chats, users);
         let n = messages.len() as i32;
         let count_gap = count.is_some_and(|total| match (window, offset) {
-            (Some(Window::Older(_)), None) => false,
+            // With no offset we cannot tell how many of the total were
+            // already visited. Verify the tail with one more request.
+            (Some(Window::Older(_)), None) => n > 0 && total > n,
             _ => total.saturating_sub(offset.unwrap_or_default()) > n,
         });
+        let expected_offset =
+            offset.is_none_or(|o| o == 0 || (o > 0 && matches!(window, Some(Window::Older(_)))));
         let mut page = Page {
             rows: Vec::new(),
-            more: count_gap || (window.is_some() && n >= limit),
-            consistent: !inexact,
+            more: count_gap || (n >= limit && (window.is_some() || count.is_none())),
+            consistent: !inexact && expected_offset && count.is_none_or(|total| total >= n),
+            total: count,
             newest: None,
             oldest: None,
             expired: false,
         };
         let mut seen = HashSet::new();
+        let mut last_id = None;
         for m in messages {
             let id = m.id();
             let valid = match window {
@@ -121,8 +129,15 @@ impl Pass<'_> {
                 page.consistent = false;
                 continue;
             }
+            if window.is_some() && last_id.is_some_and(|last| id >= last) {
+                page.consistent = false;
+            }
+            last_id = Some(id);
             if date(&m).is_some_and(|d| i64::from(d) < self.cutoff) {
                 page.expired = true;
+                // Remember an expired top even if the dialog lacked a preview.
+                // Its history needs no further work until the top changes.
+                page.newest = Some(page.newest.unwrap_or(id).max(id));
                 continue;
             }
             let Some(mut row) = self.sink.message(&target.chat, &m) else {
@@ -139,6 +154,9 @@ impl Pass<'_> {
             page.newest = Some(page.newest.unwrap_or(id).max(id));
             page.oldest = Some(page.oldest.unwrap_or(id).min(id));
             page.rows.push(row);
+        }
+        if matches!(window, Some(Window::First | Window::Newer(_))) && !seen.contains(&target.top) {
+            page.consistent = false;
         }
         Ok(page)
     }
@@ -181,7 +199,7 @@ impl Pass<'_> {
         let empty = Coverage::default();
         let mut work: Vec<_> = targets
             .iter()
-            .filter(|t| t.active() && t.top > 0)
+            .filter(|t| t.active(self.cutoff) && t.top > 0)
             .filter_map(|t| {
                 let previous = coverage.get(&t.cid).unwrap_or(&empty);
                 Some((t, previous, previous.plan(t.top)?))
@@ -238,20 +256,8 @@ impl Pass<'_> {
             .await?;
         let page = self.page(target, result, PAGE, None)?;
         let cid = target.cid;
-        self.store(move |sink| {
-            sink.mirror
-                .upsert_snapshot(&sink.label, &page.rows, started)?;
-            if page.consistent && !page.more && !page.expired && sink.config.allows(cid, None) {
-                let ids: Vec<_> = page.rows.iter().map(|r| &r["id"]).collect();
-                sink.mirror.lock()?.execute(
-                    "UPDATE messages SET is_pinned=0 WHERE account=? AND chat_id=? AND is_pinned=1
-                    AND msg_id NOT IN (SELECT value FROM json_each(?))",
-                    params![sink.label, cid, json!(ids)],
-                )?;
-            }
-            Ok(())
-        })
-        .await
+        self.store(move |sink| sink.save_pins(cid, &page, started))
+            .await
     }
 
     pub(super) async fn pins(&self, targets: &[Target], rotation: &mut Rotation) {
@@ -283,6 +289,29 @@ fn pin_targets<'a>(targets: &'a [Target], rotation: &Rotation) -> Vec<&'a Target
 }
 
 impl Sink {
+    fn save_pins(&self, cid: i64, page: &Page, started: Started) -> Result<()> {
+        self.mirror.snapshot(&self.label, started, |tx, changes| {
+            let accepted = Mirror::put_messages(tx, &self.label, &page.rows, changes, false)?;
+            if accepted
+                && page.consistent
+                && !page.more
+                && !page.expired
+                && self.config.allows(cid, None)
+                && !changes
+                    .iter()
+                    .any(|change| matches!(change, Change::Message(chat,_) if *chat==cid))
+            {
+                let ids: Vec<_> = page.rows.iter().map(|r| &r["id"]).collect();
+                tx.execute(
+                    "UPDATE messages SET is_pinned=0 WHERE account=? AND chat_id=? AND is_pinned=1
+                    AND msg_id NOT IN (SELECT value FROM json_each(?))",
+                    params![self.label, cid, json!(ids)],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     fn save_history(
         &self,
         cid: i64,
@@ -291,35 +320,39 @@ impl Sink {
         next: &Coverage,
         started: Started,
     ) -> Result<()> {
-        // A crash between these writes can only cause a page to be re-read.
-        // A rejected peer, ambiguous count or topic-only read proves no coverage.
-        self.mirror
-            .upsert_snapshot(&self.label, &page.rows, started)?;
-        let db = self.mirror.lock()?;
-        if page.consistent
-            && self.config.allows(cid, None)
-            && next.newest.is_some_and(|n| n >= top)
-            && (!page.more || page.oldest.is_some() || page.expired)
-        {
-            db.execute(
-                "UPDATE chats SET last_backfill_at=?3,backfill_msg_id=?4,backfill_before_id=?5,
-                 history_complete=(?6 AND coalesce(last_msg_id,0)<=?4) WHERE account=?1 AND chat_id=?2",
-                params![self.label,cid,Utc::now().to_rfc3339(),next.newest,next.pending,next.complete]
-            )?;
-        } else {
-            db.execute(
+        self.mirror.snapshot(&self.label, started, |tx, changes| {
+            // A rejected peer, ambiguous count, intervening deletion or
+            // topic-only read proves no coverage. Keep the previous cursor.
+            let accepted = Mirror::put_messages(tx, &self.label, &page.rows, changes, false)?;
+            let advance = accepted && page.consistent
+                && self.config.allows(cid, None)
+                && next.newest.is_some_and(|n| n >= top)
+                && (!page.more || page.oldest.is_some() || page.expired);
+            let now = Utc::now().to_rfc3339();
+            if advance && tx.execute(
+                    "UPDATE chats SET last_backfill_at=?3,backfill_msg_id=?4,backfill_before_id=?5,
+                     history_complete=(?6 AND coalesce(last_msg_id,0)<=?4
+                     AND (?8 IS NULL OR oldest_synced_msg_id<=?8)
+                     AND NOT EXISTS(SELECT 1 FROM messages WHERE account=?1 AND chat_id=?2 AND msg_id>?4 AND is_deleted=0))
+                     WHERE account=?1 AND chat_id=?2 AND (NOT ?6 OR synced_messages_count>=?7)",
+                    params![self.label,cid,now,next.newest,next.pending,next.complete,
+                        page.total.unwrap_or(0).max(1),next.retained_start]
+                )? == 1 {
+                return Ok(());
+            }
+            tx.execute(
                 "UPDATE chats SET last_backfill_at=?,history_complete=0 WHERE account=? AND chat_id=?",
-                params![Utc::now().to_rfc3339(),self.label,cid]
+                params![now,self.label,cid]
             )?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(super) fn coverage(&self, cards: &[Value]) -> Result<HashMap<i64, Coverage>> {
         let ids: Vec<_> = cards.iter().map(|card| &card["id"]).collect();
         let db = self.mirror.lock()?;
         let mut query = db.prepare(
-            "SELECT chat_id,backfill_msg_id,backfill_before_id,history_complete,last_backfill_at
+            "SELECT chat_id,backfill_msg_id,backfill_before_id,history_complete,last_backfill_at,oldest_synced_msg_id
             FROM chats WHERE account=? AND last_backfill_at IS NOT NULL
             AND chat_id IN (SELECT value FROM json_each(?))",
         )?;
@@ -332,6 +365,7 @@ impl Sink {
                         pending: r.get(2)?,
                         complete: r.get(3)?,
                         last: r.get(4)?,
+                        retained_start: r.get(5)?,
                     },
                 ))
             })?
@@ -351,6 +385,7 @@ mod tests {
             more,
             expired: false,
             rows: Vec::new(),
+            total: None,
         }
     }
 
@@ -455,5 +490,136 @@ mod tests {
         for id in [7, 8, 11, 12] {
             assert!(next.iter().any(|t| t.cid == id));
         }
+    }
+    #[test]
+    fn history_and_watermark_rollback_as_one_transaction() -> Result<()> {
+        let (_dir, sink) = crate::sync::tests::fixture("")?;
+        let card = json!({"id":101,"last_msg_id":20});
+        sink.mirror.upsert_chat("a", &card)?;
+        let mut batch = page(20, 19, false);
+        batch.rows = vec![
+            json!({"chat_id":101,"id":20,"text":"page"}),
+            json!({"chat_id":101,"id":19}),
+        ];
+        let first = Coverage::default().advance(Window::First, &batch, true);
+        sink.mirror.lock()?.execute_batch(
+            "CREATE TRIGGER reject_progress BEFORE UPDATE OF backfill_msg_id ON chats
+             BEGIN SELECT raise(ABORT,'rollback'); END;",
+        )?;
+        assert!(
+            sink.save_history(101, 20, &batch, &first, Started::now())
+                .is_err()
+        );
+        assert_eq!(
+            sink.mirror.lock()?.query_row(
+                "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'page'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        sink.mirror
+            .lock()?
+            .execute_batch("DROP TRIGGER reject_progress")?;
+        let started = Started::now();
+        sink.mirror.delete("a", 101, &[19])?;
+        sink.save_history(101, 20, &batch, &first, started)?;
+        let saved = sink.coverage(&[card])?;
+        assert!(!saved[&101].complete);
+        assert_eq!(saved[&101].plan(20), Some(Window::First));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_tail_with_a_count_gap_keeps_the_older_cursor() -> Result<()> {
+        let (_dir, sink) = crate::sync::tests::fixture("")?;
+        let card = json!({"id":101,"last_msg_id":20});
+        sink.mirror.upsert_chat("a", &card)?;
+        let mut batch = page(20, 20, true);
+        batch.rows.push(json!({"chat_id":101,"id":20}));
+        let first = Coverage::default().advance(Window::First, &batch, true);
+        sink.save_history(101, 20, &batch, &first, Started::now())?;
+        let mut tail = page(0, 0, false);
+        tail.newest = None;
+        tail.oldest = None;
+        tail.total = Some(2);
+        let next = first.advance(Window::Older(20), &tail, true);
+        sink.save_history(101, 20, &tail, &next, Started::now())?;
+        let current = sink.coverage(&[card])?;
+        assert_eq!(current[&101].plan(20), Some(Window::Older(20)));
+        assert!(!current[&101].complete);
+        Ok(())
+    }
+
+    #[test]
+    fn retention_during_an_increment_cannot_recertify_expired_rows() -> Result<()> {
+        let (_dir, sink) = crate::sync::tests::fixture("")?;
+        let card = json!({"id":101,"last_msg_id":20});
+        sink.mirror.upsert_chat("a", &card)?;
+        let mut initial = page(20, 19, false);
+        initial.rows = vec![
+            json!({"chat_id":101,"id":20,"date_utc":"2099-01-01T00:00:00Z"}),
+            json!({"chat_id":101,"id":19,"date_utc":"2000-01-01T00:00:00Z"}),
+        ];
+        sink.save_history(
+            101,
+            20,
+            &initial,
+            &Coverage::default().advance(Window::First, &initial, true),
+            Started::now(),
+        )?;
+        let prior = sink.coverage(std::slice::from_ref(&card))?;
+        assert!(prior[&101].complete);
+        let started = Started::now();
+        sink.mirror.prune(&sink.label, 1)?;
+        let mut increment = page(21, 21, false);
+        increment.rows = vec![json!({"chat_id":101,"id":21,"date_utc":"2099-01-02T00:00:00Z"})];
+        let progress = prior[&101].advance(Window::Newer(20), &increment, true);
+        sink.save_history(101, 21, &increment, &progress, started)?;
+        let saved = sink.coverage(&[card])?;
+        assert_eq!(saved[&101].newest, Some(21));
+        assert!(!saved[&101].complete);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pin_list_may_only_clear_flags_with_fresh_complete_evidence() -> Result<()> {
+        let (_dir, sink) = crate::sync::tests::fixture("")?;
+        sink.mirror
+            .upsert_messages("a", &[json!({"chat_id":101,"id":1,"text":"keep"})])?;
+        let pinned = || -> Result<bool> {
+            Ok(sink.mirror.lock()?.query_row(
+                "SELECT is_pinned FROM messages WHERE msg_id=1",
+                [],
+                |r| r.get(0),
+            )?)
+        };
+        let mut empty = page(0, 0, false);
+        let started = Started::now();
+        sink.mirror.set_pinned("a", 101, &[1], true)?;
+        sink.save_pins(101, &empty, started)?;
+        assert!(pinned()?);
+        empty.more = true;
+        sink.save_pins(101, &empty, Started::now())?;
+        assert!(pinned()?);
+        empty.more = false;
+        sink.save_pins(101, &empty, Started::now())?;
+        assert!(!pinned()?);
+        Ok(())
+    }
+
+    #[test]
+    fn old_priority_dialogs_do_not_consume_history_quota() {
+        let mut target = Target {
+            cid: 101,
+            peer: PeerId::user(101).unwrap().to_ambient_ref(),
+            chat: json!({"last_msg_at":record::iso(90),"is_muted":true}),
+            top: 7,
+            priority: Priority::Watched,
+        };
+        assert!(!target.active(91));
+        assert!(target.active(90));
+        target.priority = Priority::Ordinary;
+        assert!(!target.active(90));
     }
 }

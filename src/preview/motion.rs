@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    process::Stdio,
     time::Duration,
 };
 use tokio::{fs, io::AsyncReadExt, process::Command, time::timeout};
@@ -93,6 +92,10 @@ impl Selection {
     }
 }
 
+pub(crate) fn validate_video(args: &Value) -> Result<()> {
+    Selection::parse(args).map(|_| ())
+}
+
 pub(super) struct Samples {
     pub frames: BTreeMap<i64, Vec<u8>>,
     pub scores: BTreeMap<i64, f64>,
@@ -101,29 +104,8 @@ pub(super) struct Samples {
 }
 
 fn decoder(dir: &Path, binary: &str) -> Result<Command> {
-    let exe = format!("{binary}{}", std::env::consts::EXE_SUFFIX);
-    let path = std::env::var_os("PATH").context(UNAVAILABLE)?;
-    let executable = std::env::split_paths(&path)
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join(&exe))
-        .find(|p| p.is_file())
-        .context(UNAVAILABLE)?;
-    let mut cmd = Command::new(executable);
-    cmd.current_dir(dir)
-        .kill_on_drop(true)
-        .env_clear()
-        .env("LC_ALL", "C")
-        .env("OMP_NUM_THREADS", "1")
-        .env("OPENBLAS_NUM_THREADS", "1")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped());
-    #[cfg(windows)]
-    for key in ["SystemRoot", "SystemDrive"] {
-        if let Some(v) = std::env::var_os(key) {
-            cmd.env(key, v);
-        }
-    }
+    let mut cmd = crate::decoder::command(binary)?;
+    cmd.current_dir(dir);
     cmd.args([
         "-v",
         "error",
@@ -168,16 +150,24 @@ fn number(value: &Value) -> f64 {
         .unwrap_or_default()
 }
 
-async fn probe(dir: &Path) -> Result<(f64, bool)> {
+struct Input<'a> {
+    dir: &'a Path,
+    stream: u64,
+    indexed: bool,
+    duration: f64,
+    has_audio: bool,
+}
+
+async fn probe(dir: &Path) -> Result<Input<'_>> {
     let raw = run(decoder(dir, "ffprobe")?.args(["-show_entries",
-        "stream=codec_type,width,height,start_time,duration,avg_frame_rate,nb_frames:format=start_time,duration",
+        "stream=index,codec_type,width,height,start_time,duration,avg_frame_rate,nb_frames:stream_disposition=attached_pic:format=format_name,start_time,duration",
         "-of","json","-i",SOURCE])).await?;
     let data: Value = serde_json::from_str(&raw).context(FAILED)?;
     let streams = data["streams"].as_array().context(UNSUPPORTED)?;
     ensure!(streams.len() <= MAX_STREAMS, UNSUPPORTED);
     let v = streams
         .iter()
-        .find(|s| s["codec_type"] == "video")
+        .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1)
         .context(UNSUPPORTED)?;
     let pixels = v["width"]
         .as_u64()
@@ -202,13 +192,19 @@ async fn probe(dir: &Path) -> Result<(f64, bool)> {
         duration = number(&v["nb_frames"]) / fps;
     }
     ensure!(duration > 0.0 && duration <= DAY, UNSUPPORTED);
-    Ok((duration, streams.iter().any(|s| s["codec_type"] == "audio")))
+    Ok(Input {
+        dir,
+        stream: v["index"].as_u64().context(UNSUPPORTED)?,
+        indexed: !matches!(container["format_name"].as_str(), Some("mpeg" | "mpegts")),
+        duration,
+        has_audio: streams.iter().any(|s| s["codec_type"] == "audio"),
+    })
 }
 
 // Seek to a preceding keyframe, leaving the half-open interval check to trim.
 // Both passes use the same presentation clock in integer microseconds.
-fn ffmpeg(dir: &Path, seek: i64) -> Result<Command> {
-    let mut cmd = decoder(dir, "ffmpeg")?;
+fn ffmpeg(input: &Input<'_>, seek: i64) -> Result<Command> {
+    let mut cmd = decoder(input.dir, "ffmpeg")?;
     cmd.args([
         "-nostdin",
         "-filter_threads",
@@ -216,7 +212,9 @@ fn ffmpeg(dir: &Path, seek: i64) -> Result<Command> {
         "-copyts",
         "-start_at_zero",
     ]);
-    if seek > 0 {
+    // On unindexed MPEG streams -ss can skip to the *next* keyframe,
+    // dropping the beginning of a window or the entire requested frame.
+    if seek > 0 && input.indexed {
         cmd.args([
             "-noaccurate_seek",
             "-ss",
@@ -227,7 +225,7 @@ fn ffmpeg(dir: &Path, seek: i64) -> Result<Command> {
         "-i",
         SOURCE,
         "-map",
-        "0:v:0",
+        &format!("0:{}", input.stream),
         "-an",
         "-sn",
         "-dn",
@@ -259,12 +257,19 @@ fn timestamps(raw: &str, key: &str, start: i64, end: i64) -> Result<Vec<(i64, f6
     Ok(result)
 }
 
-async fn scan(dir: &Path, start: i64, end: i64, tail: bool) -> Result<Option<BTreeMap<i64, f64>>> {
+async fn scan(
+    input: &Input<'_>,
+    start: i64,
+    end: i64,
+    tail: bool,
+) -> Result<Option<BTreeMap<i64, f64>>> {
     let seek = if tail { start.max(end - SECOND) } else { start };
+    // Without an input seek, discard the prefix before collecting metadata.
+    let start = if input.indexed { start } else { seek };
     let filter = format!(
         "settb=AVTB,trim=start_pts={start}:end_pts={end},scale=96:54:flags=area,format=yuv420p,scdet,metadata=mode=print:key=lavfi.scd.score:file=-"
     );
-    let raw = run(ffmpeg(dir, seek)?.args([
+    let raw = run(ffmpeg(input, seek)?.args([
         "-vf",
         &filter,
         "-frames:v",
@@ -280,8 +285,8 @@ async fn scan(dir: &Path, start: i64, end: i64, tail: bool) -> Result<Option<BTr
     Ok((scores.len() <= MAX_SCAN).then(|| scores.into_iter().collect()))
 }
 
-async fn last_pts(dir: &Path, start: i64, end: i64) -> Result<i64> {
-    let scores = scan(dir, start, end, true)
+async fn last_pts(input: &Input<'_>, start: i64, end: i64) -> Result<i64> {
+    let scores = scan(input, start, end, true)
         .await?
         .context("VIDEO_SCAN_LIMIT: Too many frames in tail lookup.")?;
     scores.keys().next_back().copied().context(NO_FRAME)
@@ -303,7 +308,7 @@ fn scale(detail: bool) -> String {
 }
 
 async fn render(
-    dir: &Path,
+    input: &Input<'_>,
     start: i64,
     end: i64,
     wanted: &[i64],
@@ -321,7 +326,7 @@ async fn render(
     }
     let scale = scale(detail);
     filter.push_str(&format!("trim=end_frame={count},{scale},metadata=mode=add:key=gf.pts:value=1,metadata=mode=print:key=gf.pts:file=-"));
-    let raw = run(ffmpeg(dir, start)?.args([
+    let raw = run(ffmpeg(input, start)?.args([
         "-vf",
         &filter,
         "-frames:v",
@@ -348,7 +353,7 @@ async fn render(
     let mut frames = BTreeMap::new();
     let limit = if detail { MAX_JPEG } else { MAX_TILE_JPEG };
     for (i, (time, _)) in times.into_iter().enumerate() {
-        let file = dir.join(format!("{}.jpg", i + 1));
+        let file = input.dir.join(format!("{}.jpg", i + 1));
         let mut jpeg = vec![];
         fs::File::open(&file)
             .await
@@ -402,11 +407,11 @@ fn candidates(scores: &BTreeMap<i64, f64>, budget: usize, explicit: bool) -> Vec
     selected.into_iter().collect()
 }
 
-async fn sample(dir: &Path, request: &Selection, start: i64, end: i64) -> Result<Samples> {
+async fn sample(input: &Input<'_>, request: &Selection, start: i64, end: i64) -> Result<Samples> {
     if request.at.is_some() {
-        let pts = last_pts(dir, start, end).await?;
+        let pts = last_pts(input, start, end).await?;
         return Ok(Samples {
-            frames: render(dir, (pts - SECOND).max(0), end, &[pts], true).await?,
+            frames: render(input, (pts - SECOND).max(0), end, &[pts], true).await?,
             scores: BTreeMap::new(),
             mode: "frame",
             budget: 1,
@@ -414,7 +419,7 @@ async fn sample(dir: &Path, request: &Selection, start: i64, end: i64) -> Result
     }
     let span = end - start;
     let scores = if span <= MAX_SCAN_SECONDS * SECOND {
-        match timeout(SCAN_TIMEOUT, scan(dir, start, end, false)).await {
+        match timeout(SCAN_TIMEOUT, scan(input, start, end, false)).await {
             Ok(result) => result?,
             Err(_) => None,
         }
@@ -434,18 +439,18 @@ async fn sample(dir: &Path, request: &Selection, start: i64, end: i64) -> Result
     let (frames, mode) = if let Some(map) = &scores {
         ensure!(!map.is_empty(), NO_FRAME);
         let wanted = candidates(map, budget, explicit);
-        (render(dir, start, end, &wanted, false).await?, "adaptive")
+        (render(input, start, end, &wanted, false).await?, "adaptive")
     } else {
-        let last = last_pts(dir, start, end).await?;
+        let last = last_pts(input, start, end).await?;
         let count = if explicit { budget } else { 2 * budget };
         let mut frames = BTreeMap::new();
         if last > start {
             for i in 0..count - 1 {
                 let t = start + (last - start) * i as i64 / (count - 1) as i64;
-                frames.extend(render(dir, t, end, &[], false).await?);
+                frames.extend(render(input, t, end, &[], false).await?);
             }
         }
-        frames.extend(render(dir, start.max(last - SECOND), end, &[last], false).await?);
+        frames.extend(render(input, start.max(last - SECOND), end, &[last], false).await?);
         (frames, "sparse")
     };
     ensure!(!frames.is_empty(), NO_FRAME);
@@ -469,9 +474,10 @@ pub async fn video(bytes: &[u8], args: &Value) -> Result<Output> {
     let tmp = builder.prefix("tdotme-").tempdir().context(FAILED)?;
     let dir = tmp.path();
     fs::write(dir.join(SOURCE), bytes).await.context(FAILED)?;
-    let (duration, has_audio) = probe(dir).await?;
+    let input = probe(dir).await?;
+    let (duration, has_audio) = (input.duration, input.has_audio);
     let (start, end) = request.bounds(duration)?;
-    let samples = timeout(SAMPLE_TIMEOUT, sample(dir, &request, start, end))
+    let samples = timeout(SAMPLE_TIMEOUT, sample(&input, &request, start, end))
         .await
         .context(TIMED_OUT)??;
     drop(tmp);

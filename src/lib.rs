@@ -8,6 +8,7 @@ mod batch;
 mod catalog;
 mod compose;
 mod config;
+mod decoder;
 mod dialogs;
 pub mod events;
 mod history;
@@ -16,6 +17,7 @@ pub mod mirror;
 mod preview;
 mod rate;
 mod record;
+mod runtime;
 pub mod session;
 mod speech;
 mod sync;
@@ -26,24 +28,39 @@ mod watch;
 
 use anyhow::{Context, Result, bail, ensure};
 pub use config::Config;
-use futures::{StreamExt, future::BoxFuture, stream};
 use grammers_client::{Client, InvocationError};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
+use tokio::{sync::Semaphore, task::JoinSet};
 
 #[derive(Clone)]
 pub struct Account {
     pub label: String,
     pub client: Client,
     pub user_id: i64,
+    pub(crate) session: Arc<grammers_session::storages::ErasedSession>,
 }
 
+#[cfg(test)]
+impl Account {
+    fn offline(label: &str, user_id: i64) -> Self {
+        // Drop the pool runner so tests cannot initiate network requests.
+        let pool = grammers_client::SenderPool::new(
+            Arc::new(grammers_session::storages::MemorySession::default()),
+            1,
+        );
+        Self {
+            label: label.to_owned(),
+            user_id,
+            session: pool.handle.session.clone(),
+            client: Client::new(pool.handle),
+        }
+    }
+}
 pub struct Output {
     pub data: Value,
     pub meta: Value,
@@ -97,12 +114,16 @@ pub struct App {
     pub config: Arc<Config>,
     pub mirror: mirror::Mirror,
     pub events: events::Events,
-    pub accounts: Arc<BTreeMap<String, Account>>,
+    accounts: Arc<runtime::Pool>,
     pub http: reqwest::Client,
     pub decoder: Arc<Semaphore>,
-    errors: Arc<BTreeMap<String, String>>,
+    video: Arc<media::VideoCache>,
+    uploads: Arc<compose::Uploads>,
+    dialog_cursors: Arc<dialogs::Cursors>,
+    pub(crate) stop: tokio_util::sync::CancellationToken,
+    inbox: Arc<tokio::sync::watch::Sender<u64>>,
     limits: Arc<rate::Limits>,
-    tasks: Arc<Mutex<JoinSet<()>>>,
+    tasks: Option<Arc<Mutex<JoinSet<()>>>>,
     versions: Arc<updates::Versions>,
     pages: Arc<Mutex<BTreeMap<String, Page>>>,
 }
@@ -114,116 +135,6 @@ struct Page {
 }
 
 impl App {
-    pub async fn start(mut cfg: Config, offline: bool) -> Result<Self> {
-        let mut dir = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            dir.mode(0o700);
-        }
-        dir.recursive(true).create(&cfg.data_dir)?;
-        ensure!(
-            !cfg.data_dir.is_symlink(),
-            "data directory must not be a symlink"
-        );
-        if cfg.get("TG_AUDIT_LOG_PATH").is_some() {
-            audit::open(&cfg)?;
-        }
-        let mirror = mirror::Mirror::open(&cfg.data_dir)?;
-        let mut accounts = BTreeMap::new();
-        let mut errors = BTreeMap::new();
-        let mut streams = Vec::new();
-        if !offline {
-            let deadline =
-                Duration::from_secs(cfg.number("TELEGRAM_DIRECT_CONNECT_TIMEOUT", 20) as u64);
-            let connections = stream::iter(cfg.labels.iter())
-                .map(|label| async {
-                    let result = timeout(deadline, session::connect(&cfg, label))
-                        .await
-                        .context("connection timed out")
-                        .and_then(|result| result);
-                    (label.clone(), result)
-                })
-                .buffer_unordered(4)
-                .collect::<Vec<_>>()
-                .await;
-            for (label, result) in connections {
-                match result {
-                    Ok((account, updates, user)) => {
-                        let premium = matches!(&user.raw,grammers_client::tl::enums::User::User(me) if me.premium);
-                        mirror.bind(
-                            &label,
-                            account.user_id,
-                            user.username(),
-                            &record::name(&user.full_name()),
-                            premium,
-                        )?;
-                        streams.push((account.clone(), updates));
-                        accounts.insert(label, account);
-                    }
-                    Err(e) => {
-                        errors.insert(label, e.to_string());
-                    }
-                }
-            }
-            if let Some(account) = accounts.values().next() {
-                timeout(deadline, cfg.resolve_rules(account))
-                    .await
-                    .context("allowlist resolution timed out")??;
-            }
-        }
-        let app = Self {
-            config: Arc::new(cfg),
-            accounts: Arc::new(accounts),
-            errors: Arc::new(errors),
-            mirror,
-            events: events::Events::new(),
-            limits: Arc::default(),
-            tasks: Arc::default(),
-            pages: Arc::default(),
-            versions: Arc::default(),
-            decoder: Arc::new(Semaphore::new(1)),
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(90))
-                .build()?,
-        };
-        if !offline {
-            let mut tasks = app.tasks.lock().unwrap();
-            if app.enabled("watch") {
-                tasks.spawn(watch::dispatch(app.clone()));
-            }
-            if app.config.get("TG_MIRROR_AUTO_STT").is_some() {
-                tasks.spawn(speech::worker(app.clone()));
-            }
-            if app.config.get("TG_UPDATE_CHECK") == Some("daily") {
-                tasks.spawn(updates::daily(app.clone()));
-            }
-            for (account, updates) in streams {
-                tasks.spawn(sync::listen(app.clone(), account, updates));
-            }
-            if app.config.flag("TG_MIRROR_SYNC_ENABLED", true) && !app.accounts.is_empty() {
-                tasks.spawn(sync::refresh(app.clone()));
-            }
-        }
-        Ok(app)
-    }
-
-    pub async fn shutdown(&self) {
-        let mut tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
-        tasks.shutdown().await;
-    }
-
-    pub fn account(&self, label: &str) -> Result<&Account> {
-        self.accounts.get(label).with_context(|| {
-            if self.config.labels.iter().any(|s| s == label) {
-                format!("ACCOUNT_OFFLINE: {label} is unavailable. Check health or run tdotme auth.")
-            } else {
-                "UNKNOWN_ACCOUNT: use a label from health".to_string()
-            }
-        })
-    }
-
     pub fn enabled(&self, name: &str) -> bool {
         self.config.tools.contains(name)
     }
@@ -234,18 +145,17 @@ impl App {
 
     async fn health(&self, check: bool) -> Output {
         let cfg = &self.config;
-        let accounts:Vec<_>=cfg.labels.iter().map(|label|json!({
-            "label":label,"ready":self.accounts.contains_key(label),"error":self.errors.get(label)
-        })).collect();
+        let accounts = self.accounts.status(&cfg.labels);
+        let connected = accounts.iter().any(|a| a["ready"] == true);
         Output::new(json!({
             "name":"tdotme","version":env!("CARGO_PKG_VERSION"),"accounts":accounts,
             "default_account":cfg.default_account,"tools":cfg.tools,"prefix":cfg.prefix,
             "restricted":cfg.restricted(),"allow_download":cfg.allow_download,"allow_upload":cfg.allow_upload,
             "boot_id":self.events.boot_id(),"last_seq":self.events.last_seq(),
-            "syncer":{"auto_stt":speech::health()},
-            "video_cache":media::video_cache(),
+            "syncer":{"auto_stt":speech::health(&self.events)},
+            "video_cache":self.video.stats(),
             "rate_limits":self.limits.snapshot(),"updates":self.versions.status(self,check).await,
-            "sync_enabled":cfg.flag("TG_MIRROR_SYNC_ENABLED",true) && !self.accounts.is_empty(),
+            "sync_enabled":cfg.flag("TG_MIRROR_SYNC_ENABLED",true) && connected,
             "retention_days":cfg.number("TG_MIRROR_RETENTION_DAYS",90)
         }))
     }
@@ -261,31 +171,18 @@ impl App {
         Ok(value.to_string())
     }
 
-    pub fn call<'a>(&'a self, tool: &'a str, args: Value) -> BoxFuture<'a, Result<Output>> {
-        Box::pin(async move {
-            ensure!(self.enabled(tool), "TOOL_DISABLED: tool is not exposed");
-            catalog::validate(tool, &args)?;
-            let timer = Instant::now();
-            let seconds = self.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as u64;
-            let delivery = matches!(tool, "forward" | "send")
-                || (tool == "message_action" && args["action"] == "forward");
-            let mut result = timeout(
-                Duration::from_secs(seconds),
-                self.audited(self.dispatch(tool, args)),
-            )
-            .await
-            .with_context(|| {
-                if delivery {
-                    "SEND_UNCONFIRMED: delivery timed out, check Telegram before retrying"
-                } else if catalog::WRITE.contains(&tool) {
-                    "TIMEOUT: operation may have completed, inspect current state before retrying"
-                } else {
-                    "TIMEOUT: request deadline exceeded"
-                }
-            })??;
-            result.meta["elapsed_ms"] = json!(timer.elapsed().as_millis());
-            Ok(result)
-        })
+    pub async fn call(&self, tool: &str, args: Value) -> Result<Output> {
+        ensure!(self.enabled(tool), "TOOL_DISABLED: tool is not exposed");
+        catalog::validate(tool, &args)?;
+        let timer = Instant::now();
+        let seconds = self.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as u64;
+        // Batch steps re-enter this boundary. Box the dispatcher before
+        // wrapping it so the largest handler doesn't grow every stack frame.
+        let request = Box::pin(self.dispatch(tool, args));
+        let mut result =
+            audit::with_deadline(Duration::from_secs(seconds), self.audited(request)).await?;
+        result.meta["elapsed_ms"] = json!(timer.elapsed().as_millis());
+        Ok(result)
     }
 
     async fn dispatch(&self, tool: &str, args: Value) -> Result<Output> {
@@ -303,19 +200,46 @@ impl App {
                 let label = args["account"]
                     .as_str()
                     .unwrap_or(&self.config.default_account);
-                if label == "all" {
-                    return self.all(tool, &args).await;
+                let request = async {
+                    if tool == "messages"
+                        && (!args["chats"].is_null() || !args["after_map"].is_null())
+                    {
+                        ensure!(
+                            label != "all",
+                            "INVALID_ARGUMENT: choose an account for each chat in a multi-chat read"
+                        );
+                        return history::multi(self, label, &args).await;
+                    }
+                    if label == "all" {
+                        self.all(tool, &args).await
+                    } else {
+                        self.one(tool, &args, label, 0).await
+                    }
+                };
+                if tool == "messages" {
+                    speech::read_scope(request).await
+                } else {
+                    request.await
                 }
-                self.one(tool, &args, label).await
             }
         }
     }
 
-    async fn one(&self, tool: &str, args: &Value, label: &str) -> Result<Output> {
-        let ac = self.account(label)?;
+    async fn one(&self, tool: &str, args: &Value, label: &str, replayed: usize) -> Result<Output> {
+        if tool == "people" && args["action"] == "aliases" {
+            ensure!(
+                self.config.labels.iter().any(|l| l == label),
+                "UNKNOWN_ACCOUNT: use a label from health"
+            );
+            let mut result = dialogs::aliases(self, label, args)?;
+            result.meta["account"] = json!(label);
+            return Ok(result);
+        }
+        let account = self.account(label)?;
+        let ac = &account;
         let category = match tool {
-            "chats" | "people" => Some("dialogs"),
-            "messages" => Some("history"),
+            "chats" if args["chat"].is_null() => Some("dialogs"),
+            "people" => Some("default"),
             "media" => Some("media"),
             "search"
                 if matches!(
@@ -332,10 +256,10 @@ impl App {
             self.charge(label, category, args["chat"].as_i64())?;
         }
         let result = match tool {
-            "chats" => dialogs::chats(self, ac, args).await,
+            "chats" => dialogs::chats(self, ac, args, replayed).await,
             "people" => dialogs::people(self, ac, args).await,
-            "search" => dialogs::search(self, ac, args).await,
-            "messages" => speech::read_scope(history::run(self, ac, args)).await,
+            "search" => dialogs::search(self, ac, args, replayed).await,
+            "messages" => history::run(self, ac, args).await,
             "media" => media::run(self, ac, args).await,
             "draft" => compose::draft(self, ac, args).await,
             "send" => compose::send(self, ac, args).await,
@@ -345,7 +269,7 @@ impl App {
             _ => bail!("TOOL_DISABLED: unknown tool"),
         };
         if let Err(e) = &result {
-            self.limits.observe(label, e);
+            self.rpc_error(ac, e);
         }
         let mut output = result?;
         output.meta["account"] = json!(label);

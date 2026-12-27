@@ -29,6 +29,7 @@ struct Policy {
     hosts: Vec<String>,
     origins: Vec<String>,
     token_digest: [u8; 32],
+    stop: CancellationToken,
 }
 
 fn patterns(raw: &str) -> Vec<String> {
@@ -42,6 +43,10 @@ fn patterns(raw: &str) -> Vec<String> {
 fn allowed(value: &str, patterns: &[String]) -> bool {
     patterns.iter().any(|pattern| {
         if let Some(base) = pattern.strip_suffix(":*") {
+            // HTTP clients omit a scheme's default port in Host and Origin.
+            if value.eq_ignore_ascii_case(base) {
+                return true;
+            }
             let Some((host, port)) = value.rsplit_once(':') else {
                 return false;
             };
@@ -61,11 +66,12 @@ fn single(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
 }
 
 impl Policy {
-    fn new(cfg: &Config) -> Result<Self> {
+    fn new(cfg: &Config, stop: CancellationToken) -> Result<Self> {
         Ok(Self {
             hosts: patterns(cfg.get("MCP_ALLOWED_HOSTS").unwrap_or(HOSTS)),
             origins: patterns(cfg.get("MCP_ALLOWED_ORIGINS").unwrap_or(ORIGINS)),
             token_digest: Sha256::digest(token(cfg)?).into(),
+            stop,
         })
     }
 
@@ -150,7 +156,13 @@ async fn guard(State(policy): State<Arc<Policy>>, mut req: Request, next: Next) 
     } else {
         // rmcp makes the HTTP request parts available to handlers.
         req.headers_mut().remove(header::AUTHORIZATION);
-        next.run(req).await
+        // rmcp's own cancellation takes effect after the body is read.
+        // A partially uploaded POST should not keep graceful shutdown open.
+        policy
+            .stop
+            .run_until_cancelled(next.run(req))
+            .await
+            .unwrap_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())
     };
     let headers = response.headers_mut();
     headers.append(header::VARY, HeaderValue::from_static("Origin"));
@@ -165,7 +177,7 @@ async fn guard(State(policy): State<Arc<Policy>>, mut req: Request, next: Next) 
 }
 
 pub(super) fn router(server: Arc<Server>, stop: CancellationToken) -> Result<Router> {
-    let policy = Arc::new(Policy::new(&server.app.config)?);
+    let policy = Arc::new(Policy::new(&server.app.config, stop.clone())?);
     // The guard covers preflight too and validates numeric port wildcards before rmcp.
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)

@@ -89,6 +89,10 @@ fn word_handles_runs_tables_and_rejects_bad_parts() -> Result<()> {
         r#"<w:document xmlns:w="urn:word"><w:p><w:r><w:t>Добрый </w:t></w:r><w:r><w:t>день &amp; &#65;</w:t></w:r></w:p><w:tr><w:tc><w:p><w:t>A</w:t></w:p></w:tc><w:tc><w:t>B</w:t></w:tc></w:tr></w:document>"#,
     )?;
     assert_eq!(good["text"], "Добрый день & A\nA\tB");
+    let private = word(
+        r#"<p><r><rPr><vanish/></rPr><t>hidden</t></r><moveFrom><r><t>moved</t></r></moveFrom><r><rPr><vanish val="false"/></rPr><t>visible</t></r></p>"#,
+    )?;
+    assert_eq!(private["text"], "visible");
     for bad in [
         "<!DOCTYPE p [<!ENTITY x SYSTEM 'file:///nonexistent'>]><p><t>&x;</t></p>",
         "<p><t>&unknown;</t></p>",
@@ -137,7 +141,10 @@ fn spreadsheet_reads_visible_local_cells_without_evaluating_formulas() -> Result
         ),
         (
             "xl/worksheets/report.xml",
-            r#"<sheet><row><c r="A1" t="s"><v>0</v></c><c r="C1" t="inlineStr"><is><t>Label</t></is></c></row><row><c r="A2"><f>WEB()</f><v>42</v></c><c r="C2" t="b"><v>1</v></c></row></sheet>"#,
+            r#"<sheet><cols><col min="2" max="2" hidden="1"/></cols>
+            <row><c r="A1" t="s"><v>0</v></c><c r="B1"><v>private</v></c><c r="C1" t="inlineStr"><is><t>Label</t></is></c></row>
+            <row><c r="A2"><f>WEB()</f><v>42</v></c><c><v>hidden</v></c><c r="C2" t="b"><v>1</v></c></row>
+            <row hidden="true"><c r="A3"><v>secret</v></c></row></sheet>"#,
         ),
         ("xl/worksheets/other.xml", "invalid part must not be read"),
     ]);
@@ -149,7 +156,7 @@ fn spreadsheet_reads_visible_local_cells_without_evaluating_formulas() -> Result
 
 #[test]
 fn extracts_pdf_pages() -> Result<()> {
-    use pdf_extract::{Document, Stream, dictionary};
+    use lopdf::{Document, Stream, dictionary};
     let mut doc = Document::with_version("1.5");
     let pages = doc.new_object_id();
     let font =
@@ -158,13 +165,17 @@ fn extracts_pdf_pages() -> Result<()> {
         dictionary! {},
         b"BT /F1 14 Tf 50 450 Td (Preview) Tj ET".to_vec(),
     ));
-    let page = doc.add_object(
-        dictionary! {"Type"=>"Page","Parent"=>pages,"Contents"=>content,
-        "Resources"=>dictionary!{"Font"=>dictionary!{"F1"=>font}}},
+    let branch = doc.new_object_id();
+    let page = doc.add_object(dictionary! {"Type"=>"Page","Parent"=>branch,"Contents"=>content});
+    doc.objects.insert(
+        branch,
+        dictionary! {"Type"=>"Pages","Parent"=>pages,"Kids"=>vec![page.into()],"Count"=>1,
+        "Resources"=>dictionary!{"Font"=>dictionary!{"F1"=>font}}}
+        .into(),
     );
     doc.objects.insert(
         pages,
-        dictionary! {"Type"=>"Pages","Kids"=>vec![page.into()],"Count"=>1,
+        dictionary! {"Type"=>"Pages","Kids"=>vec![branch.into()],"Count"=>1,
         "MediaBox"=>vec![0.into(),0.into(),600.into(),800.into()]}
         .into(),
     );
@@ -179,31 +190,83 @@ fn extracts_pdf_pages() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn pdf_budget_includes_repeated_contents_pages_and_font_maps() -> Result<()> {
+    use lopdf::{Document, Stream, dictionary};
+    let mut doc = Document::with_version("1.5");
+    let pages = doc.new_object_id();
+    let font =
+        doc.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Courier"});
+    const SIZE: usize = 64 * 1024;
+    let mut repeated = Stream::new(dictionary! {}, vec![b' '; SIZE]);
+    repeated.compress()?;
+    assert!(repeated.is_compressed());
+    let repeated = doc.add_object(repeated);
+    let page = doc.add_object(
+        dictionary! {"Type"=>"Page","Parent"=>pages,"Contents"=>repeated,
+        "Resources"=>dictionary!{"Font"=>dictionary!{"F1"=>font}}},
+    );
+    doc.objects.insert(
+        pages,
+        dictionary! {"Type"=>"Pages","Kids"=>vec![page.into()],"Count"=>1}.into(),
+    );
+    let root = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+    doc.trailer.set("Root", root);
+    let mut bytes = vec![];
+    doc.save_to(&mut bytes)?;
+    assert!(pdf_with_limit(&bytes, SIZE / 2).is_err());
+    assert!(pdf_with_limit(&bytes, SIZE + 1).is_ok());
+
+    doc.get_dictionary_mut(page)?
+        .set("Contents", vec![repeated.into(); 2]);
+    bytes.clear();
+    doc.save_to(&mut bytes)?;
+    assert!(pdf_with_limit(&bytes, SIZE + 1).is_err());
+
+    doc.get_dictionary_mut(page)?.set("Contents", repeated);
+    let second = doc.add_object(dictionary! {"Type"=>"Page","Parent"=>pages,"Contents"=>repeated});
+    doc.get_dictionary_mut(pages)?
+        .set("Kids", vec![page.into(), second.into()]);
+    doc.get_dictionary_mut(pages)?.set("Count", 2);
+    bytes.clear();
+    doc.save_to(&mut bytes)?;
+    assert!(pdf_with_limit(&bytes, SIZE + 1).is_err());
+    assert!(pdf_with_limit(&bytes, 2 * (SIZE + 1)).is_ok());
+
+    doc.get_dictionary_mut(font)?.set("ToUnicode", repeated);
+    bytes.clear();
+    doc.save_to(&mut bytes)?;
+    assert!(pdf_with_limit(&bytes, 2 * (SIZE + 1)).is_err());
+    Ok(())
+}
+
 fn installed() -> bool {
-    ["ffmpeg", "ffprobe"].iter().all(|bin| {
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|dir| {
-            dir.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX))
-                .is_file()
-        })
-    })
+    ["ffmpeg", "ffprobe"]
+        .iter()
+        .all(|bin| crate::decoder::command(bin).is_ok())
+}
+
+async fn generate(name: &str, args: &[&str]) -> Result<Vec<u8>> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join(name);
+    let mut cmd = crate::decoder::command("ffmpeg")?;
+    cmd.args(["-v", "error", "-nostdin", "-filter_threads", "1"])
+        .args(args)
+        .args(["-threads", "1"]);
+    let status =
+        tokio::time::timeout(std::time::Duration::from_secs(15), cmd.arg(&file).status()).await??;
+    ensure!(status.success(), "Could not generate test media.");
+    Ok(std::fs::read(file)?)
 }
 
 async fn clip(input: &str, filter: &str, offset: bool, gif: bool) -> Result<Vec<u8>> {
-    let dir = tempfile::tempdir()?;
-    let file = dir
-        .path()
-        .join(if gif { "sample.gif" } else { "sample.mp4" });
-    let mut cmd = tokio::process::Command::new("ffmpeg");
-    cmd.env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .kill_on_drop(true)
-        .args(["-v", "error", "-nostdin", "-filter_threads", "1"]);
+    let mut args = Vec::new();
     if offset {
-        cmd.args(["-itsoffset", "0.5"]);
+        args.extend(["-itsoffset", "0.5"]);
     }
-    cmd.args(["-f", "lavfi", "-i", input]);
+    args.extend(["-f", "lavfi", "-i", input]);
     if offset {
-        cmd.args([
+        args.extend([
             "-f",
             "lavfi",
             "-i",
@@ -212,14 +275,11 @@ async fn clip(input: &str, filter: &str, offset: bool, gif: bool) -> Result<Vec<
             "aac",
         ]);
     }
-    cmd.args(["-vf", filter, "-fps_mode", "vfr", "-threads", "1"]);
+    args.extend(["-vf", filter, "-fps_mode", "vfr"]);
     if !gif {
-        cmd.args(["-c:v", "mpeg4", "-g", "8"]);
+        args.extend(["-c:v", "mpeg4", "-g", "8"]);
     }
-    let status =
-        tokio::time::timeout(std::time::Duration::from_secs(15), cmd.arg(&file).status()).await??;
-    ensure!(status.success(), "Could not generate test media.");
-    Ok(std::fs::read(file)?)
+    generate(if gif { "sample.gif" } else { "sample.mp4" }, &args).await
 }
 
 #[tokio::test]
@@ -344,6 +404,63 @@ async fn offsets_sparse_seeks_still_size_and_animation() -> Result<()> {
     let animation = video(&gif, &json!({})).await?;
     assert_eq!(animation.data["selection"], "adaptive");
     assert!(animation.data["frames"].as_u64().unwrap() >= 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unindexed_transport_windows_and_audio_cover_art() -> Result<()> {
+    if !installed() {
+        return Ok(());
+    }
+    let transport = generate(
+        "sample.ts",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x90:r=30:d=4",
+            "-c:v",
+            "mpeg2video",
+            "-g",
+            "15",
+        ],
+    )
+    .await?;
+    let window = video(
+        &transport,
+        &json!({"frames":2, "start_sec":2.8, "end_sec":2.95}),
+    )
+    .await?;
+    assert_eq!(window.data["frame_manifest"][0]["time_sec"], 2.8);
+    assert_eq!(window.data["frame_manifest"][1]["time_sec"], 2.933333);
+    let album = generate(
+        "album.mp4",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:s=64x64:r=1:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=8000:cl=mono:d=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "mjpeg",
+            "-frames:v",
+            "1",
+            "-disposition:v:0",
+            "attached_pic",
+            "-c:a",
+            "aac",
+        ],
+    )
+    .await?;
+    let err = video(&album, &json!({})).await.err().unwrap();
+    assert!(err.to_string().starts_with("VIDEO_UNSUPPORTED"));
     Ok(())
 }
 

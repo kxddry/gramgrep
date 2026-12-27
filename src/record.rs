@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 mod entities;
 mod media;
-pub(crate) use entities::reactions;
+pub(crate) use entities::{reaction, reactions};
 
 pub(crate) fn iso(seconds: i32) -> String {
     DateTime::from_timestamp(i64::from(seconds), 0)
@@ -61,7 +61,28 @@ fn channel_id(id: i64) -> Option<i64> {
 
 pub fn peer(p: &Peer) -> Value {
     let id = p.id().bot_api_dialog_id();
-    let username = p.username().map(name);
+    // Grammers' username() only reads the legacy single-name field.
+    let aliases = match p {
+        Peer::User(u) => match &u.raw {
+            e::User::User(x) => x.usernames.as_deref(),
+            _ => None,
+        },
+        Peer::Channel(c) => c.raw.usernames.as_deref(),
+        Peer::Group(g) => match &g.raw {
+            e::Chat::Channel(c) => c.usernames.as_deref(),
+            _ => None,
+        },
+        _ => None,
+    };
+    let username = p
+        .username()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            aliases?.iter().find_map(|e::Username::Username(x)| {
+                (x.active && !x.expired && !x.username.is_empty()).then_some(x.username.as_str())
+            })
+        })
+        .map(name);
     let mut title = match p {
         Peer::User(u) => name(&u.full_name()),
         _ => name(p.name().unwrap_or_default()),
@@ -135,10 +156,19 @@ pub fn topic_in(m: &e::Message, forum: bool) -> Option<i32> {
     }
     if let Some(e::MessageReplyHeader::Header(h)) = reply(m) {
         if h.forum_topic {
-            return h.reply_to_top_id.or(h.reply_to_msg_id);
+            // A cross-chat reply's immediate message ID belongs to another
+            // namespace. Only the local top ID can identify this topic.
+            if h.reply_to_top_id.is_none()
+                && h.reply_to_peer_id
+                    .as_ref()
+                    .is_some_and(|p| Some(signed(p)) != chat_id(m))
+            {
+                return None;
+            }
+            return h.reply_to_top_id.or(h.reply_to_msg_id).filter(|id| *id > 0);
         }
         if forum && h.reply_to_top_id.is_some() {
-            return h.reply_to_top_id;
+            return h.reply_to_top_id.filter(|id| *id > 0);
         }
     }
     (forum && !matches!(m, e::Message::Empty(_))).then_some(1)
@@ -243,6 +273,7 @@ fn message_fields(row: &mut Value, m: &t::Message) {
     }
     optional(row, "grouped_id", m.grouped_id);
     optional(row, "sender", m.post_author.as_deref().map(name));
+    optional(row, "post_author", m.post_author.as_deref().map(name));
     if let Some(e::MessageReplies::Replies(r)) = &m.replies
         && r.comments
     {
@@ -296,14 +327,14 @@ pub(crate) fn contextual(m: &e::Message, chat: Option<&Value>, self_id: Option<i
             )
         }
     };
-    let sender = from.as_ref().map(signed).or({
-        if cid <= 0 {
-            None
-        } else if out {
-            self_id
-        } else {
-            Some(cid)
-        }
+    let sender = from.as_ref().map(signed).or(match m {
+        // A broadcast post without a separate sender is published by the
+        // channel. A signature is display text, never an author's user ID.
+        e::Message::Message(x) if x.post && matches!(x.peer_id, e::Peer::Channel(_)) => Some(cid),
+        e::Message::Service(x) if x.post && matches!(x.peer_id, e::Peer::Channel(_)) => Some(cid),
+        _ if cid > 0 && out => self_id,
+        _ if cid > 0 => Some(cid),
+        _ => None,
     });
     row["sender_id"] = json!(sender);
     row["date"] = json!(iso(date));
@@ -317,6 +348,11 @@ pub(crate) fn contextual(m: &e::Message, chat: Option<&Value>, self_id: Option<i
     }
     match reply(m) {
         Some(e::MessageReplyHeader::Header(h)) => {
+            optional(
+                &mut row,
+                "reply_to_peer_id",
+                h.reply_to_peer_id.as_ref().map(signed),
+            );
             if !h.forum_topic || h.reply_to_top_id.is_some() {
                 row["reply_to"] = json!(h.reply_to_msg_id);
             }
