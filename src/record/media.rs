@@ -72,63 +72,53 @@ fn todo(m: &t::MessageMediaToDo) -> Value {
     json!({"type":"todo","title":rich(&list.title),"items":items,"others_can_append":list.others_can_append,"others_can_complete":list.others_can_complete})
 }
 
-fn document(m: &t::MessageMediaDocument, temporary: bool) -> Value {
+enum DocumentView {
+    History { temporary: bool },
+    Attachment,
+}
+
+fn document_fields(
+    row: &mut Value,
+    m: &t::MessageMediaDocument,
+    doc: &t::Document,
+    view: DocumentView,
+) {
     use e::DocumentAttribute as A;
-    let mut row = json!({"type":"document"});
-    optional(&mut row, "ttl_seconds", m.ttl_seconds);
-    let Some(e::Document::Document(doc)) = &m.document else {
-        return row;
-    };
-    row["mime"] = json!(name(&doc.mime_type));
-    row["size"] = json!(doc.size);
-    if !temporary && m.ttl_seconds.is_none() && doc.id != 0 {
-        row["source_id"] = json!(doc.id);
-    }
-    let mut sticker = false;
+    let mut sticker = None;
     let mut animated = false;
-    let mut video = m.video || m.round;
-    let mut round = m.round;
-    let mut audio = m.voice;
-    let mut voice = m.voice;
+    let mut video: Option<&t::DocumentAttributeVideo> = None;
+    let mut audio: Option<&t::DocumentAttributeAudio> = None;
+    let mut image = None;
+    // A round video can carry a separate audio track in either attribute order.
     for attr in &doc.attributes {
         match attr {
             A::Filename(f) => row["filename"] = json!(name(&f.file_name)),
-            A::Sticker(s) => {
-                sticker = true;
-                row["emoji"] = json!(text(&s.alt));
-            }
+            A::Sticker(s) => sticker = Some(s),
             A::Animated => animated = true,
-            A::Video(v) => {
-                video = true;
-                round |= v.round_message;
-                row["duration"] = json!((v.duration * 100.).round() / 100.);
-                row["width"] = json!(v.w);
-                row["height"] = json!(v.h);
-            }
-            A::Audio(a) => {
-                audio = true;
-                voice |= a.voice;
-                row["duration"] = json!(a.duration);
-            }
-            A::ImageSize(i) => {
-                row["width"] = json!(i.w);
-                row["height"] = json!(i.h);
-            }
+            A::Video(v) if video.is_none() || v.round_message => video = Some(v),
+            A::Audio(a) if audio.is_none() || a.voice => audio = Some(a),
+            A::ImageSize(i) => image = Some((i.w, i.h)),
             _ => {}
         }
     }
-    let mime = doc.mime_type.to_ascii_lowercase();
-    let kind = if sticker {
+    let mime = doc
+        .mime_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let kind = if sticker.is_some() {
         "sticker"
     } else if animated {
         "animation"
-    } else if round {
+    } else if m.round || video.is_some_and(|v| v.round_message) {
         "video_note"
-    } else if video {
+    } else if m.video || video.is_some() {
         "video"
-    } else if voice {
+    } else if m.voice || audio.is_some_and(|a| a.voice) {
         "voice"
-    } else if audio {
+    } else if audio.is_some() {
         "audio"
     } else if mime == "image/gif" {
         "animation"
@@ -140,6 +130,51 @@ fn document(m: &t::MessageMediaDocument, temporary: bool) -> Value {
         "document"
     };
     row["type"] = json!(kind);
+    if let Some((w, h)) = video.map(|v| (v.w, v.h)).or(image) {
+        row["width"] = json!(w);
+        row["height"] = json!(h);
+    }
+    if let Some(v) = video {
+        row["duration"] = json!(v.duration);
+    } else if let Some(a) = audio {
+        row["duration"] = match view {
+            DocumentView::History { .. } => json!(a.duration),
+            DocumentView::Attachment => json!(f64::from(a.duration)),
+        };
+    }
+    let temporary = match view {
+        DocumentView::History { temporary } => {
+            row["mime"] = json!(name(&doc.mime_type));
+            row["size"] = json!(doc.size);
+            optional(row, "emoji", sticker.map(|s| text(&s.alt)));
+            temporary
+        }
+        DocumentView::Attachment => {
+            let mime = if mime.is_empty() {
+                "application/octet-stream"
+            } else {
+                &mime
+            };
+            row["mime_type"] = json!(name(mime));
+            optional(row, "ttl_seconds", m.ttl_seconds);
+            !row["ttl_period"].is_null()
+        }
+    };
+    if !temporary && m.ttl_seconds.is_none() && doc.id != 0 {
+        row["source_id"] = json!(doc.id);
+    }
+}
+
+pub(crate) fn attachment_fields(row: &mut Value, m: &t::MessageMediaDocument, doc: &t::Document) {
+    document_fields(row, m, doc, DocumentView::Attachment);
+}
+
+fn document(m: &t::MessageMediaDocument, temporary: bool) -> Value {
+    let mut row = json!({"type":"document"});
+    optional(&mut row, "ttl_seconds", m.ttl_seconds);
+    if let Some(e::Document::Document(doc)) = &m.document {
+        document_fields(&mut row, m, doc, DocumentView::History { temporary });
+    }
     row
 }
 

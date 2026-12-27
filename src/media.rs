@@ -169,62 +169,7 @@ impl Source {
                 bail!("{NO_MEDIA}")
             };
             ensure!(usize::try_from(raw.size).is_ok(), NO_MEDIA);
-            let mime = raw
-                .mime_type
-                .split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            let mime = if mime.is_empty() {
-                "application/octet-stream"
-            } else {
-                &mime
-            };
-            let mut kind = if matches!(media, Attachment::Sticker(_)) {
-                "sticker"
-            } else if d.is_animated() {
-                "animation"
-            } else if d.raw.round {
-                "video_note"
-            } else if d.raw.video || mime.starts_with("video/") {
-                "video"
-            } else if d.raw.voice {
-                "voice"
-            } else if mime.starts_with("audio/") {
-                "audio"
-            } else {
-                "document"
-            };
-            for attr in &raw.attributes {
-                match attr {
-                    tl::enums::DocumentAttribute::Audio(a) => {
-                        kind = if a.voice { "voice" } else { "audio" }
-                    }
-                    tl::enums::DocumentAttribute::Video(v) if v.round_message => {
-                        kind = "video_note"
-                    }
-                    tl::enums::DocumentAttribute::Video(_) if kind == "document" => kind = "video",
-                    _ => (),
-                }
-            }
-            info["type"] = json!(kind);
-            if let Some(ttl) = d.raw.ttl_seconds {
-                info["ttl_seconds"] = json!(ttl);
-            } else if info["ttl_period"].is_null() && raw.id != 0 {
-                info["source_id"] = json!(raw.id);
-            }
-            info["mime_type"] = json!(crate::record::name(mime));
-            if let Some(name) = d.name() {
-                info["filename"] = json!(crate::record::name(name))
-            }
-            if let Some(duration) = d.duration() {
-                info["duration"] = json!(duration)
-            }
-            if let Some((w, h)) = d.resolution() {
-                info["width"] = json!(w);
-                info["height"] = json!(h)
-            }
+            crate::record::attachment_fields(&mut info, &d.raw, raw);
         } else if let Attachment::Photo(p) = &media {
             ensure!(
                 matches!(p.raw.photo, Some(tl::enums::Photo::Photo(_))),

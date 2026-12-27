@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 mod entities;
 mod media;
 pub(crate) use entities::{reaction, reactions};
+pub(crate) use media::attachment_fields;
 
 pub(crate) fn iso(seconds: i32) -> String {
     DateTime::from_timestamp(i64::from(seconds), 0)

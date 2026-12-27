@@ -241,7 +241,7 @@ async fn inline_bytes_respect_declared_size_and_preview_cap() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn recording(ttl_seconds: Option<i32>, info: Value, video: bool) -> Result<Source> {
+fn recording_media(ttl_seconds: Option<i32>, video: bool) -> tl::types::MessageMediaDocument {
     use tl::types as t;
     let doc = t::Document {
         id: 55,
@@ -261,7 +261,7 @@ pub(super) fn recording(ttl_seconds: Option<i32>, info: Value, video: bool) -> R
         dc_id: 2,
         attributes: vec![],
     };
-    let media = t::MessageMediaDocument {
+    t::MessageMediaDocument {
         nopremium: false,
         spoiler: false,
         video,
@@ -272,7 +272,11 @@ pub(super) fn recording(ttl_seconds: Option<i32>, info: Value, video: bool) -> R
         video_cover: None,
         video_timestamp: None,
         ttl_seconds,
-    };
+    }
+}
+
+pub(super) fn recording(ttl_seconds: Option<i32>, info: Value, video: bool) -> Result<Source> {
+    let media = recording_media(ttl_seconds, video);
     Source::new(
         10,
         42,
@@ -280,6 +284,87 @@ pub(super) fn recording(ttl_seconds: Option<i32>, info: Value, video: bool) -> R
         "",
         info,
     )
+}
+
+#[test]
+fn video_metadata_agrees_with_history_in_both_attribute_orders() -> Result<()> {
+    use tl::types as t;
+    for (round_message, kind) in [(true, "video_note"), (false, "video")] {
+        let video = t::DocumentAttributeVideo {
+            round_message,
+            nosound: false,
+            supports_streaming: true,
+            duration: 7.123456,
+            w: 384,
+            h: 384,
+            preload_prefix_size: None,
+            video_start_ts: None,
+            video_codec: None,
+        };
+        let audio = t::DocumentAttributeAudio {
+            voice: false,
+            duration: 7,
+            title: None,
+            performer: None,
+            waveform: None,
+        };
+        for attrs in [
+            vec![video.clone().into(), audio.clone().into()],
+            vec![audio.into(), video.into()],
+        ] {
+            for (seconds, period) in [(None, None), (Some(15), None), (None, Some(60))] {
+                let mut media = recording_media(seconds, true);
+                media.video = false;
+                let Some(tl::enums::Document::Document(doc)) = &mut media.document else {
+                    unreachable!()
+                };
+                doc.mime_type = " Video/MP4; codecs=avc1 ".into();
+                doc.attributes = attrs.clone();
+                doc.attributes.push(
+                    t::DocumentAttributeFilename {
+                        file_name: " clip\u{202e}\n1.mp4 ".into(),
+                    }
+                    .into(),
+                );
+                let mut msg = crate::record::tests::fixture(t::PeerUser { user_id: 10 }.into(), 42);
+                msg.ttl_period = period;
+                msg.media = Some(media.clone().into());
+                let history = &crate::record::raw(&msg.into())["media"];
+                let mut info = json!({});
+                if let Some(ttl) = period {
+                    info["ttl_period"] = json!(ttl);
+                }
+                let source = Source::new(
+                    10,
+                    42,
+                    Attachment::from_raw(media.into()).unwrap(),
+                    "",
+                    info,
+                )?;
+                let temporary = seconds.is_some() || period.is_some();
+                assert_eq!(source.temporary(), temporary);
+                for row in [&source.info, history] {
+                    assert_eq!(row["type"], kind);
+                    assert_eq!(row["duration"], 7.123456);
+                    assert_eq!(row["width"], 384);
+                    assert_eq!(row["height"], 384);
+                    assert_eq!(row["filename"], "clip 1.mp4");
+                    assert_eq!(row["ttl_seconds"], json!(seconds));
+                    assert_eq!(row.get("source_id"), (!temporary).then_some(&json!(55)));
+                }
+                assert_eq!(source.info["mime_type"], "video/mp4");
+                assert_eq!(history["kind"], kind);
+                assert_eq!(history["mime"], "Video/MP4; codecs=avc1");
+                assert_eq!(history["mime_type"], history["mime"]);
+                assert_eq!(history["file_size"], source.info["size"]);
+                assert_eq!(history["size"], source.info["size"]);
+                for key in ["kind", "mime", "file_size"] {
+                    assert!(source.info.get(key).is_none());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
