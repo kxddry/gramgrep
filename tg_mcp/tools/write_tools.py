@@ -25,6 +25,7 @@ from tg_mcp.tools.serializers import (
     entity_id,
     entity_title,
     entity_username,
+    message_peer_id,
     parse_reactions,
     resolve_chat_peer,
     safe_mirror_call,
@@ -33,6 +34,8 @@ from tg_mcp.tools.serializers import (
     unwrap_error,
     utc_iso,
 )
+from tg_mcp.tools.upload_media import check_video_reply, is_video, needs_staging, stage_files
+from tg_mcp.uploads import Progress, file_identity
 
 
 def _normalize_parse_mode(parse_mode: str | None) -> str | None:
@@ -365,6 +368,45 @@ def sent_ids(response: Any, random_ids: list[int]) -> list[int]:
     return [found[i] for i in random_ids if i in found]
 
 
+def unconfirmed_send() -> TgMcpError:
+    return TgMcpError(
+        "SEND_UNCONFIRMED",
+        "The send may already have reached Telegram. Check the target chat or scheduled messages before retrying.",
+        detail={"delivery": "unknown"},
+    )
+
+
+def _file_receipt(
+    result: Any,
+    sent: Any,
+    ids: list[int],
+    cid: int,
+    videos: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if not videos:
+        return {}
+    # A successful UploadMedia only verifies staging. Check the final replies by
+    # peer and message ID, independently of update order.
+    messages = {
+        msg.id: msg
+        for update in getattr(result, "updates", [])
+        if (msg := getattr(update, "message", None)) is not None
+        and getattr(msg, "id", None) in ids
+        and message_peer_id(msg) == cid
+    }
+    if not hasattr(result, "updates") and getattr(sent, "id", None) in ids:
+        messages[sent.id] = sent
+    extra: dict[str, Any] = {"videos": videos}
+    for video in videos:
+        video["verified"] = None
+        index = video["index"] - 1
+        if index < len(ids):
+            check_video_reply(video, messages.get(ids[index]))
+        if video["verified"] is False:
+            extra["warning"] = "Message sent, but Telegram returned different video metadata. Do not resend."
+    return extra
+
+
 async def _send_files(
     ctx: AppContext,
     client: Any,
@@ -372,13 +414,19 @@ async def _send_files(
     entity: Any,
     files: list[BinaryIO],
     *,
+    cid: int,
+    stack: ExitStack,
+    timer: CallTimer,
+    upload_id: str | None,
+    file_mode: str,
+    scope: tuple[Any, ...],
     caption: str,
     parse_mode: str | None,
     reply: types.InputReplyToMessage | None,
     silent: bool,
     schedule: datetime | None,
     voice_note: bool = False,
-) -> tuple[Any, list[int]]:
+) -> tuple[Any, list[int], dict[str, Any]]:
     voice_attrs: list[Any] | None = None
     if voice_note and len(files) == 1:
         async with ctx.decode_lock:
@@ -388,7 +436,13 @@ async def _send_files(
             waveform = tl_utils.encode_waveform(levels) if levels else None
             voice_attrs = [types.DocumentAttributeAudio(duration=duration, voice=True, waveform=waveform)]
 
-    if len(files) == 1 and not (
+    staged = (
+        upload_id is not None
+        or file_mode != "auto"
+        or len(files) > 1
+        or (not voice_note and needs_staging(files[0]))
+    )
+    if not staged and not (
         reply and (reply.quote_text or reply.top_msg_id and reply.top_msg_id != reply.reply_to_msg_id)
     ):
         send_kwargs: dict[str, Any] = {
@@ -407,10 +461,26 @@ async def _send_files(
             files[0],
             **send_kwargs,
         )
-        return sent, [sent.id]
+        return sent, [sent.id] if getattr(sent, "id", None) else [], {}
     peer = await input_peer(client, entity)
     parsed, entities = await _parse_text_for_tl(client, caption, parse_mode)
-    if len(files) == 1:
+    videos: list[dict[str, Any]] = []
+    if staged:
+
+        async def stage(progress: Progress) -> tuple[list[Any], list[dict[str, Any]]]:
+            return await stage_files(ctx, client, label, peer, cid, files, file_mode, progress)
+
+        result = await ctx.uploads.prepare(
+            upload_id,
+            (*scope, tuple(file_identity(fp) for fp in files)),
+            stack,
+            timer,
+            stage,
+        )
+        if isinstance(result, dict):
+            return None, [], result
+        media_items, videos = result
+    else:
         media_kwargs: dict[str, Any] = {}
         if voice_note:
             media_kwargs["voice_note"] = True
@@ -419,43 +489,39 @@ async def _send_files(
         _, media, _ = await client._file_to_media(files[0], **media_kwargs)
         if not media:
             raise TgMcpError("UPLOAD_FAILED", "Could not prepare the media.")
+        media_items = [media]
+    if len(files) == 1:
         req = functions.messages.SendMediaRequest(
             peer=peer,
-            media=media,
+            media=media_items[0],
             reply_to=reply,
             message=parsed,
             entities=entities,
             silent=silent,
             schedule_date=schedule,
         )
-        sent = _extract_sent_message(client, req, await client(req), peer)
-        return sent, [sent.id] if getattr(sent, "id", None) else []
+        result = await client(req)
+        sent = _extract_sent_message(client, req, result, peer)
+        ids = sent_ids(result, [req.random_id])
+        if not ids and getattr(sent, "id", None) and not hasattr(result, "updates"):
+            ids = [sent.id]
+        return sent, ids, _file_receipt(result, sent, ids, cid, videos)
 
-    # Upload each item once. Uploaded documents/photos must be converted to
-    # references before a single sendMultiMedia can preserve grouping and quotes.
-    group = []
-    for index, fp in enumerate(files):
-        await ctx.floodgate.acquire(label, "upload", peer_key=str(entity_id(entity)))
-        _, media, _ = await client._file_to_media(fp, nosound_video=True)
-        if not isinstance(media, (types.InputMediaUploadedDocument, types.InputMediaUploadedPhoto)):
-            raise TgMcpError("UPLOAD_FAILED", "Unsupported album item.")
-        uploaded = await client(functions.messages.UploadMediaRequest(peer=peer, media=media))
-        reference = tl_utils.get_input_media(
-            getattr(uploaded, "document", None) or getattr(uploaded, "photo", None)
+    group = [
+        types.InputSingleMedia(
+            media=reference,
+            message=parsed if index == 0 else "",
+            entities=entities if index == 0 else None,
         )
-        group.append(
-            types.InputSingleMedia(
-                media=reference,
-                message=parsed if index == 0 else "",
-                entities=entities if index == 0 else None,
-            )
-        )
+        for index, reference in enumerate(media_items)
+    ]
     request = functions.messages.SendMultiMediaRequest(
         peer=peer, multi_media=group, reply_to=reply, silent=silent, schedule_date=schedule
     )
     result = await client(request)
     ids = sent_ids(result, [m.random_id for m in group])
-    return _extract_sent_message(client, request, result, peer), ids
+    sent = _extract_sent_message(client, request, result, peer)
+    return sent, ids, _file_receipt(result, sent, ids, cid, videos)
 
 
 async def _save_draft(
@@ -742,6 +808,8 @@ async def tg_send_impl(
     text: str | None = None,
     file_path: str | None = None,
     file_paths: list[str] | None = None,
+    file_mode: str = "auto",
+    upload_id: str | None = None,
     voice_note: bool = False,
     quote: str | None = None,
     quote_offset: int | None = None,
@@ -761,6 +829,12 @@ async def tg_send_impl(
     require_tool_enabled(ctx.config.security, "send")
     if type(voice_note) is not bool:
         raise TgMcpError("INVALID_ARGUMENT", "voice_note must be a boolean.")
+    if file_mode not in ("auto", "video", "document"):
+        raise TgMcpError("INVALID_ARGUMENT", "file_mode must be auto, video or document.")
+    if (upload_id is not None or file_mode != "auto") and (voice_note or not (file_path or file_paths)):
+        raise TgMcpError(
+            "INVALID_ARGUMENT", "file_mode and upload_id require an attachment without voice_note."
+        )
     is_reaction = (reaction is not None) or bool(remove_reaction)
     if is_reaction:
         is_empty_react = (
@@ -936,6 +1010,7 @@ async def tg_send_impl(
             "files": len(paths),
             "voice_note": voice_note,
         }
+        extra: dict[str, Any] = {}
         with ExitStack() as stack:
             files = [
                 stack.enter_context(await asyncio.to_thread(ctx.sandbox.open_upload, path)) for path in paths
@@ -945,12 +1020,35 @@ async def tg_send_impl(
                 tool="send", action=action_name, account=label, chat_id=cid, ok=None, detail=audit_detail
             )
             if files:
-                sent, ids = await _send_files(
+                if voice_note and is_video(files[0]):
+                    raise TgMcpError("INVALID_ARGUMENT", "Videos cannot be sent as voice notes.")
+                sent, ids, extra = await _send_files(
                     ctx,
                     client,
                     label,
                     entity,
                     files,
+                    cid=cid,
+                    stack=stack,
+                    timer=timer,
+                    upload_id=upload_id,
+                    file_mode=file_mode,
+                    scope=(
+                        label,
+                        cid,
+                        topic_id,
+                        reply_to,
+                        quote,
+                        quote_offset,
+                        text,
+                        pm,
+                        silent,
+                        link_preview,
+                        schedule_dt,
+                        clear_draft,
+                        file_mode,
+                        tuple(paths),
+                    ),
                     caption=text or "",
                     parse_mode=pm,
                     reply=reply,
@@ -958,6 +1056,22 @@ async def tg_send_impl(
                     schedule=schedule_dt,
                     voice_note=voice_note,
                 )
+                if extra.get("sent") is False:
+                    await ctx.audit.record(
+                        tool="send",
+                        action="upload",
+                        account=label,
+                        chat_id=cid,
+                        ok=True,
+                        detail={"files": len(files), "topic_id": topic_id, "sent": False},
+                    )
+                    return ok_response(extra, timer=timer, account=label, rate_limit=rl)
+                if len(set(ids)) != len(files):
+                    raise TgMcpError(
+                        "SEND_UNCONFIRMED",
+                        "Telegram did not confirm all message IDs. Check history before retrying.",
+                        detail={"message_ids": ids, "expected": len(files), "delivery": "unknown"},
+                    )
             else:
                 sent = await _send_text_message(
                     client,
@@ -1012,6 +1126,7 @@ async def tg_send_impl(
         )
         resp_data: dict[str, Any] = {
             "sent": True,
+            **extra,
             "account": label,
             "message_id": msg_id,
             "chat_id": cid,
@@ -1036,6 +1151,8 @@ async def tg_send_impl(
         )
     except Exception as exc:
         err = unwrap_error(exc, account=label, category="write", floodgate=ctx.floodgate)
+        if (file_path or file_paths) and isinstance(exc, (TimeoutError, ConnectionError)):
+            err = unconfirmed_send()
         err_detail: dict[str, Any] = {"error": err.code, "topic_id": topic_id}
         if is_reaction:
             err_detail["message_id"] = msg_id

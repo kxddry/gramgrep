@@ -141,7 +141,7 @@ For incremental reads use `messages(chats=[123456789,{"chat":-1001234567890,"top
 }
 ```
 
-Use JSON booleans for flags in a batch. Each step validates its arguments after resolving references. A step named `"1"` can pass its first SQL cell to another step as `$1.rows[0][0]`. Check `data.errors` for failed steps and each result for `errors`, `account_errors` and `skipped_accounts`. Field selection preserves nonempty errors.
+Use JSON booleans for flags in a batch. Each step validates its arguments after resolving references. A step named `"1"` can pass its first SQL cell to another step as `$1.rows[0][0]`. Check `data.errors` for failed steps and each result for `errors`, `account_errors` and `skipped_accounts`. Field selection preserves nonempty errors and the `retry_after_sec` delay for partial account failures.
 
 ## Optional actions
 
@@ -152,6 +152,8 @@ These examples change state when called with real peers. Enable only the tools a
 | Save a draft | `draft(action="save",chat=123456789,text="Thursday works.")` |
 | Reply with an exact quote | `send(chat=123456789,reply_to=41,quote="Thursday",text="Yes.",link_preview=false)` |
 | Send an album with one caption | `send(chat=123456789,file_paths=["/srv/out/a.jpg","/srv/out/b.jpg"],text="Review")` |
+| Send a [playable video](#videos-and-long-uploads) | `send(chat=123456789,file_path="/srv/out/clip.mp4")` |
+| Attach the original as a document | `send(chat=123456789,file_path="/srv/out/clip.mov",file_mode="document")` |
 | Send a voice recording | `send(chat=123456789,file_path="/srv/out/recording.ogg",voice_note=true)` for one OGG/Opus file. |
 | React or remove a reaction | `send(chat=123456789,msg_id=41,reaction="👍")` or `remove_reaction=true` |
 | Press a verified callback | `message_action(action="click_button",chat=123456789,msg_id=41,button="Next")` |
@@ -173,6 +175,24 @@ These examples change state when called with real peers. Enable only the tools a
 Albums contain 2-10 files. Quote offsets are UTF-16 code units and default to the first match. `clear_draft=true` also requires `draft`. A plain reply-keyboard button also requires `send`. `callback_data` and `callback_hex` select current inline callbacks. `options=[]` retracts a vote where Telegram allows it. Deletion in a channel or supergroup affects everyone. Private deletion defaults to local removal.
 
 Use `enabled=false` to undo a toggle, including reopening a topic. `mute` accepts an optional timezone-aware ISO `until` and can target a topic. `mark_read` defaults to history through the latest verified message. `max_id` limits history only. On partial failure check `error.detail.completed` and `pending`.
+
+### Videos and long uploads
+
+Put each file under an allowed transfer root on the machine running tg-mcp. Confirm the account, destination and intended files before calling `send`. A path on a laptop is usable by a remote server only if the file is available there.
+
+- Use `file_path` for one clip or `file_paths` for an album. With the default `file_mode="auto"`, the server recognizes video filenames and checks the content with `ffprobe` before uploading. Use `file_mode="video"` for a clip without a recognizable extension. The mode applies to the whole call.
+- For broad playback support, use MP4 with H.264 video, optional AAC audio and `+faststart`. The server preserves the original video bytes. A silent clip stays a video. FFmpeg supplies a JPEG preview when available.
+- If inspection fails, the server stops before uploading the album. Convert a copy to a compatible MP4 or choose `file_mode="document"` if the recipient wants the original as a file.
+
+A long transfer may return `ok=true` with `data.sent=false`, `status="uploading"` and an `upload_id`. **No message has been sent yet.** Repeat the same call with the returned ID. Keep the files, caption, destination and other options unchanged.
+
+```json
+{"chat":123456789,"file_path":"/srv/out/clip.mp4","upload_id":"<value from data.upload_id>"}
+```
+
+Continue while the response contains an `upload_id`. The server can finish staging between calls. Only an active call can send the message. An idle ID expires after five minutes and a restart discards it.
+
+On completion, check `data.sent`, `message_id` and, for albums, `message_ids`. Each entry in `data.videos` has a one-based file index. Its `verified` field is true when the final Telegram response confirms the video type, dimensions and duration, false on a mismatch and null when the response lacks media details. If a warning appears, inspect the existing message. After `SEND_UNCONFIRMED`, a disconnect or a lost response, check the chat or scheduled messages before attempting a new send.
 
 ### Webhook delivery
 

@@ -721,7 +721,7 @@ class RealisticFakeTelegramClient:
     async def send_file(
         self,
         entity: Any,
-        file: str,
+        file: Any,
         *,
         caption: str | None = None,
         parse_mode: str | None = None,
@@ -730,8 +730,9 @@ class RealisticFakeTelegramClient:
         schedule: datetime | None = None,
     ) -> FakeMessage:
         cid = entity if isinstance(entity, int) else int(utils.get_peer_id(entity))
-        p = Path(getattr(file, "name", file))
-        assert p.is_file(), f"Fake send_file expected existing file: {file}"
+        p = Path(file.name)
+        assert p.name == file.name
+        payload = file.read()
         self._next_msg_id += 1
         sent = FakeMessage(
             id=self._next_msg_id,
@@ -747,7 +748,8 @@ class RealisticFakeTelegramClient:
             {
                 "chat_id": cid,
                 "file": str(p),
-                "size": p.stat().st_size,
+                "size": len(payload),
+                "payload": payload,
                 "caption": caption,
                 "parse_mode": parse_mode,
                 "reply_to": reply_to,
@@ -2031,7 +2033,8 @@ class TestFullTenToolWorkflowOverHttp:
                 assert s_file["ok"] is True
                 assert s_file["data"]["sent"] is True
                 assert len(fake_client.sent_files) == 1
-                assert Path(fake_client.sent_files[0]["file"]) == allowed_file.resolve()
+                assert fake_client.sent_files[0]["file"] == allowed_file.name
+                assert fake_client.sent_files[0]["payload"] == allowed_file.read_bytes()
                 assert fake_client.sent_files[0]["caption"] == "Отчёт во вложении"
 
                 # Outside-root file path MUST be rejected cleanly before sending

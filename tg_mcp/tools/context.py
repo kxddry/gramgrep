@@ -17,6 +17,7 @@ from tg_mcp.cursors import Cursors
 from tg_mcp.motion_cache import VideoCache
 from tg_mcp.security import ChatAccessPolicy, PathSandbox
 from tg_mcp.updates import UpdateChecker
+from tg_mcp.uploads import Uploads
 
 
 @dataclass
@@ -34,6 +35,7 @@ class AppContext:
     webhooks: Any = None
     started_at: float = field(default_factory=time.time)
     cursors: Cursors = field(default_factory=Cursors)
+    uploads: Uploads = field(default_factory=Uploads)
     video_cache: VideoCache = field(default_factory=VideoCache)
     decode_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     folder_lock: asyncio.Lock = field(default_factory=asyncio.Lock)

@@ -20,7 +20,7 @@ from PIL import Image, ImageDraw, ImageFont
 from tg_mcp.models import TgMcpError
 from tg_mcp.motion_selection import SCENE_CUT, SECOND, Inspection, Samples, candidates, overview_size, uniform
 
-_MAX_PIXELS = 4096 * 2160
+MAX_PIXELS = 4096 * 2160
 _MAX_SIDE = 1664
 _GAP = 6
 _FOOT = 30
@@ -30,7 +30,7 @@ _INPUT = (
     "-max_alloc",
     "33554432",
     "-max_pixels",
-    str(_MAX_PIXELS),
+    str(MAX_PIXELS),
     "-max_streams",
     "16",
     "-protocol_whitelist",
@@ -223,7 +223,7 @@ async def probe(path: Path) -> Video:
     if not duration and not total and fps and frames:
         duration = frames / fps
     duration = duration + _stream_offset(v, container) if duration else total
-    if not width or not height or width * height > _MAX_PIXELS or not 0 < duration <= 86400:
+    if not width or not height or width * height > MAX_PIXELS or not 0 < duration <= 86400:
         raise TgMcpError("VIDEO_UNSUPPORTED", "Missing duration or unsupported video dimensions.")
     return Video(
         duration,

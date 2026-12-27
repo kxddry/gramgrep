@@ -220,7 +220,9 @@ class PathSandbox:
                 raise
 
         try:
-            return open(resolved, "rb", opener=opener)
+            # The opener uses the checked absolute path. Telethon puts the stream's
+            # name on the wire, so expose only the basename to the uploader.
+            return open(resolved.name, "rb", opener=opener)
         except OSError as exc:
             raise TgMcpError("UPLOAD_SOURCE_UNAVAILABLE", "Could not safely open upload source.") from exc
 

@@ -45,6 +45,10 @@ class TelegramServer(MCPServer[AppContext]):
         names = {}
         for tool in tools:
             tool.input_schema["additionalProperties"] = False
+            # Pydantic mirrors every argument name in a title. Keep semantic titles only.
+            for name, field in tool.input_schema["properties"].items():
+                if field.get("title") == name.replace("_", " ").title():
+                    field.pop("title")
             names[tool.name] = frozenset(tool.input_schema["properties"])
         self._argument_names = names
         return tools
@@ -156,6 +160,7 @@ def build_server(
                     await webhooks.stop()
                 except Exception:
                     logger.exception("Error stopping webhook dispatcher")
+            await ctx.uploads.close()
             try:
                 await pool.stop()
             except Exception:

@@ -105,6 +105,7 @@ Set permissions in `~/.config/tg-mcp/.env` (Windows `$HOME\.config\tg-mcp\.env`)
 - To restrict access, set `TELEGRAM_ALLOWED_CHAT_IDS` to the chats or forum topics you choose, for example `-1001234567890:42,@team_channel`. This disables SQL. Tightening access later leaves previously stored data on disk.
 - To allow drafts, set `TELEGRAM_EXPOSED_TOOLS=read-only+draft`. You still send the message yourself. [Other actions](https://github.com/kxddry/tg-mcp/blob/main/docs/guide.md#optional-actions) require separate permissions. The `all` preset includes deletion.
 - For voice notes, opt into Telegram Premium transcription with `TELEGRAM_TRANSCRIBE_ON_READ=true` or configure a speech provider. An external provider receives audio for transcription. Install `ffmpeg` and `ffprobe` for video frames and audio extraction.
+- For [video uploads](https://github.com/kxddry/tg-mcp/blob/main/docs/guide.md#videos-and-long-uploads), install `ffprobe` on the server and `ffmpeg` for thumbnails. A slow upload returns an `upload_id` to continue the same send. Check `data.sent` before reporting delivery.
 
 Read the [security guide](https://github.com/kxddry/tg-mcp/blob/main/SECURITY.md), [configuration reference](https://github.com/kxddry/tg-mcp/blob/main/.env.example) and [Telegram API terms](https://core.telegram.org/api/terms) before connecting an agent. This independent project has no affiliation with Telegram.
 

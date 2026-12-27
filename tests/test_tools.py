@@ -1531,7 +1531,7 @@ async def test_tg_send_sandbox_allowlist_and_audit(tmp_path: Path) -> None:
     # 2) File send inside sandbox succeeds
     sent_file = await call_json(srv, "send", {"chat": 303, "file_path": str(ok_file), "text": "See file"})
     assert sent_file["ok"] is True
-    assert client.sent_files[-1]["file"].name == str(ok_file.resolve())
+    assert client.sent_files[-1]["file"].name == ok_file.name
     assert client.sent_files[-1]["file"].closed
 
     # 3) File send outside sandbox blocked
