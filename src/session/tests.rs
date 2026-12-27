@@ -177,8 +177,12 @@ async fn relogin_keeps_only_the_owner_binding_until_new_credentials_are_verified
     let old = prepare(path.clone()).await?;
     old.activate(owner(7)).await?;
     old.cache_peer(PeerInfo::Chat { id: 21 }).await?;
-    old.set_update_state(UpdateState::Secondary { qts: 42 })
-        .await?;
+    old.set_update_state(UpdateState::All(grammers_session::types::UpdatesState {
+        pts: 7,
+        qts: 42,
+        ..Default::default()
+    }))
+    .await?;
     drop(old);
 
     let new = NativeSession::open(path.clone(), true)
@@ -217,7 +221,10 @@ async fn doctor_and_loader_reject_unbound_and_out_of_range_sessions() -> Result<
     assert!(validate_file(&fs::File::open(&path)?).is_err());
     let mut invalid_state = valid.clone();
     invalid_state["updates_state"]["channels"] = json!([{"id":i64::MAX,"pts":12}]);
-    let mut invalid = vec![invalid_state];
+    let mut secondary_only = valid.clone();
+    secondary_only["updates_state"]["pts"] = json!(0);
+    secondary_only["updates_state"]["qts"] = json!(42);
+    let mut invalid = vec![invalid_state, secondary_only];
     for peers in [
         json!({}),
         json!({"7":owner(7),"8":owner(8)}),
@@ -258,6 +265,13 @@ async fn erased_cache_is_immediate_in_memory_and_checkpointed_as_a_batch() -> Re
     let path = tmp.path().join("sessions/test.session");
     let session = prepare(path.clone()).await?;
     session.activate(owner(7)).await?;
+    session
+        .set_update_state(UpdateState::Primary {
+            pts: 7,
+            date: 33,
+            seq: 4,
+        })
+        .await?;
     let before = fs::metadata(&path)?.len();
     let erased = SenderPool::new(session.clone(), 1).handle.session;
     let chat = PeerInfo::Chat { id: 21 };

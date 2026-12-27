@@ -40,6 +40,12 @@ pub(super) fn peer_id(peer: &PeerInfo) -> Option<PeerId> {
 }
 
 fn owner(data: &SessionData) -> Result<PeerId> {
+    // Grammers needs a primary position to request a secondary difference.
+    // An entirely empty state is valid immediately after login.
+    ensure!(
+        data.updates_state.pts != 0 || data.updates_state.qts == 0,
+        "SESSION_INVALID: secondary update position without primary position"
+    );
     ensure!(
         data.dc_options.contains_key(&data.home_dc)
             && data.dc_options.iter().all(|(id, dc)| *id == dc.id)
@@ -158,8 +164,15 @@ fn open_locked(path: &Path) -> Result<Option<File>> {
         options.custom_flags(OPEN_REPARSE_POINT);
     }
     let file = options.read(true).open(path)?;
-    file.try_lock()
-        .context("SESSION_BUSY: another process is using this session")?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            anyhow::bail!("SESSION_BUSY: another process is using this session")
+        }
+        Err(fs::TryLockError::Error(err)) => {
+            return Err(err).context("SESSION_IO: cannot lock session file");
+        }
+    }
     #[cfg(any(unix, windows))]
     ensure!(
         same_file(&file, path)?,
@@ -255,7 +268,35 @@ impl Drop for Snapshot {
         if self.save().is_err() {
             tracing::error!("Failed to save final Telegram session state");
         }
+        // A duplicate descriptor can otherwise keep the lock past shutdown.
+        if let Some(file) = &self.file
+            && file.unlock().is_err()
+        {
+            tracing::warn!("Failed to release Telegram session lock");
+        }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn closing_a_snapshot_releases_the_lock_even_with_a_duplicate_descriptor() -> Result<()> {
+    let tmp = NamedTempFile::new()?;
+    let path = tmp.path().to_owned();
+    let file = open_locked(&path)?.unwrap();
+    let duplicate = file.try_clone()?;
+    let session = NativeSession::from_data(
+        path.clone(),
+        Some(file),
+        Stored(SessionData::default()),
+        None,
+    );
+    assert!(open_locked(&path).is_err());
+    drop(session);
+    let reopened = open_locked(&path)?.unwrap();
+    drop(duplicate);
+    assert!(open_locked(&path).is_err());
+    drop(reopened);
+    Ok(())
 }
 
 // Keep synchronous DC lookups and update-state handling in grammers. The
