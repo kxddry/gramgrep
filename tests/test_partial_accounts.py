@@ -1,6 +1,7 @@
 """Exercise partial account reads through MCP with the real pool and offline clients."""
 
 import pytest
+from telethon.errors import FloodWaitError
 
 from tests.test_batch_tools import _make_dialog, _make_msg, _make_user
 from tests.test_tools import FakeTelegramClient, call_json, make_env
@@ -71,3 +72,35 @@ async def test_search_resumes_initially_unavailable_account_only(accounts):
     assert [row["account"] for row in last["data"]["results"]] == ["work"]
     assert not last["meta"]["truncated"]
     assert "account_errors" not in last["meta"] and "next_cursor" not in last["meta"]
+
+
+@pytest.mark.parametrize("select", [None, ["messages"]])
+@pytest.mark.parametrize("for_each", [False, True])
+async def test_batch_keeps_partial_history_retry_delay(accounts, monkeypatch, select, for_each):
+    server, pool = accounts
+    work = pool.get_runtime("work")
+    work.error = None
+
+    def flood_wait(*args, **kwargs):
+        raise FloodWaitError(request=None, capture=37)
+
+    monkeypatch.setattr(work.client, "iter_messages", flood_wait)
+    steps = []
+    read = {"id": "read", "tool": "messages", "args": {"account": "all", "chat": 101}}
+    if select:
+        read["select"] = select
+    if for_each:
+        steps.append({"id": "source", "tool": "sql", "args": {"sql": "SELECT 101"}})
+        read["for_each"] = "$source.rows"
+        read["args"]["chat"] = "$item[0]"
+    steps.extend([read, {"id": "next", "tool": "sql", "args": {"sql": "SELECT 1"}}])
+
+    response = await call_json(server, "batch", {"steps": steps})
+    assert response["ok"] and response["meta"]["truncated"]
+    results = response["data"]["results"]
+    item = results["read"][0] if for_each else results["read"]
+    assert [row["account"] for row in item["messages"]] == ["main"]
+    assert item["account_errors"] == {"work": "FLOOD_WAIT"}
+    assert item["retry_after_sec"] == 37
+    assert results["next"]["rows"] == [[1]]
+    assert "stopped_reason" not in response["meta"]

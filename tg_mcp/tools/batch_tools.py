@@ -359,6 +359,8 @@ def _step_result(
         for key in ("account_errors", "account_retry_after_sec", "skipped_accounts"):
             if meta.get(key):
                 result[key] = meta[key]
+        if meta.get("account_errors") and meta.get("retry_after_sec") is not None:
+            result["retry_after_sec"] = meta["retry_after_sec"]
     return result
 
 
