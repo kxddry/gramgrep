@@ -94,7 +94,19 @@ Usage: .\install.ps1 [-DryRun] [-Client NAME | -NoSetup]
         $number = '(?:0|[1-9][0-9]{0,8})'
         $pattern = "^v($number\.$number\.$number)$"
         $tags = @{}
-        $releases = Invoke-RestMethod -UseBasicParsing -TimeoutSec 30 -MaximumRedirection 0 -Uri 'https://api.github.com/repos/kxddry/tg-mcp/tags?per_page=100'
+        # Windows PowerShell 5.1 lacks -MaximumRetryCount. Retry only the read-only tag lookup.
+        $maxAttempts = 3
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            try {
+                $releases = Invoke-RestMethod -UseBasicParsing -TimeoutSec 30 -MaximumRedirection 0 -Uri 'https://api.github.com/repos/kxddry/tg-mcp/tags?per_page=100'
+                break
+            } catch {
+                $status = [int]$_.Exception.Response.StatusCode
+                if ($attempt -eq $maxAttempts -or $status -notin 500, 502, 503, 504) { throw }
+                Write-Note "GitHub returned HTTP $status. Retrying the release lookup in $attempt s."
+                Start-Sleep -Seconds $attempt
+            }
+        }
         foreach ($ref in $releases) {
             if ($ref.name -cmatch $pattern) {
                 $tags[[version]$Matches[1]] = $ref.commit.sha

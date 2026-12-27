@@ -110,7 +110,21 @@ def installer(tmp_path, request):
             f"& ([scriptblock]::Create(({source}))) {options}" if options else f"{source} | Invoke-Expression"
         )
         # Only the public release metadata call is mocked.
-        command = "function Invoke-RestMethod { $env:REFS | ConvertFrom-Json }; " + command
+        command = (
+            """
+            function Invoke-RestMethod {
+                if ([int]$env:TEST_TAG_FAILURES -gt 0) {
+                    $env:TEST_TAG_FAILURES = [int]$env:TEST_TAG_FAILURES - 1
+                    $failure = [System.Exception]::new('Tag API failed')
+                    $failure | Add-Member NoteProperty Response @{StatusCode=[int]$env:TEST_TAG_STATUS}
+                    throw $failure
+                }
+                $env:REFS | ConvertFrom-Json
+            }
+            function Start-Sleep { Write-Host 'Waiting before retry' }
+        """
+            + command
+        )
         result = subprocess.run(
             [shell, "-NoProfile", "-NonInteractive", "-Command", command],
             cwd=home,
@@ -163,6 +177,18 @@ def test_select_stable_windows_release_and_preserve_config(installer):
     ]
     assert config.read_text() == "TELEGRAM_API_HASH=keep-me\n"
     assert "keep-me" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("status, failures, retries", [(503, 1, 1), (502, 3, 2), (403, 1, 0)])
+def test_windows_retries_only_temporary_tag_errors(installer, status, failures, retries):
+    _, run = installer
+    result, calls = run(no_setup=True, TEST_TAG_STATUS=str(status), TEST_TAG_FAILURES=str(failures))
+    assert result.stdout.count("Waiting before retry") == retries
+    if failures <= retries:
+        assert result.returncode == 0, result.stderr
+        assert len(calls) == 2 and calls[0].startswith("uv tool install ") and calls[1] == "tg-mcp --version"
+    else:
+        assert result.returncode and not calls
 
 
 def test_windows_installer_rejects_bad_release(installer):
