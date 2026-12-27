@@ -1,6 +1,6 @@
 [project]
 name = "tg-mcp"
-version = "2.1.0"
+version = "2.1.1"
 description = "Self-hosted Telegram MCP server. Find messages across accounts, read the surrounding conversation and inspect attachments. Read-only by default."
 readme = "README.md"
 license = "MIT"

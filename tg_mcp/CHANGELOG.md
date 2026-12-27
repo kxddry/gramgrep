@@ -2,6 +2,14 @@
 
 Each stable version has a `vMAJOR.MINOR.PATCH` Git tag. Dates follow the maintainer's local calendar.
 
+## 2.1.1 (2026-12-27)
+
+- Fixed videos arriving as 1×1 pixels with zero duration. Single clips and albums retain their dimensions, rotation and duration. Silent videos stay videos. Only the filename goes to Telegram, without the server directory.
+- Slow uploads can continue across calls. When `data.sent` is false, repeat `send` with the original arguments and the returned `upload_id`. Check the chat before retrying an unconfirmed delivery.
+- A partial `batch` result now preserves `retry_after_sec` when one account hits a Telegram rate limit.
+
+**After updating**, refresh your client's tool list. Native video uploads require `ffprobe` on the server. Install `ffmpeg` for thumbnails. Choose `file_mode="document"` to send the original as a file. [Video upload examples](https://github.com/kxddry/tg-mcp/blob/v2.1.1/docs/guide.md#videos-and-long-uploads)
+
 ## 2.1.0 (2026-12-27)
 
 The command, Python package and configuration directory are back to `tg-mcp`, `tg_mcp` and `~/.config/tg-mcp`. The client entry is still called `telegram`.
