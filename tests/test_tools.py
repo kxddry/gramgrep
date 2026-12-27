@@ -2062,6 +2062,28 @@ async def test_maximum_prefix_stays_in_budget_and_actions_are_discoverable(tmp_p
         ctx.mirror.close()
 
 
+@pytest.mark.parametrize(
+    "spec,route",
+    [("send", None), ("send,message_action", "tg_message_action"), ("send,tg_forward", "tg_forward")],
+)
+async def test_forward_discovery_matches_enabled_tools(tmp_path, spec, route):
+    server, ctx, _ = make_env(tmp_path, exposed_spec=spec, tool_prefix="tg_")
+    try:
+        tools = {t.name: t for t in await server.list_tools()}
+        assert set(tools) == {"tg_health", "tg_send"} | ({route} if route else set())
+        assert ("hide_author=true" in server.instructions) is bool(route)
+        if route:
+            assert f"`{route}`" in server.instructions
+        assert ("tg_forward" in tools["tg_send"].description) is (route == "tg_forward")
+        if route == "tg_forward":
+            schema = tools[route].input_schema
+            assert set(schema["required"]) == {"chat", "to_chat"}
+            for flag in ("hide_author", "hide_caption"):
+                assert schema["properties"][flag] == {"type": "boolean", "default": False}
+    finally:
+        ctx.mirror.close()
+
+
 @pytest.mark.parametrize("prefix", ["", "tg_"])
 async def test_unknown_arguments_rejected_before_target_resolution(tmp_path, prefix):
     from mcp.server.mcpserver.exceptions import ToolError
@@ -2071,6 +2093,7 @@ async def test_unknown_arguments_rejected_before_target_resolution(tmp_path, pre
         # First call after startup, before discovery. A typo must never send to General.
         for tool, args in [
             ("send", {"chat": 10, "text": "test", "topicID": 42}),
+            ("forward", {"chat": 10, "msg_id": 25, "to_chat": 20, "hideAuthor": True}),
             ("triage", {"action": "mark_read", "chat": 10, "maxId": 75}),
             ("message_action", {"action": "delete", "chat": 10, "msg_id": 25, "for_everyone": False}),
             ("media", {"action": "inspect", "chat": 10, "msg_id": 2, "stt": False}),

@@ -7,7 +7,7 @@ import logging
 from copy import copy
 from typing import Any
 
-from telethon import utils
+from telethon import errors, utils
 from telethon.tl import functions, types
 
 from tg_mcp.models import CallTimer, TgMcpError, ok_response
@@ -29,14 +29,20 @@ from tg_mcp.tools.serializers import (
     safe_mirror_call,
     serialize_message,
 )
-from tg_mcp.tools.write_tools import _build_draft_reply, _normalize_parse_mode, _parse_draft_text, sent_ids
+from tg_mcp.tools.write_tools import (
+    _build_draft_reply,
+    _normalize_parse_mode,
+    _parse_draft_text,
+    sent_ids,
+    unconfirmed_send,
+)
 
 logger = logging.getLogger(__name__)
 
 _FIELDS = {
     "edit": {"text", "parse_mode", "link_preview"},
     "delete": {"revoke"},
-    "forward": {"to_chat", "to_topic_id", "silent"},
+    "forward": {"to_chat", "to_topic_id", "silent", "hide_author", "hide_caption"},
     "pin": {"silent"},
     "unpin": set(),
     "click_button": {"button", "callback_data", "callback_hex"},
@@ -146,6 +152,104 @@ async def _cache_message(op: Mutation, msg: Any, *, pinned: bool | None = None) 
     await asyncio.to_thread(safe_mirror_call, op.ctx.mirror, "upsert_messages", op.label, [row])
 
 
+def _target_ids(op: Mutation, msg_id: int | None, msg_ids: list[int] | None) -> list[int]:
+    if (msg_id is None) == (msg_ids is None) or (
+        msg_ids is not None and op.action not in {"delete", "forward"}
+    ):
+        raise TgMcpError("INVALID_ARGUMENT", "Supply msg_id, or msg_ids for forward/delete.")
+    ids = [msg_id] if msg_id is not None else (msg_ids or [])
+    op.detail["msg_ids"] = ids
+    return ids
+
+
+def _forward_restricted() -> TgMcpError:
+    return TgMcpError("FORWARD_RESTRICTED", "Telegram has disabled forwarding for this content.")
+
+
+async def _forward(
+    op: Mutation,
+    timer: CallTimer,
+    ids: list[int],
+    *,
+    to_chat: int | str,
+    to_topic_id: int | None,
+    silent: bool | None,
+    hide_author: bool,
+    hide_caption: bool,
+) -> str:
+    if hide_caption and not hide_author:
+        raise TgMcpError("INVALID_ARGUMENT", "hide_caption=true requires hide_author=true.")
+    dest = await resolve_chat_peer(op.ctx, op.client, op.label, to_chat)
+    dest_cid = check_peer(op.ctx, dest, to_topic_id)
+    options = dict(
+        to_chat=dest_cid, to_topic_id=to_topic_id, hide_author=hide_author, hide_caption=hide_caption
+    )
+    op.detail.update(options)
+    destination = await input_peer(op.client, dest)
+    messages = await verified_messages(op.ctx, op.client, op.label, op.entity, ids, op.topic_id)
+    if getattr(op.entity, "noforwards", False) or any(getattr(m, "noforwards", False) for m in messages):
+        raise _forward_restricted()
+    request = functions.messages.ForwardMessagesRequest(
+        from_peer=await input_peer(op.client, op.entity),
+        to_peer=destination,
+        id=ids,
+        top_msg_id=to_topic_id if to_topic_id != 1 else None,
+        silent=silent,
+        drop_author=hide_author,
+        drop_media_captions=hide_caption,
+    )
+    try:
+        result = await op.apply(request, other=dest_cid)
+    except errors.ChatForwardsRestrictedError as exc:
+        raise _forward_restricted() from exc
+    except (TimeoutError, ConnectionError, errors.ServerError, errors.TimedOutError, ValueError) as exc:
+        # Telethon raises ValueError when it exhausts RPC retries. The first
+        # request may have committed even if a retry saw RANDOM_ID_DUPLICATE.
+        raise unconfirmed_send() from exc
+    forwarded_ids = sent_ids(result, request.random_id)
+    op.detail["forwarded_ids"] = forwarded_ids
+    if len(set(forwarded_ids)) != len(ids) or any(mid <= 0 for mid in forwarded_ids):
+        raise TgMcpError(
+            "SEND_UNCONFIRMED",
+            "Telegram did not confirm every forward. Check the target chat before retrying.",
+            detail={"forwarded_ids": forwarded_ids, "expected": len(ids), "delivery": "unknown"},
+        )
+    return ok_response(
+        {"action": "forward", "chat_id": op.cid, "msg_ids": ids, **options, "forwarded_ids": forwarded_ids},
+        timer=timer,
+        account=op.label,
+        rate_limit=op.rate,
+    )
+
+
+async def tg_forward_impl(
+    ctx: AppContext,
+    *,
+    timer: CallTimer,
+    chat: int | str,
+    to_chat: int | str,
+    msg_id: int | None = None,
+    msg_ids: list[int] | None = None,
+    account: str | None = None,
+    topic_id: int | None = None,
+    to_topic_id: int | None = None,
+    silent: bool | None = None,
+    hide_author: bool = False,
+    hide_caption: bool = False,
+) -> str:
+    async with mutation(ctx, "forward", "forward", account, chat, topic_id) as op:
+        return await _forward(
+            op,
+            timer,
+            _target_ids(op, msg_id, msg_ids),
+            to_chat=to_chat,
+            to_topic_id=to_topic_id,
+            silent=silent,
+            hide_author=hide_author,
+            hide_caption=hide_caption,
+        )
+
+
 async def tg_message_action_impl(
     ctx: AppContext,
     *,
@@ -162,6 +266,8 @@ async def tg_message_action_impl(
     to_chat: int | str | None = None,
     to_topic_id: int | None = None,
     silent: bool | None = None,
+    hide_author: bool | None = None,
+    hide_caption: bool | None = None,
     revoke: bool | None = None,
     button: str | None = None,
     callback_data: str | None = None,
@@ -178,27 +284,28 @@ async def tg_message_action_impl(
             to_chat=to_chat,
             to_topic_id=to_topic_id,
             silent=silent,
+            hide_author=hide_author,
+            hide_caption=hide_caption,
             revoke=revoke,
             button=button,
             callback_data=callback_data,
             callback_hex=callback_hex,
             options=options,
         )
-        if (msg_id is None) == (msg_ids is None) or (
-            msg_ids is not None and action not in {"delete", "forward"}
-        ):
-            raise TgMcpError("INVALID_ARGUMENT", "Supply msg_id, or msg_ids for forward/delete.")
-        ids = [msg_id] if msg_id is not None else (msg_ids or [])
-        op.detail["msg_ids"] = ids
-        destination = None
-        dest_cid = None
+        ids = _target_ids(op, msg_id, msg_ids)
         if action == "forward":
             if to_chat is None:
                 raise TgMcpError("INVALID_ARGUMENT", "forward requires to_chat.")
-            dest = await resolve_chat_peer(ctx, op.client, op.label, to_chat)
-            dest_cid = check_peer(ctx, dest, to_topic_id)
-            op.detail.update(to_chat=dest_cid, to_topic_id=to_topic_id)
-            destination = await input_peer(op.client, dest)
+            return await _forward(
+                op,
+                timer,
+                ids,
+                to_chat=to_chat,
+                to_topic_id=to_topic_id,
+                silent=silent,
+                hide_author=bool(hide_author),
+                hide_caption=bool(hide_caption),
+            )
 
         messages = await verified_messages(ctx, op.client, op.label, op.entity, ids, topic_id)
         msg = messages[0]
@@ -263,24 +370,6 @@ async def tg_message_action_impl(
             await op.apply(request)
             await asyncio.to_thread(
                 safe_mirror_call, ctx.mirror, "mark_messages_deleted", op.label, op.cid, ids
-            )
-        elif action == "forward":
-            if destination is None:
-                raise TgMcpError("CHAT_NOT_FOUND", "Destination was not resolved.")
-            if getattr(op.entity, "noforwards", False) or any(
-                getattr(m, "noforwards", False) for m in messages
-            ):
-                raise TgMcpError("FORWARD_RESTRICTED", "Forwarding is disabled for this content.")
-            request = functions.messages.ForwardMessagesRequest(
-                from_peer=peer,
-                to_peer=destination,
-                id=ids,
-                top_msg_id=to_topic_id if to_topic_id != 1 else None,
-                silent=silent,
-            )
-            result = await op.apply(request, other=dest_cid)
-            data.update(
-                to_chat=dest_cid, to_topic_id=to_topic_id, forwarded_ids=sent_ids(result, request.random_id)
             )
         else:
             pinned = action == "pin"

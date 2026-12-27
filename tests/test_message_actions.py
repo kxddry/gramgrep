@@ -1,4 +1,6 @@
+import asyncio
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace as NS
 
@@ -13,7 +15,7 @@ from tests.test_tools import call_json, make_env
 from tg_mcp.floodgate import FloodGate, RateLimitSpec
 from tg_mcp.models import CallTimer, TgMcpError
 from tg_mcp.security import ChatAccessPolicy
-from tg_mcp.tools.message_actions import tg_message_action_impl
+from tg_mcp.tools.message_actions import tg_forward_impl, tg_message_action_impl
 
 NOW = datetime.now(UTC)
 FORUM = -1000000000888
@@ -29,9 +31,7 @@ def forum_msg(mid, tid):
     )
 
 
-@pytest.fixture
-def env(tmp_path):
-    srv, ctx, c = make_env(tmp_path)
+def _action_client(ctx, c):
     c.entities[10] = t.User(10, first_name="Sender", access_hash=1)
     c.entities[20] = t.User(20, first_name="Dest", access_hash=2)
     c.entities[FORUM] = t.Channel(
@@ -47,7 +47,8 @@ def env(tmp_path):
         if isinstance(req, fn.messages.GetBotCallbackAnswerRequest):
             return t.messages.BotCallbackAnswer(10, alert=True, message="done")
         if isinstance(req, fn.messages.ForwardMessagesRequest):
-            return NS(updates=[t.UpdateMessageID(i + 100, r) for i, r in enumerate(req.random_id)])
+            updates = [t.UpdateMessageID(i + 100, r) for i, r in enumerate(req.random_id)]
+            return NS(updates=updates[::-1])
         if isinstance(req, fn.messages.EditMessageRequest):
             update = t.UpdateEditMessage(
                 t.Message(req.id, t.PeerUser(10), NOW, message=req.message, out=True), 2, 1
@@ -60,12 +61,34 @@ def env(tmp_path):
             return NS(updates=[t.UpdateMessagePoll(88, result)])
         return True
 
-    client = _install_hooked_client(ctx, hook)
+    return _install_hooked_client(ctx, hook), requests
+
+
+@pytest.fixture
+def env(tmp_path):
+    srv, ctx, c = make_env(tmp_path)
+    client, requests = _action_client(ctx, c)
 
     async def call(action, **args):
         return await call_json(srv, "message_action", {"chat": 10, "msg_id": 3, "action": action, **args})
 
     yield call, client, ctx, requests
+    ctx.mirror.close()
+
+
+@pytest.fixture(params=["forward", "message_action"])
+def forward_env(tmp_path, request):
+    tool = request.param
+    srv, ctx, c = make_env(tmp_path, exposed_spec=tool)
+    client, requests = _action_client(ctx, c)
+
+    async def forward(**args):
+        payload = {"chat": 10, "to_chat": 20, **args}
+        if tool == "message_action":
+            payload["action"] = "forward"
+        return await call_json(srv, tool, payload)
+
+    yield forward, client, ctx, requests, tool
     ctx.mirror.close()
 
 
@@ -165,23 +188,126 @@ async def test_edit_pin_delete_private_and_channel(env):
     )
 
 
-async def test_forward_both_peers_and_topics_access_control(env):
-    call, c, ctx, requests = env
+@pytest.mark.parametrize("options", [{}, {"hide_author": True}, {"hide_author": True, "hide_caption": True}])
+async def test_native_forward_modes_and_audit(forward_env, options):
+    forward, client, ctx, requests, tool = forward_env
+    result = await forward(msg_id=3, **options)
+    assert result["ok"] and result["data"]["forwarded_ids"] == [100]
+    (request,) = requests
+    assert isinstance(request, fn.messages.ForwardMessagesRequest)
+    assert request.id == [3] and request.from_peer.user_id == 10 and request.to_peer.user_id == 20
+    assert request.drop_author is result["data"]["hide_author"] is options.get("hide_author", False)
+    assert request.drop_media_captions is result["data"]["hide_caption"] is options.get("hide_caption", False)
+    assert not client.sent_messages and not client.sent_files
+    attempt, outcome = [json.loads(line) for line in ctx.audit.path.read_text().splitlines()]
+    assert attempt["tool"] == outcome["tool"] == tool and attempt["action"] == "forward"
+    assert attempt["ok"] is None and outcome["ok"] is True
+    assert attempt["chat_id"] == 10 and attempt["detail"]["to_chat"] == 20
+    assert attempt["detail"]["hide_author"] is request.drop_author
+    assert attempt["detail"]["hide_caption"] is request.drop_media_captions
+    assert outcome["detail"]["forwarded_ids"] == [100]
+
+
+async def test_forward_both_peers_and_topics_access_control(forward_env):
+    forward, _, ctx, requests, _ = forward_env
     ctx.policy = ChatAccessPolicy(["10", f"{FORUM}:7"])
     for args in [
-        {"to_chat": 20},
-        {"chat": 20, "to_chat": 10},
-        {"to_chat": FORUM},
-        {"to_chat": FORUM, "to_topic_id": 8},
+        {"msg_id": 3, "to_chat": 20},
+        {"msg_id": 3, "chat": 20, "to_chat": 10},
+        {"msg_id": 3, "to_chat": FORUM},
+        {"msg_id": 3, "to_chat": FORUM, "to_topic_id": 8},
         {"chat": FORUM, "msg_id": 7, "topic_id": 7, "to_chat": 10},
-        {"chat": FORUM, "msg_id": None, "msg_ids": [15, 7], "topic_id": 7, "to_chat": 10},
+        {"chat": FORUM, "msg_ids": [15, 7], "topic_id": 7, "to_chat": 10},
     ]:
-        assert not (await call("forward", **args))["ok"]
+        assert not (await forward(**args))["ok"]
     assert not requests
-    r = await call("forward", msg_id=None, msg_ids=[3, 4], to_chat=FORUM, to_topic_id=7, silent=True)
+    r = await forward(msg_ids=[3, 4], to_chat=FORUM, to_topic_id=7, silent=True)
     assert r["data"]["forwarded_ids"] == [100, 101] and requests[0].top_msg_id == 7
     assert requests[0].to_peer.channel_id == 888 and requests[0].from_peer.user_id == 10
+    assert requests[0].silent and requests[0].id == [3, 4] and len(requests) == 1
     assert ctx.floodgate.snapshot("main", "write").remaining == ctx.floodgate.spec_for("write").max_calls - 2
+
+
+async def test_forward_invalid_args_or_protected_content_never_send(forward_env):
+    forward, client, _, requests, _ = forward_env
+    for args in [{}, {"msg_id": 3, "msg_ids": [4]}, {"msg_ids": [3, 3]}, {"msg_id": 3, "hide_caption": True}]:
+        assert (await forward(**args))["error"]["code"] == "INVALID_ARGUMENT"
+    client.messages_by_chat[10][1].noforwards = True
+    client.entities[FORUM].noforwards = True
+    for args in [{"msg_ids": [3, 4]}, {"chat": FORUM, "msg_id": 15}]:
+        assert (await forward(**args, hide_author=True))["error"]["code"] == "FORWARD_RESTRICTED"
+    assert not requests and not client.sent_messages and not client.sent_files
+
+
+async def test_forward_remote_restriction_stops_without_fallback(forward_env):
+    forward, client, _, requests, _ = forward_env
+
+    async def restricted(req, default):
+        requests.append(req)
+        raise errors.ChatForwardsRestrictedError(request=req)
+
+    client._tl_hook = restricted
+    assert (await forward(msg_id=3, hide_author=True))["error"]["code"] == "FORWARD_RESTRICTED"
+    assert len(requests) == 1 and isinstance(requests[0], fn.messages.ForwardMessagesRequest)
+    assert not client.sent_messages and not client.sent_files
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["partial", "duplicate", "invalid_id", "disconnect", "retry_limit", "duplicate_random_id", "rpc_timeout"],
+)
+async def test_uncertain_forward_never_reports_success_or_retries(forward_env, failure):
+    forward, client, ctx, requests, _ = forward_env
+
+    async def incomplete(req, default):
+        requests.append(req)
+        if failure == "disconnect":
+            raise ConnectionError
+        if failure == "retry_limit":
+            raise ValueError("Request was unsuccessful 6 time(s)")
+        if failure == "duplicate_random_id":
+            raise errors.RandomIdDuplicateError(request=req)
+        if failure == "rpc_timeout":
+            raise errors.TimeoutError(request=req)
+        updates = [t.UpdateMessageID(100, req.random_id[1])]
+        if failure == "duplicate":
+            updates.append(t.UpdateMessageID(100, req.random_id[0]))
+        elif failure == "invalid_id":
+            updates.append(t.UpdateMessageID(0, req.random_id[0]))
+        return NS(updates=updates)
+
+    client._tl_hook = incomplete
+    result = await forward(msg_ids=[3, 4])
+    assert result["error"]["code"] == "SEND_UNCONFIRMED"
+    assert result["error"]["detail"]["delivery"] == "unknown"
+    assert len(requests) == 1 and not client.sent_messages and not client.sent_files
+    assert json.loads(ctx.audit.path.read_text().splitlines()[-1])["ok"] is False
+
+
+async def test_forward_and_action_grants_are_independent(forward_env):
+    _, _, ctx, requests, tool = forward_env
+    with pytest.raises(TgMcpError, match="disabled"):
+        if tool == "forward":
+            await tg_message_action_impl(
+                ctx, timer=CallTimer(None), action="forward", chat=10, to_chat=20, msg_id=3
+            )
+        else:
+            await tg_forward_impl(ctx, timer=CallTimer(None), chat=10, to_chat=20, msg_id=3)
+    assert not requests
+
+
+async def test_forward_tool_deadline_after_dispatch_is_unconfirmed(forward_env):
+    forward, client, ctx, requests, _ = forward_env
+    ctx.config = replace(ctx.config, tool_timeout_sec=0.2)
+
+    async def stalled(req, default):
+        requests.append(req)
+        await asyncio.Event().wait()
+
+    client._tl_hook = stalled
+    result = await forward(msg_id=3)
+    assert len(requests) == 1
+    assert result["error"]["code"] == "SEND_UNCONFIRMED"
 
 
 async def test_cross_peer_missing_or_duplicate_ids_fail_before_mutation(env):
@@ -192,6 +318,8 @@ async def test_cross_peer_missing_or_duplicate_ids_fail_before_mutation(env):
         assert not r["ok"]
     assert not (await call("edit", msg_id=4, text="x"))["ok"]
     assert not (await call("pin", options=["x"]))["ok"]
+    assert not (await call("pin", hide_author=False))["ok"]
+    assert not (await call("delete", hide_caption=False))["ok"]
     assert not requests
 
 

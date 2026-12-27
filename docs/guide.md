@@ -21,6 +21,7 @@ Start with `TELEGRAM_EXPOSED_TOOLS=read-only`. Add capabilities by name, for exa
 | `health` | Inspect runtime state and version. Pass `check_updates=true` to check GitHub for a newer stable tag. |
 | `draft` | Opt in to `list`, `save` or `clear` drafts, including forum topics. |
 | `send` | Opt in to text, files, albums, replies, quotes, scheduled sends and reactions. |
+| `forward` | Opt in to [native Telegram forwarding](#forward-messages) with or without the original author's name. |
 | `message_action` | Opt in to button clicks, votes, edits, deletion, forwarding and message pins. |
 | `triage` | Opt in to read acknowledgements, unread marks, notifications, archive, dialog pins, joining/leaving groups and channels, blocking/unblocking users and bots, folders, topics and local aliases. |
 | `watch` | Opt in to managing and dispatching persistent event webhooks (`kinds` defaults to `["new"]`). |
@@ -159,7 +160,6 @@ These examples change state when called with real peers. Enable only the tools a
 | Press a verified callback | `message_action(action="click_button",chat=123456789,msg_id=41,button="Next")` |
 | Vote using a returned option token | `message_action(action="vote_poll",chat=123456789,msg_id=42,options=["0"])` |
 | Edit a message | `message_action(action="edit",chat=123456789,msg_id=43,text="Updated",link_preview=false)` |
-| Forward to a topic | `message_action(action="forward",chat=123456789,msg_ids=[41,42],to_chat=-1001234567890,to_topic_id=7)` |
 | Pin or unpin a message | `message_action(action="pin",chat=123456789,msg_id=41)` or `action="unpin"` |
 | Delete messages | `message_action(action="delete",chat=123456789,msg_ids=[41,42],revoke=false)` |
 | Read a topic and clear its notifications | `triage(action="mark_read",chat=-1001234567890,topic_id=7,what=["history","mentions","reactions"])` |
@@ -175,6 +175,22 @@ These examples change state when called with real peers. Enable only the tools a
 Albums contain 2-10 files. Quote offsets are UTF-16 code units and default to the first match. `clear_draft=true` also requires `draft`. A plain reply-keyboard button also requires `send`. `callback_data` and `callback_hex` select current inline callbacks. `options=[]` retracts a vote where Telegram allows it. Deletion in a channel or supergroup affects everyone. Private deletion defaults to local removal.
 
 Use `enabled=false` to undo a toggle, including reopening a topic. `mute` accepts an optional timezone-aware ISO `until` and can target a topic. `mark_read` defaults to history through the latest verified message. `max_id` limits history only. On partial failure check `error.detail.completed` and `pending`.
+
+### Forward messages
+
+Set `TELEGRAM_EXPOSED_TOOLS=read-only+forward` to allow forwarding without granting `send` or `message_action`. If your client already has `message_action`, it can also use `message_action(action="forward",...)` with the same options.
+
+| Intent | Example |
+| --- | --- |
+| Forward a post with Telegram's usual attribution | `forward(chat="@channel",msg_id=54,to_chat=123456789)` |
+| Hide the original author and keep the caption | `forward(chat="@channel",msg_id=54,to_chat=123456789,hide_author=true)` |
+| Forward an album to a topic without attribution or captions | `forward(chat=123456789,msg_ids=[41,42],to_chat=-1001234567890,to_topic_id=7,hide_author=true,hide_caption=true)` |
+
+Use one `account` with access to both chats. Pass the source `chat` and optional `topic_id`, then the destination `to_chat` and optional `to_topic_id`. Use `msg_id` for one message or `msg_ids` for 1-100 distinct IDs. For an entire album, include every message with the same `grouped_id` in one call. Add `silent=true` for quiet delivery.
+
+Both hide flags default to false. `hide_author=true` removes the attribution header. The content can still identify the author. Removing media captions with `hide_caption=true` requires `hide_author=true`.
+
+Check `data.forwarded_ids` for the new message IDs in input order. On `FORWARD_RESTRICTED`, report the restriction to the user. Send copied text or a post link only when explicitly requested. After `SEND_UNCONFIRMED` or a timeout, check the destination before retrying.
 
 ### Videos and long uploads
 

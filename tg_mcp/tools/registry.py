@@ -23,7 +23,7 @@ from tg_mcp.tools.chat_tools import tg_chats_impl
 from tg_mcp.tools.context import AppContext
 from tg_mcp.tools.health_tools import tg_health_impl
 from tg_mcp.tools.media_tools import tg_media_impl
-from tg_mcp.tools.message_actions import tg_message_action_impl
+from tg_mcp.tools.message_actions import tg_forward_impl, tg_message_action_impl
 from tg_mcp.tools.message_tools import tg_messages_impl
 from tg_mcp.tools.search_tools import tg_people_impl, tg_search_impl
 from tg_mcp.tools.serializers import unwrap_error
@@ -132,10 +132,21 @@ def build_server_instructions(config: AppConfig | None = None) -> str:
         lines.append(
             f"`{prefix}batch` runs up to 8 declarative read steps using $step.path, for_each, where and select."
         )
-    writes = names(("draft", "send", "message_action", "triage", "watch"))
+    writes = names(("draft", "send", "forward", "message_action", "triage", "watch"))
     if writes:
         lines.append(
             f"Explicitly enabled actions include {writes}. Confirm account, target and user intent before acting. A timeout can follow a committed action."
+        )
+    if "forward" in enabled or "message_action" in enabled:
+        tool = (
+            f"`{prefix}forward`"
+            if "forward" in enabled
+            else f'`{prefix}message_action` with action="forward"'
+        )
+        lines.append(
+            f"Use {tool} to forward existing messages or posts by ID. Keep Telegram's attribution by default. "
+            "Set hide_author=true for forwards without a name. Only send a copy or link if requested. "
+            "Report forwarding restrictions to the user."
         )
     if "send" in enabled and config and config.security.allow_file_send:
         lines.append(
@@ -170,7 +181,11 @@ async def _run_tool(
             return await asyncio.wait_for(coro, timeout=timeout)
         return await coro
     except TimeoutError:
-        if fn is tg_send_impl and (kwargs.get("file_path") or kwargs.get("file_paths")):
+        if (
+            fn is tg_forward_impl
+            or (fn is tg_message_action_impl and kwargs.get("action") == "forward")
+            or (fn is tg_send_impl and (kwargs.get("file_path") or kwargs.get("file_paths")))
+        ):
             return err_response(unconfirmed_send(), timer=timer, account=account)
         err = TgMcpError(
             "TIMEOUT",
@@ -667,6 +682,9 @@ def register_tools(server: MCPServer, ctx: AppContext) -> list[str]:
 
     if "send" in exposed:
         send_name = ctx.config.tool_name("send")
+        forward_hint = (
+            f" Use {ctx.config.tool_name('forward')} for existing messages." if "forward" in exposed else ""
+        )
 
         @server.tool(
             name=send_name,
@@ -675,7 +693,7 @@ def register_tools(server: MCPServer, ctx: AppContext) -> list[str]:
                 "file_mode=document attaches originals. voice_note=true for OGG/Opus. "
                 "If sent=false, repeat with the same arguments plus upload_id. "
                 "quote matches reply_to at UTF-16 quote_offset. link_preview=false disables previews. "
-                "React with msg_id and reaction (emoji, list, custom:<id>) or remove_reaction."
+                "React with msg_id and reaction (emoji, list, custom:<id>) or remove_reaction." + forward_hint
             ),
             annotations=ToolAnnotations(
                 read_only_hint=False,
@@ -737,13 +755,61 @@ def register_tools(server: MCPServer, ctx: AppContext) -> list[str]:
 
         registered.append(send_name)
 
+    if "forward" in exposed:
+        forward_name = ctx.config.tool_name("forward")
+
+        @server.tool(
+            name=forward_name,
+            description=(
+                "Forward Telegram messages, posts or media from chat to to_chat on one account. "
+                "Use msg_id or 1-100 msg_ids (all IDs for an album). Keeps Telegram's attribution by default. "
+                "Set hide_author=true to hide the original sender. To also remove media captions, "
+                "include hide_caption=true in the same call. Use to_topic_id for a destination topic."
+            ),
+            annotations=ToolAnnotations(
+                read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True
+            ),
+            structured_output=False,
+        )
+        async def forward_tool(
+            chat: StrictInt | str,
+            to_chat: StrictInt | str,
+            msg_id: OptionalArg[StrictInt] = None,
+            msg_ids: OptionalArg[list[StrictInt]] = None,
+            hide_author: StrictBool = False,
+            hide_caption: StrictBool = False,
+            account: OptionalArg[str] = None,
+            topic_id: OptionalArg[StrictInt] = None,
+            to_topic_id: OptionalArg[StrictInt] = None,
+            silent: OptionalArg[StrictBool] = None,
+        ) -> str:
+            return await _run_tool(
+                ctx,
+                tg_forward_impl,
+                _category="write",
+                chat=chat,
+                to_chat=to_chat,
+                msg_id=msg_id,
+                msg_ids=msg_ids,
+                hide_author=hide_author,
+                hide_caption=hide_caption,
+                account=account,
+                topic_id=topic_id,
+                to_topic_id=to_topic_id,
+                silent=silent,
+            )
+
+        registered.append(forward_name)
+
     if "message_action" in exposed:
         action_name = ctx.config.tool_name("message_action")
 
         @server.tool(
             name=action_name,
             description=(
-                "Use msg_id or bulk msg_ids for delete/forward to to_chat. Channel deletes affect everyone. "
+                "Use msg_id or bulk msg_ids for delete/forward. Forward to to_chat. "
+                "Set hide_author=true to hide the sender. hide_caption=true requires hide_author=true. "
+                "Channel deletes affect everyone. "
                 "click_button matches a unique label or callback_data/callback_hex. Plain reply keys need send. "
                 "vote_poll uses media.answers[].option tokens, [] retracts."
             ),
@@ -764,6 +830,8 @@ def register_tools(server: MCPServer, ctx: AppContext) -> list[str]:
             link_preview: OptionalArg[StrictBool] = None,
             to_chat: OptionalArg[StrictInt | str] = None,
             to_topic_id: OptionalArg[StrictInt] = None,
+            hide_author: OptionalArg[StrictBool] = None,
+            hide_caption: OptionalArg[StrictBool] = None,
             silent: OptionalArg[StrictBool] = None,
             revoke: OptionalArg[StrictBool] = None,
             button: OptionalArg[str] = None,
@@ -786,6 +854,8 @@ def register_tools(server: MCPServer, ctx: AppContext) -> list[str]:
                 link_preview=link_preview,
                 to_chat=to_chat,
                 to_topic_id=to_topic_id,
+                hide_author=hide_author,
+                hide_caption=hide_caption,
                 silent=silent,
                 revoke=revoke,
                 button=button,

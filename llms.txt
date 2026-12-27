@@ -29,4 +29,6 @@ Check `health` for account readiness, tools and sync coverage. `chats` lists con
 
 `sql` queries the local SQLite FTS5 index. It can contain older data even when a session is offline. The default message retention window is 90 days. A chat allowlist disables SQL. The MCP client and its model receive tool results. Optional external speech recognition sends audio to the configured provider.
 
-The default policy excludes drafts, sending, message actions, chat management and webhooks. Change access explicitly in the profile and restart the server to apply it.
+The default policy excludes drafts, sending, forwarding, message actions, chat management and webhooks. Change access explicitly in the profile and restart the server to apply it.
+
+For [native forwarding](https://github.com/kxddry/tg-mcp/blob/main/docs/guide.md#forward-messages), `read-only+forward` grants just that action alongside reads. Use `forward(chat=source,msg_id=id,to_chat=destination)`. Keep Telegram's usual attribution unless the user asks to hide the original author (`hide_author=true`). If forwarding is unavailable, report it without substituting text or a link.

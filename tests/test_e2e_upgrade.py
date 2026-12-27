@@ -3,7 +3,8 @@
 from dataclasses import replace
 
 import httpx
-from telethon.tl import functions
+from telethon.extensions import BinaryReader
+from telethon.tl import functions, types
 
 from tests.test_e2e_server import (
     BASE_URL,
@@ -17,6 +18,61 @@ from tests.test_e2e_server import (
 from tg_mcp.config import WebhookSettings
 from tg_mcp.server import build_server
 from tg_mcp.transport import create_http_app
+
+
+async def test_forward_over_http_without_send_or_message_action(tmp_path):
+    cfg, _, audit = make_e2e_config(tmp_path, exposed_spec="read-only+forward")
+    requests = []
+
+    class Client(RealisticFakeTelegramClient):
+        def __init__(self, account):
+            super().__init__(account)
+            self.alice.access_hash = 123456
+
+        async def __call__(self, request):
+            if isinstance(request, functions.messages.ForwardMessagesRequest):
+                # Decode the actual MTProto flags, including omitted defaults.
+                forwarded = BinaryReader(bytes(request)).tgread_object()
+                requests.append(forwarded)
+                update = types.UpdateMessageID(200 + len(requests), forwarded.random_id[0])
+                return types.Updates([update], [], [], self.work_group.date, 1)
+            return await super().__call__(request)
+
+    server, ctx = build_server(cfg, client_factory=Client)
+    app = create_http_app(server, cfg.http)
+    async with app.router.lifespan_context(app):
+        await wait_for_boot_sync(ctx)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL) as http:
+            health = await call_tool_json(http, "health")
+            tools = health["data"]["security"]["exposed_tools"]
+            assert "forward" in tools and "send" not in tools and "message_action" not in tools
+            post = {"chat": "@quiet_notes", "msg_id": 302, "to_chat": "me"}
+            batch = await call_tool_json(
+                http, "batch", {"steps": [{"id": "post", "tool": "forward", "args": post}]}
+            )
+            assert batch["error"]["code"] == "BATCH_TOOL_FORBIDDEN" and not requests
+            for index, flags in enumerate(
+                ({}, {"hide_author": True}, {"hide_author": True, "hide_caption": True})
+            ):
+                response = await call_tool_json(
+                    http,
+                    "forward",
+                    {"chat": "@alice_dev", "msg_id": 102, "to_chat": "@product_team_hq", **flags},
+                )
+                assert response["ok"], response
+                assert response["data"]["forwarded_ids"] == [201 + index]
+                req = requests[index]
+                assert req.from_peer.user_id == 2001 and req.to_peer.channel_id == 500100
+                assert req.id == [102]
+                assert req.drop_author is flags.get("hide_author", False)
+                assert req.drop_media_captions is flags.get("hide_caption", False)
+            saved = await call_tool_json(http, "forward", post)
+            assert saved["ok"], saved
+            assert requests[-1].from_peer.channel_id == 500200 and requests[-1].id == [302]
+            assert isinstance(requests[-1].to_peer, types.InputPeerSelf)
+    records = read_audit_lines(audit)
+    assert [r["ok"] for r in records] == [None, True] * len(requests)
+    assert all(r["tool"] == "forward" for r in records)
 
 
 async def test_alias_pin_unread_and_watch_lifecycle(tmp_path):

@@ -1133,7 +1133,7 @@ class TestLifespanAuthAndHandshake:
                 )
                 assert r_notif.status_code == 202
 
-                # 2c. tools/list -> all 10 tools with compact schemas & clean annotations
+                # 2c. tools/list -> all tools with compact schemas & clean annotations
                 r_list = await http.post(
                     "/mcp",
                     json={"jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {}},
@@ -1158,7 +1158,7 @@ class TestLifespanAuthAndHandshake:
                     schema = t.get("inputSchema")
                     assert isinstance(schema, dict) and schema.get("type") == "object"
 
-                # Clean ToolAnnotations check on all 10 tools
+                # Clean ToolAnnotations check on all tools
                 expected_annotations: dict[str, dict[str, bool]] = {
                     "sql": {
                         "readOnlyHint": True,
@@ -1222,6 +1222,12 @@ class TestLifespanAuthAndHandshake:
                         "openWorldHint": True,
                     },
                     "send": {
+                        "readOnlyHint": False,
+                        "destructiveHint": False,
+                        "idempotentHint": False,
+                        "openWorldHint": True,
+                    },
+                    "forward": {
                         "readOnlyHint": False,
                         "destructiveHint": False,
                         "idempotentHint": False,
