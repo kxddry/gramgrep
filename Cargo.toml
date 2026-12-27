@@ -1,0 +1,70 @@
+[package]
+name = "gramforge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Telegram for agents, with a private SQLite mirror and a native MCP server"
+repository = "https://github.com/kxddry/tg-mcp"
+default-run = "gramforge"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+directories = "6"
+dotenvy = "0.15"
+futures = "0.3"
+grammers-client = { version = "0.12", features = ["html", "markdown", "parse_invite_link"] }
+grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
+hex = "0.4"
+hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+mime_guess = "2"
+pdf-extract = "0.10"
+qrcode = { version = "0.14", default-features = false }
+quick-xml = "0.38"
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "multipart", "stream"] }
+rmcp = { version = "3.17", default-features = false, features = ["server", "client", "transport-io", "transport-streamable-http-server", "transport-streamable-http-client-reqwest", "reqwest"] }
+rpassword = "7"
+rusqlite = { version = "0.44", features = ["bundled", "hooks", "limits", "extra_check", "chrono", "serde_json"] }
+schemars = "1"
+scraper = "0.24"
+self-replace = "1.5"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_path_to_error = "0.1"
+sha2 = "0.10"
+subtle = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+zip = { version = "6", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+cap-std = "4"
+cap-fs-ext = "4"
+
+[dev-dependencies]
+proptest = "1"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+lto = "thin"
+strip = true
+opt-level = "s"

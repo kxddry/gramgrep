@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <title>tg-mcp</title>
-  <rect width="64" height="64" rx="14" fill="#101113"/>
-  <g stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <path stroke="#84c9ff" d="M13 11h38a6 6 0 0 1 6 6v23a6 6 0 0 1-6 6H29L15 56V46h-2a6 6 0 0 1-6-6V17a6 6 0 0 1 6-6Z"/>
-    <path stroke="#f3f4f6" d="m20 22 7 6-7 6m14 0h10"/>
-  </g>
-</svg>

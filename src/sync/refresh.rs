@@ -1,0 +1,180 @@
+use super::*;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant as Started,
+};
+
+use crate::dialogs;
+use anyhow::{Context, ensure};
+use grammers_client::{
+    session::types::PeerRef,
+    tl::{RemoteCall, functions::messages as rpc},
+};
+use tokio::time::timeout;
+
+mod forums;
+mod history;
+mod scan;
+
+const PAGE: i32 = 100;
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct Pass<'a> {
+    app: &'a App,
+    account: &'a Account,
+    sink: Sink,
+    ordinary: usize,
+    page_size: i32,
+    cutoff: i64,
+}
+
+#[derive(Default)]
+struct Rotation {
+    forums: HashMap<i64, Started>,
+    pins: HashMap<i64, Started>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+enum Priority {
+    Saved,
+    Watched,
+    Pinned,
+    Forum,
+    Ordinary,
+}
+
+struct Target {
+    cid: i64,
+    peer: PeerRef,
+    chat: Value,
+    top: i32,
+    priority: Priority,
+}
+
+impl Target {
+    fn active(&self) -> bool {
+        self.priority != Priority::Ordinary
+            || (self.chat["is_archived"] != true && self.chat["is_muted"] != true)
+    }
+}
+
+fn date(raw: &e::Message) -> Option<i32> {
+    match raw {
+        e::Message::Message(m) => Some(m.date),
+        e::Message::Service(m) => Some(m.date),
+        _ => None,
+    }
+}
+
+impl Pass<'_> {
+    async fn rpc<R: RemoteCall>(&self, category: &str, request: R) -> Result<R::Return> {
+        self.app.charge(&self.account.label, category, None)?;
+        let result = timeout(RPC_TIMEOUT, self.account.client.invoke(&request))
+            .await?
+            .map_err(anyhow::Error::from);
+        if let Err(error) = &result {
+            self.app.limits.observe(&self.account.label, error);
+        }
+        result
+    }
+
+    async fn store<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Sink) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let sink = self.sink.clone();
+        tokio::task::spawn_blocking(move || f(&sink)).await?
+    }
+
+    async fn drafts(&self) -> Result<()> {
+        let response = self.rpc("draft", rpc::GetAllDrafts {}).await?;
+        let updates = match response {
+            e::Updates::Updates(u) => u.updates,
+            e::Updates::Combined(u) => u.updates,
+            _ => return Ok(()),
+        };
+        self.store(move |sink| {
+            let mut db = sink.mirror.lock()?;
+            let tx = db.transaction()?;
+            if !sink.config.restricted() {
+                tx.execute("DELETE FROM drafts WHERE account=?", [&sink.label])?;
+            }
+            for update in updates {
+                if let e::Update::DraftMessage(d) = update {
+                    sink.draft(&tx, &d)?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn run(&self, rotation: &mut Rotation) -> Result<()> {
+        if self.drafts().await.is_err() {
+            tracing::warn!("Draft refresh incomplete");
+        }
+        if self.ordinary == 0 {
+            return Ok(());
+        }
+        let (targets, coverage) = self.scan().await?;
+        let ids: HashSet<_> = targets.iter().map(|t| t.cid).collect();
+        rotation.pins.retain(|id, _| ids.contains(id));
+        rotation.forums.retain(|id, _| ids.contains(id));
+        self.forums(&targets, rotation).await;
+        if self.page_size > 0 {
+            self.history(&targets, &coverage).await?;
+            self.pins(&targets, rotation).await;
+        }
+        Ok(())
+    }
+}
+
+pub async fn refresh(app: App) {
+    if !app.config.flag("TG_MIRROR_SYNC_ENABLED", true) || app.accounts.is_empty() {
+        return;
+    }
+    let cfg = &app.config;
+    let period = Duration::from_secs(cfg.number("TG_MIRROR_REFRESH_SEC", 300).max(30) as u64);
+    let days = cfg.number("TG_MIRROR_RETENTION_DAYS", 90).max(1);
+    let ordinary = cfg.number("TG_MIRROR_BOOT_CHATS", 40);
+    let page_size = cfg.number("TG_MIRROR_BOOT_MSGS", 30).min(PAGE as usize) as i32;
+    // Keep each account independent, including during cooldowns and reconnects.
+    let workers = app.accounts.values().map(|account| {
+        let app = &app;
+        async move {
+            let mut rotation = Rotation::default();
+            let sink = Sink::new(app, account);
+            loop {
+                let cutoff = Utc::now()
+                    .checked_sub_days(chrono::Days::new(days as u64))
+                    .map_or(i64::MIN, |d| d.timestamp());
+                let pass = Pass {
+                    app,
+                    account,
+                    sink: sink.clone(),
+                    ordinary,
+                    page_size,
+                    cutoff,
+                };
+                if pass.run(&mut rotation).await.is_err() {
+                    tracing::warn!("Mirror refresh incomplete");
+                }
+                sleep(period).await;
+            }
+        }
+    });
+    let retention = async {
+        loop {
+            let mirror = app.mirror.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || mirror.prune(days)).await,
+                Ok(Ok(()))
+            ) {
+                tracing::warn!("Mirror retention pass failed");
+            }
+            sleep(period).await;
+        }
+    };
+    tokio::join!(futures::future::join_all(workers), retention);
+}

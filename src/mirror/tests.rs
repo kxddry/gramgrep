@@ -1,0 +1,414 @@
+use super::*;
+fn setup() -> Result<(tempfile::TempDir, Mirror)> {
+    let dir = tempfile::Builder::new().prefix("Иван #1 100%").tempdir()?;
+    let db = Mirror::open(dir.path())?;
+    db.upsert_chat(
+        "a",
+        &json!({"id":9,"title":"Chat","in_dialogs":true,"unread_count":2,"is_forum":true}),
+    )?;
+    db.upsert_messages("a",&[json!({"id":1,"chat_id":9,"text":"Привет budget","sender":"Иван","date_utc":"2000-01-02T03:04:05Z","links":["link"],"media":{"kind":"voice","source_id":33,"filename":"radio.mp3"},"reactions":["👍"]})])?;
+    Ok((dir, db))
+}
+fn rows(db: &Mirror, sql: &str) -> Result<Value> {
+    Ok(db.read(&json!({"sql":sql}), 200, 65536, 500000)?.data["rows"].clone())
+}
+#[test]
+fn guarded_fts_and_bindings() -> Result<()> {
+    let (_dir, db) = setup()?;
+    let out=db.read(&json!({"sql":"-- hello;\n SELECT snippet(messages_fts,0,'[',']','...',8),bm25(messages_fts) FROM messages_fts WHERE messages_fts MATCH ? ORDER BY rank; /* ok */","params":["привет"]}),10,1024,500000)?;
+    assert_eq!(out.data["rows"][0][0], "[Привет] budget");
+    for term in ["radio", "👍", "link", "sender_name:иван"] {
+        assert_eq!(
+            rows(
+                &db,
+                &format!("SELECT count(*) FROM messages_fts WHERE messages_fts MATCH '{term}'")
+            )?,
+            json!([[1]]),
+            "{term}"
+        );
+    }
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT j.value FROM messages m,json_each(m.links_json) j"
+        )?,
+        json!([["link"]])
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT name FROM pragma_table_xinfo('messages') WHERE name='media_json'"
+        )?,
+        json!([["media_json"]])
+    );
+    let out = db.read(
+        &json!({"sql":"SELECT :test,';''x',X'DEADBEEF'","params":{"test":"hi"}}),
+        1,
+        1024,
+        500000,
+    )?;
+    assert_eq!(out.data["rows"], json!([["hi", ";'x", "3q2+7w=="]]));
+    assert_eq!(out.meta["truncated"], false);
+    Ok(())
+}
+#[test]
+fn unauthorized_and_expensive_queries() -> Result<()> {
+    let (_dir, db) = setup()?;
+    for q in [
+        "",
+        ";",
+        "-- comment",
+        "/*x*/",
+        "SELECT 1; --\nSELECT 2",
+        "SELECT 1;;",
+        "SELECT 1;/*c*/DELETE FROM chats",
+        "PRAGMA data_version",
+        "ATTACH ':memory:' AS evil",
+        "WITH t AS (SELECT 1) DELETE FROM messages",
+        "WITH x AS (SELECT 1) UPDATE chats SET title='x'",
+        "SELECT * FROM pragma_database_list",
+        "SELECT * FROM pragma_compile_options",
+        "SELECT * FROM pragma_data_version",
+        "SELECT load_extension('dummy')",
+        "SELECT RandomBlob(2)",
+        "SELECT zeroblob(2)",
+        "SELECT 'x' LIKE printf('%600s','a')",
+        "WITH RECURSIVE s(x) AS (SELECT 'a' UNION ALL SELECT x||x FROM s) SELECT max(length(x)) FROM s",
+    ] {
+        assert!(rows(&db, q).is_err(), "{q}");
+    }
+    let err = rows(
+        &db,
+        "WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM t) SELECT sum(x) FROM t",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("SQL_STEP_LIMIT"), "{err}");
+    assert_eq!(rows(&db, "SELECT title FROM chats")?, json!([["Chat"]]));
+    let out = db.read(
+        &json!({"sql":"SELECT 1 UNION ALL SELECT 2"}),
+        1,
+        1024,
+        500000,
+    )?;
+    assert_eq!(out.meta["truncated"], true);
+    let out = db.read(
+        &json!({"sql":"SELECT 'я' UNION ALL SELECT printf('%900s','b')"}),
+        10,
+        900,
+        500000,
+    )?;
+    assert_eq!(out.meta["truncated"], true);
+    assert_eq!(out.data["rows"], json!([["я"]]));
+    Ok(())
+}
+#[test]
+fn scope_sparse_coverage_and_retention() -> Result<()> {
+    let (dir, db) = setup()?;
+    db.upsert_messages("b", &[json!({"id":1,"chat_id":9,"text":"other"})])?;
+    db.upsert_messages("a", &[json!({"id":1,"chat_id":9,"text":"updated"})])?;
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT topic_id,filename FROM messages WHERE account='a'"
+        )?,
+        json!([[1, "radio.mp3"]])
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'budget'"
+        )?,
+        json!([[0]])
+    );
+    assert_eq!(db.inbox()?["count"], 0);
+    db.lock()?.execute(
+        "INSERT INTO sync_state VALUES('topics:a:9','1',datetime('now'))",
+        [],
+    )?;
+    assert_eq!(db.inbox()?["count"], 1);
+    db.lock()?
+        .execute("UPDATE chats SET history_complete=1 WHERE account='a'", [])?;
+    drop(db);
+    let db = Mirror::open(dir.path())?;
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT synced_messages_count,history_complete FROM chats WHERE account='a'"
+        )?,
+        json!([[1, 1]])
+    );
+    db.prune(1)?;
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT synced_messages_count,history_complete FROM chats WHERE account='a'"
+        )?,
+        json!([[0, 0]])
+    );
+    assert_eq!(rows(&db, "SELECT text FROM messages")?, json!([["other"]]));
+    db.delete("b", 9, &[1])?;
+    db.upsert_messages(
+        "b",
+        &[json!({"id":1,"chat_id":9,"text":"late","is_deleted":false})],
+    )?;
+    assert_eq!(rows(&db, "SELECT is_deleted FROM messages")?, json!([[1]]));
+    Ok(())
+}
+#[test]
+fn alias_and_recording_identity() -> Result<()> {
+    let (_dir, db) = setup()?;
+    db.set_alias("a", 9, Some("Кот"))?;
+    db.set_alias("b", 4, Some("кот"))?;
+    assert!(db.set_alias("a", 4, Some("КОТ")).is_err());
+    assert_eq!(db.alias("a", "кот")?, Some(9));
+    db.set_alias("a", 9, None)?;
+    assert_eq!(db.alias("a", "кот")?, None);
+    let native = json!({"text":"native","origin":"telegram"});
+    db.save_transcript("a", 9, 1, 33, &native)?;
+    db.save_transcript(
+        "a",
+        9,
+        1,
+        33,
+        &json!({"text":"provider","segments":[{"text":"part"}]}),
+    )?;
+    db.save_transcript("a", 9, 1, 33, &native)?;
+    assert!(
+        db.save_transcript("a", 9, 1, 33, &json!({"text":" "}))
+            .is_err()
+    );
+    let hit = db.transcript("a", 9, 1, 33)?.unwrap();
+    assert_eq!(hit["telegram_text"], "native");
+    assert_eq!(hit["segments"][0]["text"], "part");
+    assert!(db.transcript("a", 9, 1, 34)?.is_none());
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT text FROM transcripts_fts WHERE transcripts_fts MATCH 'provider'"
+        )?,
+        json!([["provider"]])
+    );
+    db.upsert_messages("a", &[json!({"id":1,"chat_id":9,"media":{"source_id":34}})])?;
+    assert!(db.save_transcript("a", 9, 1, 33, &native).is_err());
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT text FROM transcripts_fts WHERE transcripts_fts MATCH 'provider'"
+        )?,
+        json!([])
+    );
+    db.save_transcript("a", 9, 1, 34, &json!({"text":"new"}))?;
+    assert!(db.transcript("a", 9, 1, 34)?.unwrap()["telegram_text"].is_null());
+    Ok(())
+}
+#[test]
+fn foreign_store_refused_before_migration() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Connection::open(dir.path().join("mirror.sqlite3"))?;
+    db.execute("CREATE TABLE watches(secret TEXT)", [])?;
+    assert!(Mirror::open(dir.path()).is_err());
+    assert!(db.prepare("SELECT * FROM chats").is_err());
+    Ok(())
+}
+#[test]
+fn live_edit_beats_history_in_flight() -> Result<()> {
+    let (_dir, db) = setup()?;
+    let start = Instant::now();
+    let edit = json!({"id":1,"chat_id":9,"text":"edited","date_utc":"2020-01-01T00:00:00Z","media":{"kind":"poll","question":"Завтра?"},"reply_quote":"deadline"});
+    db.live_edit("a", 9, 1, Some(&edit))?;
+    db.upsert_snapshot(
+        "a",
+        &[
+            json!({"id":1,"chat_id":9,"text":"older"}),
+            json!({"id":1,"chat_id":8,"text":"other"}),
+        ],
+        start,
+    )?;
+    assert_eq!(
+        rows(&db, "SELECT text FROM messages ORDER BY chat_id")?,
+        json!([["other"], ["edited"]])
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT text FROM messages_fts WHERE messages_fts MATCH 'poll_json:завтра AND deadline'"
+        )?,
+        json!([["edited"]])
+    );
+    db.upsert_snapshot("a",&[json!({"id":1,"chat_id":9,"text":"later","date_utc":"2020-01-01T00:00:00Z","media":null})],Instant::now())?;
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT text FROM messages_fts WHERE messages_fts MATCH 'завтра OR deadline'"
+        )?,
+        json!([])
+    );
+    db.lock()?.execute(
+        "INSERT INTO messages_fts(messages_fts,rank) VALUES('integrity-check',1)",
+        [],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn configured_policy_disables_sql_before_prepare() -> Result<()> {
+    let (dir, db) = setup()?;
+    for rule in ["9", "9:1", "@example"] {
+        let cfg = Config::from_values(
+            [("TELEGRAM_ALLOWED_CHAT_IDS".into(), rule.into())].into(),
+            &dir.path().join(".env"),
+        )?;
+        let err = db.query(&json!({"sql":"SELECT 1"}), &cfg).err().unwrap();
+        assert!(
+            err.to_string()
+                .starts_with("SQL_DISABLED_WITH_CHAT_ALLOWLIST")
+        );
+    }
+    let cfg = Config::from_values(
+        [("TG_SQL_MAX_ROWS".into(), "1".into())].into(),
+        &dir.path().join(".env"),
+    )?;
+    let out = db.query(
+        &json!({"sql":"SELECT 1 UNION ALL SELECT 2","max_rows":100}),
+        &cfg,
+    )?;
+    assert_eq!(out.meta["truncated"], true);
+    Ok(())
+}
+
+#[test]
+fn concurrent_batches_are_atomic() -> Result<()> {
+    let (_dir, db) = setup()?;
+    let writers = (0..4)
+        .map(|id| {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                let batch = (0..10)
+                    .map(|i| json!({"chat_id":9,"id":2+10*id+i,"text":"concurrent"}))
+                    .collect::<Vec<_>>();
+                db.upsert_messages("a", &batch)
+            })
+        })
+        .collect::<Vec<_>>();
+    for writer in writers {
+        writer.join().unwrap()?;
+    }
+    assert!(
+        db.upsert_messages(
+            "a",
+            &[
+                json!({"chat_id":9,"id":100,"text":"rolledback"}),
+                json!({"chat_id":9})
+            ]
+        )
+        .is_err()
+    );
+    assert_eq!(
+        rows(&db, "SELECT synced_messages_count FROM chats")?,
+        json!([[41]])
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'concurrent'"
+        )?,
+        json!([[40]])
+    );
+    assert_eq!(
+        rows(&db, "SELECT count(*) FROM messages WHERE msg_id=100")?,
+        json!([[0]])
+    );
+    Ok(())
+}
+
+#[test]
+fn removal_rejects_late_transcription_and_story_keys_are_separate() -> Result<()> {
+    let (_dir, db) = setup()?;
+    let v = json!({"text":"first"});
+    db.save_transcript("a", 9, 1, 33, &v)?;
+    db.save_transcript("a", 9, -1, 33, &v)?;
+    db.upsert_messages("a", &[json!({"id":1,"chat_id":9,"media":null})])?;
+    assert!(db.save_transcript("a", 9, 1, 33, &v).is_err());
+    assert!(db.transcript("a", 9, 1, 33)?.is_none());
+    assert!(db.transcript("a", 9, -1, 33)?.is_some());
+    db.lock()?.execute(
+        "INSERT INTO transcripts_fts(transcripts_fts,rank) VALUES('integrity-check',1)",
+        [],
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn paths_are_private_and_not_links() -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let (dir, db) = setup()?;
+    for suffix in ["", "-wal", "-shm"] {
+        let file = dir.path().join(format!("mirror.sqlite3{suffix}"));
+        assert_eq!(file.metadata()?.mode() & 0o777, 0o600);
+    }
+    let other = tempfile::tempdir()?;
+    let file = other.path().join("mirror.sqlite3");
+    symlink(&db.file, &file)?;
+    assert!(Mirror::open(other.path()).is_err());
+    fs::remove_file(&file)?;
+    fs::hard_link(&db.file, &file)?;
+    assert!(Mirror::open(other.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn out_of_scope_edit_invalidates_pending_work() -> Result<()> {
+    let (_dir, db) = setup()?;
+    let start = Instant::now();
+    db.live_edit("a", 9, 1, None)?;
+    db.upsert_snapshot(
+        "a",
+        &[json!({"id":1,"chat_id":9,"media":{"source_id":33}})],
+        start,
+    )?;
+    assert!(
+        db.save_transcript("a", 9, 1, 33, &json!({"text":"late"}))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_unmarked_database_and_repairs_native_indexes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let foreign = Connection::open(dir.path().join("mirror.sqlite3"))?;
+    foreign.execute_batch(
+        "CREATE TABLE chats(account TEXT, chat_id INTEGER); INSERT INTO chats VALUES ('a',9);",
+    )?;
+    assert!(Mirror::open(dir.path()).is_err());
+    assert_eq!(
+        foreign.query_row("SELECT chat_id FROM chats", [], |row| row.get::<_, i64>(0))?,
+        9
+    );
+    let (own, db) = setup()?;
+    db.lock()?.execute_batch("DROP TABLE messages_fts")?;
+    drop(db);
+    let db = Mirror::open(own.path())?;
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'budget'"
+        )?,
+        json!([[1]])
+    );
+    Ok(())
+}
+
+#[test]
+fn label_cannot_rebind_an_existing_history() -> Result<()> {
+    let (_dir, db) = setup()?;
+    db.bind("a", 10, Some("user"), "User", false)?;
+    db.bind("a", 10, None, "New name", true)?;
+    assert!(db.bind("a", 11, Some("other"), "Other", false).is_err());
+    assert_eq!(
+        rows(&db, "SELECT user_id,name,is_premium FROM accounts")?,
+        json!([[10, "New name", 1]])
+    );
+    Ok(())
+}

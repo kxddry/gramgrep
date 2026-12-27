@@ -1,33 +1,21 @@
-# Secrets and local environment files
+/target/
 .env
 .env.*
 !.env.example
-
-# Telethon session files and local state
-*.session
 *.session*
-data/
-*.sqlite
 *.sqlite*
 *.db
 *.db-*
-audit.jsonl
 *.jsonl
+data/
 downloads/
-
-# Python, uv, build artifacts, and caches
-.venv/
-dist/
-build/
-*.egg-info/
-.ruff_cache/
-.pytest_cache/
-__pycache__/
-*.pyc
-*.pyo
-
-# Logs, backups, and OS metadata
 *.log
 *.bak
 *.tmp
 .DS_Store
+# Local artifacts in existing checkouts
+.venv/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+dist/

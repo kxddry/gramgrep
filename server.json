@@ -1,22 +1,12 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.kxddry/tg-mcp",
-  "title": "tg-mcp",
-  "description": "Self-hosted Telegram MCP server for chat history, files and voice notes. Read-only by default.",
-  "version": "2.1.1",
-  "websiteUrl": "https://ivakudry.me/tg-mcp",
+  "name": "io.github.kxddry/gramforge",
+  "title": "Gramforge",
+  "description": "Native Telegram MCP server with a private SQLite mirror for chat history, files and voice notes.",
+  "version": "0.1.0",
   "repository": {
     "url": "https://github.com/kxddry/tg-mcp",
     "source": "github",
     "id": "1497011017"
-  },
-  "icons": [
-    {
-      "src": "https://raw.githubusercontent.com/kxddry/tg-mcp/main/docs/assets/tg-mcp-mark.svg",
-      "mimeType": "image/svg+xml",
-      "sizes": [
-        "any"
-      ]
-    }
-  ]
+  }
 }

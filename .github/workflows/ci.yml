@@ -1,132 +1,124 @@
-name: CI
+name: Gramforge
 
 on:
   push:
     branches: [main]
+    tags: ['gramforge-v*']
   pull_request:
   workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 
 permissions:
   contents: read
 
 env:
-  TEST_ADD_MCP: '1'
+  CARGO_TERM_COLOR: always
 
 jobs:
-  windows:
-    name: Windows
-    runs-on: windows-2025
+  lint:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: shellcheck install.sh
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Validate release version
+        if: github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^gramforge-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version="$(cargo +stable metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "gramforge").version')"
+          [[ "$GITHUB_REF_NAME" == "gramforge-v$version" ]]
+          jq -e --arg version "$version" '.version == $version' server.json
+
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          enable-cache: true
-      - run: uv sync --locked
-      - name: Install video tools
-        run: |
-          if (!(Get-Command ffmpeg.exe -ErrorAction SilentlyContinue)) {
-            choco install ffmpeg --no-progress --yes
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-          ffmpeg -version
-          ffprobe -version
-      - run: uv run pytest -q --tb=short
-      - name: Check packaged CLI
-        run: |
-          uv build
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $wheel = (Get-Item dist/*.whl).FullName
-          $notes = uv tool run --isolated --from $wheel tg-mcp update --changelog
-          if ($LASTEXITCODE -or $notes[0] -ne '# Changelog') { throw 'Missing release notes' }
-      - name: Install and verify the Windows release
-        if: github.event_name == 'push' && !cancelled()
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --locked --bin gramforge
+      - run: cargo +stable test --locked
+      - name: Test Windows installer with local fixtures
+        if: runner.os == 'Windows'
         shell: powershell
-        env:
-          UV_TOOL_DIR: ${{ runner.temp }}\tg tools
-          UV_TOOL_BIN_DIR: ${{ runner.temp }}\tg bin
         run: |
-          & .\install.ps1 -NoSetup
-          & .\install.ps1 -NoSetup
-          $exe = Join-Path $env:UV_TOOL_BIN_DIR 'tg-mcp.exe'
-          $snippet = & $exe config --client claude-desktop --mode stdio
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $config = $snippet | Select-Object -Skip 1 | Out-String | ConvertFrom-Json
-          $command = $config.mcpServers.telegram.command
-          if (!(Test-Path -LiteralPath $command -PathType Leaf)) { throw "Missing launcher: $command" }
-          $stable = & $command --version
-          if ($LASTEXITCODE -or !$stable) { throw 'Could not verify the installed version' }
-          Write-Host $stable
-          & .\install.ps1 -Uninstall -DryRun
-          if (!(Test-Path -LiteralPath $exe)) { throw 'Preview removed the launcher' }
+          $env:GRAMFORGE_BIN_DIR = Join-Path $env:RUNNER_TEMP 'Gramforge test'
+          $exe = Join-Path $env:GRAMFORGE_BIN_DIR 'gramforge.exe'
+          $fixture = (Resolve-Path 'target/debug/gramforge.exe').Path
+          $hash = (Get-FileHash $fixture).Hash.ToLowerInvariant()
+          function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing) {
+            if ($Uri.EndsWith('/SHA256SUMS')) {
+              Set-Content -LiteralPath $OutFile -Encoding ASCII -Value "$hash  gramforge-x86_64-pc-windows-msvc.exe"
+            } else {
+              Copy-Item -LiteralPath $fixture -Destination $OutFile -Force
+            }
+          }
+          & .\install.ps1
+          & .\install.ps1
+          $hash = '0' * 64
+          try {
+            & .\install.ps1
+            throw 'Accepted a bad checksum'
+          } catch {
+            if ($_.Exception.Message -ne 'Checksum mismatch') { throw }
+          }
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash $fixture).Hash) { throw 'Binary changed' }
           & .\install.ps1 -Uninstall
-          if (Test-Path -LiteralPath $exe) { throw 'Uninstall left the launcher behind' }
+          if (Test-Path -LiteralPath $exe) { throw 'Uninstall failed' }
+      - name: Build native release
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable build --release --locked --target "$TARGET" --bin gramforge
+          suffix=''
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          mkdir artifacts
+          cp "target/$TARGET/release/gramforge$suffix" "artifacts/gramforge-$TARGET$suffix"
+          "artifacts/gramforge-$TARGET$suffix" --version
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag'
+        with:
+          name: gramforge-${{ matrix.target }}
+          path: artifacts/gramforge-*
+          if-no-files-found: error
 
-          # An existing preview cannot update its own running exe. Exercise the
-          # one-time migration with a real uv receipt in a separate tool directory.
-          $env:UV_TOOL_DIR += ' preview'
-          $env:UV_TOOL_BIN_DIR += ' preview'
-          $preview = '30d5ed091cfa73a05832025de9cc1e866d5942f1'
-          uv tool install --quiet --no-config --python 3.13 "git+https://github.com/kxddry/tg-mcp@$preview"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $exe = Join-Path $env:UV_TOOL_BIN_DIR 'tg-mcp.exe'
-          if ((& $exe --version) -ne 'tg-mcp 1.5.0') { throw 'Expected the Windows preview' }
-          & .\install.ps1 -NoSetup
-          if ((& $exe --version) -ne $stable) { throw 'The preview did not upgrade to stable' }
-          & .\install.ps1 -Uninstall
-
-  check:
-    name: Lint, Typecheck & Test
-    runs-on: ubuntu-26.04
-
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [lint, native]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@v4
         with:
-          persist-credentials: false
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-
-      - name: Sync dependencies
-        run: uv sync --locked
-
-      - name: Lint (ruff)
-        run: uv run ruff check tg_mcp tests
-
-      - name: Format check (ruff)
-        run: uv run ruff format --check tg_mcp tests
-
-      - name: Typecheck (ty)
-        run: uv run ty check tg_mcp
-
-      - name: Check installer and video tools
+          pattern: gramforge-*
+          merge-multiple: true
+      - name: Publish binaries and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if ! command -v ffprobe || ! command -v ffmpeg || ! command -v shellcheck; then
-            # Use the Ubuntu packages and ignore unrelated runner repositories.
-            sources=/etc/apt/sources.list.d/ubuntu.sources
-            [[ -s "$sources" ]]
-            apt_options=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
-            sudo apt-get "${apt_options[@]}" update
-            sudo apt-get "${apt_options[@]}" install -y --no-install-recommends ffmpeg shellcheck
-          fi
-          shellcheck install.sh
-          ffmpeg -version
-          ffprobe -version
-
-      - name: Run tests (pytest)
-        run: uv run pytest
-
-      - name: Verify installed release notes
-        run: |
-          set -euo pipefail
-          uv build
-          uv tool run --isolated --from dist/*.whl tg-mcp update --changelog | cmp CHANGELOG.md -
+          sha256sum gramforge-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --latest SHA256SUMS gramforge-*

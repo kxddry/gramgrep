@@ -1,0 +1,364 @@
+use super::*;
+use std::io::{Cursor, Write};
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+fn zip(parts: &[(&str, &str)]) -> Vec<u8> {
+    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+    for &(key, text) in parts {
+        archive
+            .start_file(
+                key,
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        archive.write_all(text.as_bytes()).unwrap();
+    }
+    archive.finish().unwrap().into_inner()
+}
+
+fn inspect(bytes: &[u8], name: &str) -> Result<Value> {
+    document(bytes, name, "application/octet-stream")
+}
+
+#[test]
+fn text_encodings_controls_and_utf8_limit() -> Result<()> {
+    let text = "# Привет\n\nstatus\n";
+    for filename in ["README", "article.MD", "a.rs"] {
+        let utf8 = format!("\u{feff}{text}\u{202e}");
+        let mut utf16 = vec![0xff, 0xfe];
+        utf16.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(inspect(utf8.as_bytes(), filename)?["text"], text);
+        assert_eq!(inspect(&utf16, filename)?["text"], text);
+    }
+    let long = inspect(format!("x{}", "好".repeat(TEXT_LIMIT)).as_bytes(), "a.md")?;
+    assert_eq!(long["truncated"], true);
+    assert_eq!(long["text"].as_str().unwrap().len(), TEXT_LIMIT - 2);
+    assert!(
+        inspect(b"bad\0\xff", "bad.txt")
+            .unwrap_err()
+            .to_string()
+            .starts_with("NOT_TEXT")
+    );
+    Ok(())
+}
+
+#[test]
+fn html_filters_hidden_active_and_inline_images() -> Result<()> {
+    let body = format!(
+        r#"<head><title>hidden</title></head><body><script>leak()</script><p>A &amp; B</p><img alt="Logo" src="data:image/jpeg;base64,{}"><noscript>hidden</noscript><div hidden>secret</div><div style="display: none">secret</div><div>data:image/png;base64,QQ==</div><b>End</b><p>data:image;base64,QQ==</p><img alt="DATA:IMAGE/png;CHARSET=utf-8;base64,QUJD
+RDE="><p>data:image/svg+xml;base64,YWJj
+ZGVmZA==
+Conclusion</p></body>"#,
+        "A".repeat(120_000)
+    );
+    let out = document(body.as_bytes(), "web", "Text/HTML; charset=utf-8")?;
+    assert_eq!(out["text"], "A & B\nLogo\nEnd\nConclusion");
+    assert_eq!(out["truncated"], false);
+    Ok(())
+}
+
+#[test]
+fn archive_lists_only_and_checks_directory_first() -> Result<()> {
+    let keys: Vec<_> = (0..160).map(|i| format!("../x{i}")).collect();
+    let mut data = zip(&keys
+        .iter()
+        .map(|k| (k.as_str(), "secret"))
+        .collect::<Vec<_>>());
+    let out = inspect(&data, "a.zip")?;
+    assert_eq!(out["entries"][0]["unsafe_name"], true);
+    assert_eq!(out["entry_count"], 160);
+    assert_eq!(out["entries"].as_array().unwrap().len(), 128);
+    assert_eq!(out["truncated"], true);
+    assert!(!out.to_string().contains("secret"));
+    let end = data.len() - 22;
+    data[end + 8..end + 12].copy_from_slice(&[1, 16, 1, 16]);
+    assert!(
+        inspect(&data, "a.zip")
+            .unwrap_err()
+            .to_string()
+            .starts_with("ARCHIVE_LIMIT")
+    );
+    assert!(inspect(b"bad", "a.zip").is_err());
+    Ok(())
+}
+
+#[test]
+fn word_handles_runs_tables_and_rejects_bad_parts() -> Result<()> {
+    let word = |xml: &str| inspect(&zip(&[("word/document.xml", xml)]), "a.docx");
+    let good = word(
+        r#"<w:document xmlns:w="urn:word"><w:p><w:r><w:t>Добрый </w:t></w:r><w:r><w:t>день &amp; &#65;</w:t></w:r></w:p><w:tr><w:tc><w:p><w:t>A</w:t></w:p></w:tc><w:tc><w:t>B</w:t></w:tc></w:tr></w:document>"#,
+    )?;
+    assert_eq!(good["text"], "Добрый день & A\nA\tB");
+    for bad in [
+        "<!DOCTYPE p [<!ENTITY x SYSTEM 'file:///nonexistent'>]><p><t>&x;</t></p>",
+        "<p><t>&unknown;</t></p>",
+        "<p><t>unfinished",
+        "<p></r>",
+        "<p/><p/>",
+    ] {
+        assert!(
+            word(bad)
+                .unwrap_err()
+                .to_string()
+                .starts_with("INVALID_DOCUMENT")
+        );
+    }
+    assert!(
+        word(&format!("<t>{}</t>", "0".repeat(250_000)))
+            .unwrap_err()
+            .to_string()
+            .starts_with("ARCHIVE_LIMIT")
+    );
+    let long = word(&format!(
+        "<p>{}</p>",
+        (0..3000)
+            .map(|i| format!("<t>бюджет {i}</t>"))
+            .collect::<String>()
+    ))?;
+    assert_eq!(long["truncated"], true);
+    assert!(long["text"].as_str().unwrap().len() <= TEXT_LIMIT);
+    Ok(())
+}
+
+#[test]
+fn spreadsheet_reads_visible_local_cells_without_evaluating_formulas() -> Result<()> {
+    let data = zip(&[
+        (
+            "xl/workbook.xml",
+            r#"<wb xmlns:r="urn:rels"><sheet name="Q2" r:id="r1"/><sheet name="Hidden" state="hidden" r:id="r2"/><sheet name="External" r:id="r3"/></wb>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<rels><Relationship Id="r1" Target="/xl/worksheets/report.xml"/><Relationship Id="r2" Target="worksheets/other.xml"/><Relationship Id="r3" TargetMode="External" Target="worksheets/other.xml"/></rels>"#,
+        ),
+        (
+            "xl/sharedStrings.xml",
+            "<sst><si><r><t>Про</t></r><r><t>ект</t></r></si></sst>",
+        ),
+        (
+            "xl/worksheets/report.xml",
+            r#"<sheet><row><c r="A1" t="s"><v>0</v></c><c r="C1" t="inlineStr"><is><t>Label</t></is></c></row><row><c r="A2"><f>WEB()</f><v>42</v></c><c r="C2" t="b"><v>1</v></c></row></sheet>"#,
+        ),
+        ("xl/worksheets/other.xml", "invalid part must not be read"),
+    ]);
+    let out = inspect(&data, "a.xlsx")?;
+    assert_eq!(out["sheets"], json!(["Q2"]));
+    assert_eq!(out["text"], "[Q2]\nA1=Проект\tC1=Label\nA2=42\tC2=TRUE");
+    Ok(())
+}
+
+#[test]
+fn extracts_pdf_pages() -> Result<()> {
+    use pdf_extract::{Document, Stream, dictionary};
+    let mut doc = Document::with_version("1.5");
+    let pages = doc.new_object_id();
+    let font =
+        doc.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Courier"});
+    let content = doc.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 14 Tf 50 450 Td (Preview) Tj ET".to_vec(),
+    ));
+    let page = doc.add_object(
+        dictionary! {"Type"=>"Page","Parent"=>pages,"Contents"=>content,
+        "Resources"=>dictionary!{"Font"=>dictionary!{"F1"=>font}}},
+    );
+    doc.objects.insert(
+        pages,
+        dictionary! {"Type"=>"Pages","Kids"=>vec![page.into()],"Count"=>1,
+        "MediaBox"=>vec![0.into(),0.into(),600.into(),800.into()]}
+        .into(),
+    );
+    let root = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+    doc.trailer.set("Root", root);
+    let mut bytes = vec![];
+    doc.save_to(&mut bytes)?;
+    let preview = inspect(&bytes, "a.pdf")?;
+    assert_eq!(preview["pages"], 1);
+    assert_eq!(preview["text"], "--- Page 1 ---\nPreview");
+    assert!(inspect(b"broken", "a.pdf").is_err());
+    Ok(())
+}
+
+fn installed() -> bool {
+    ["ffmpeg", "ffprobe"].iter().all(|bin| {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|dir| {
+            dir.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX))
+                .is_file()
+        })
+    })
+}
+
+async fn clip(input: &str, filter: &str, offset: bool, gif: bool) -> Result<Vec<u8>> {
+    let dir = tempfile::tempdir()?;
+    let file = dir
+        .path()
+        .join(if gif { "sample.gif" } else { "sample.mp4" });
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .kill_on_drop(true)
+        .args(["-v", "error", "-nostdin", "-filter_threads", "1"]);
+    if offset {
+        cmd.args(["-itsoffset", "0.5"]);
+    }
+    cmd.args(["-f", "lavfi", "-i", input]);
+    if offset {
+        cmd.args([
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=8000:cl=mono:d=2",
+            "-c:a",
+            "aac",
+        ]);
+    }
+    cmd.args(["-vf", filter, "-fps_mode", "vfr", "-threads", "1"]);
+    if !gif {
+        cmd.args(["-c:v", "mpeg4", "-g", "8"]);
+    }
+    let status =
+        tokio::time::timeout(std::time::Duration::from_secs(15), cmd.arg(&file).status()).await??;
+    ensure!(status.success(), "Could not generate test media.");
+    Ok(std::fs::read(file)?)
+}
+
+#[tokio::test]
+async fn vfr_held_frame_and_manifest_round_trip() -> Result<()> {
+    if !installed() {
+        return Ok(());
+    }
+    let bytes = clip(
+        "color=c=gray:s=320x180:r=60:d=8",
+        "select='gte(t,7)+lt(t,7)*not(mod(n,12))'",
+        false,
+        false,
+    )
+    .await?;
+    let overview = video(&bytes, &json!({})).await?;
+    assert_eq!(overview.data["selection"], "adaptive");
+    assert_eq!(overview.data["frames"], 2);
+    assert_eq!(overview.data["frame_manifest"][1]["time_sec"], 7.983333);
+    for (at, expected) in [
+        (0.0, 0.0),
+        (2.09, 2.0),
+        (7.997, 7.983333),
+        (7.983333, 7.983333),
+    ] {
+        let frame = video(&bytes, &json!({"at_sec":at})).await?;
+        assert_eq!(frame.data["selection"], "frame");
+        assert_eq!(frame.data["time_sec"], expected);
+        assert_eq!(
+            frame.data["frame_manifest"][0]["bbox"],
+            json!([0, 0, 320, 180])
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn interval_and_short_overlay_have_real_pts_and_bboxes() -> Result<()> {
+    if !installed() {
+        return Ok(());
+    }
+    let bytes = clip(
+        "color=c=gray:s=320x180:r=30:d=8",
+        "drawbox=x=80:y=50:w=120:h=50:c=red:t=fill:enable='between(t,2.733,2.79)'",
+        false,
+        false,
+    )
+    .await?;
+    let adaptive = video(&bytes, &json!({})).await?;
+    assert_eq!(adaptive.data["frames"], 3);
+    let flash = &adaptive.data["frame_manifest"][1];
+    assert!((2.733..2.79).contains(&flash["time_sec"].as_f64().unwrap()));
+    let sheet = image::load_from_memory(&adaptive.images[0])?.into_rgb8();
+    let bbox = flash["bbox"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect::<Vec<_>>();
+    let pixel = sheet.get_pixel((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2);
+    assert!(pixel[0] > pixel[2].saturating_add(100));
+    assert!(
+        (bbox[3]..bbox[3] + 30)
+            .any(|y| (bbox[2] - 102..bbox[2]).any(|x| sheet.get_pixel(x, y)[0] > 190))
+    );
+    let out = video(&bytes, &json!({"start_sec":2.1,"end_sec":7.1,"frames":16})).await?;
+    assert_eq!(out.data["selection"], "uniform");
+    assert_eq!(out.data["frames"], 16);
+    assert_eq!(out.data["frame_manifest"][0]["time_sec"], 2.1);
+    assert_eq!(out.data["frame_manifest"][15]["time_sec"], 7.066667);
+    let jpeg = image::load_from_memory(&out.images[0])?;
+    assert!(jpeg.width().max(jpeg.height()) <= 1664);
+    assert_eq!(out.data["width"], jpeg.width());
+    assert_eq!(out.data["height"], jpeg.height());
+    Ok(())
+}
+
+#[tokio::test]
+async fn display_aspect_and_submillisecond_round_trip() -> Result<()> {
+    if !installed() {
+        return Ok(());
+    }
+    let bytes = clip("testsrc2=s=160x90:r=30:d=1", "setsar=2/1", false, false).await?;
+    let out = video(&bytes, &json!({"frames":3,"start_sec":0.03,"end_sec":0.12})).await?;
+    for (i, t) in [0.033333, 0.066667, 0.1].into_iter().enumerate() {
+        let tile = &out.data["frame_manifest"][i];
+        assert_eq!(tile["time_sec"], t);
+        let shot = video(&bytes, &json!({"at_sec":t})).await?;
+        assert_eq!(shot.data["time_sec"], t);
+        assert_eq!(shot.data["timecode"], tile["timecode"]);
+        assert_eq!(
+            shot.data["frame_manifest"][0]["bbox"],
+            json!([0, 0, 320, 90])
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn offsets_sparse_seeks_still_size_and_animation() -> Result<()> {
+    if !installed() {
+        return Ok(());
+    }
+    let shifted = clip("testsrc2=s=240x136:r=8:d=1", "null", true, false).await?;
+    let out = video(&shifted, &json!({"frames":3})).await?;
+    assert_eq!(out.data["has_audio"], true);
+    assert_eq!(out.data["frame_manifest"][0]["time_sec"], 0.5);
+    assert_eq!(out.data["frame_manifest"][2]["time_sec"], 1.375);
+    assert!(video(&shifted, &json!({"at_sec":0.1})).await.is_err());
+    let long = clip("color=c=gray:s=96x160:r=2:d=61", "null", false, false).await?;
+    let sparse = video(&long, &json!({})).await?;
+    assert_eq!(sparse.data["selection"], "sparse");
+    assert_eq!(sparse.data["frames"], 2);
+    assert_eq!(sparse.data["frame_manifest"][1]["time_sec"], 60.5);
+    let big = clip("color=c=gray:s=3200x1800:r=2:d=1", "null", false, false).await?;
+    let still = video(&big, &json!({"at_sec":0.62})).await?;
+    assert_eq!(still.data["time_sec"], 0.5);
+    assert_eq!(
+        still.data["frame_manifest"][0]["bbox"],
+        json!([0, 0, 2560, 1440])
+    );
+    let gif = clip("testsrc2=s=160x96:r=8:d=2", "null", false, true).await?;
+    let animation = video(&gif, &json!({})).await?;
+    assert_eq!(animation.data["selection"], "adaptive");
+    assert!(animation.data["frames"].as_u64().unwrap() >= 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_playlists_corrupt_streams_and_excess_input() {
+    if !installed() {
+        return;
+    }
+    for payload in [
+        "ffconcat version 1.0\nfile 'file:///nonexistent'\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nhttps://invalid.invalid/seg.ts\n",
+        "random",
+    ] {
+        let err = video(payload.as_bytes(), &json!({})).await.err().unwrap();
+        assert!(err.to_string().starts_with("VIDEO_DECODE_FAILED"));
+    }
+    assert!(video(&vec![0; INPUT_LIMIT + 1], &json!({})).await.is_err());
+}
