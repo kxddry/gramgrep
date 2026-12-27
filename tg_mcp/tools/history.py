@@ -208,18 +208,6 @@ async def special_history(
 
     meta: dict[str, Any] = {"order": "desc"}
     if not calls:
-        await attach_transcripts(
-            ctx,
-            label,
-            client,
-            entity,
-            selected,
-            originals,
-            TranscriptBudget(timer),
-            premium=getattr(rt, "is_premium", False),
-            sync_to_db=sync_to_db,
-            include_source="transcript_source" in includes,
-        )
         await add_details(ctx, label, client, entity, selected, entities, includes, meta)
     if sync_to_db and selected:
         seen = {m["chat_id"] for m in selected}
@@ -232,6 +220,20 @@ async def special_history(
             "upsert_messages",
             label,
             [message_to_mirror_row(label, m) for m in selected],
+            snapshot_started=timer.started_monotonic,
+        )
+    if not calls:
+        await attach_transcripts(
+            ctx,
+            label,
+            client,
+            entity,
+            selected,
+            originals,
+            TranscriptBudget(timer),
+            premium=getattr(rt, "is_premium", False),
+            sync_to_db=sync_to_db,
+            include_source="transcript_source" in includes,
         )
     if "reactions" not in includes:
         for item in selected:

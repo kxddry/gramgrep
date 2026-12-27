@@ -368,6 +368,10 @@ def poll_option_token(option: bytes) -> str:
     return "hex:" + option.hex()
 
 
+def temporary_message(msg: Any) -> bool:
+    return bool(getattr(msg, "ttl_period", None) or getattr(getattr(msg, "media", None), "ttl_seconds", None))
+
+
 def media_source_id(obj: Any) -> str | None:
     """Identify an immutable Telegram document, including media on a story."""
     media = getattr(obj, "media", obj)
@@ -1546,6 +1550,10 @@ def serialize_message(
         "views": getattr(msg, "views", None),
         "forwards": getattr(msg, "forwards", None),
     }
+
+    if out["media"] and out["media"]["type"] in {"voice", "video_note"} and not temporary_message(msg):
+        if source := media_source_id(msg):
+            out["media"]["source_id"] = source
 
     pinned_val = getattr(msg, "pinned", None)
     if pinned_val is None:

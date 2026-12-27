@@ -84,7 +84,7 @@ async def test_live_event_queue_privacy_redaction_and_cache(running, monkeypatch
         msg.out = out
         event = NS(message=msg, chat_id=cid, chat=client.entities[cid])
         await ctx.syncer._handle_message_event(rt, event, kind=kind)
-        await asyncio.wait_for(worker.queue.join(), 2)
+        await asyncio.wait_for(worker.queues["main"].join(), 2)
 
     await emit(101, "edit")
     await emit(101, out=True)
@@ -106,23 +106,23 @@ async def test_recheck_topic_and_policy_before_upload(running, monkeypatch):
     ctx, client, _ = running
     worker = ctx.syncer.auto_stt
     row = {"chat_id": 103, "msg_id": 103, "media_type": "voice", "topic_id": 7, "out": False}
-    worker.submit("main", row, None)
-    worker.submit("main", row, None)
-    worker.submit("main", dict(row, msg_id=104, topic_id=8), None)
+    worker.submit("main", row, None, f"document:{row['msg_id']}")
+    worker.submit("main", row, None, f"document:{row['msg_id']}")
+    worker.submit("main", dict(row, msg_id=104, topic_id=8), None, "document:104")
     assert worker.status()["pending"] == 1
     client.messages_by_chat[103][0].reply_to.reply_to_msg_id = 8
     client.messages_by_chat[103][0].reply_to.reply_to_top_id = 8
-    await worker.queue.join()
-    worker.submit("main", row, None)
+    await worker.queues["main"].join()
+    worker.submit("main", row, None, f"document:{row['msg_id']}")
     ctx.policy = ChatAccessPolicy(["103:9"])
-    await worker.queue.join()
+    await worker.queues["main"].join()
     assert not any(c[0] == "download_media" for c in client.calls)
     assert not ctx.audit.path.exists()
     assert not ctx.mirror.get_transcript("main", 103, 103)
 
 
 async def test_bounded_queue_and_redacted_failure(running, monkeypatch):
-    ctx, _, _ = running
+    ctx, client, rt = running
     worker = ctx.syncer.auto_stt
     row = {"chat_id": 101, "msg_id": 101, "media_type": "voice", "topic_id": None, "out": False}
 
@@ -130,11 +130,12 @@ async def test_bounded_queue_and_redacted_failure(running, monkeypatch):
         raise OSError("sensitive provider")
 
     monkeypatch.setattr(ctx.audit, "log", no_audit)
-    worker.submit("main", row, None)
-    await worker.queue.join()
+    event = NS(message=client.messages_by_chat[101][0], chat=client.entities[101], chat_id=101)
+    await ctx.syncer._handle_message_event(rt, event, kind="new")
+    await worker.queues["main"].join()
     assert worker.status()["failed"] == 1 and "sensitive" not in str(worker.status())
     for i in range(50):
-        worker.submit("main", dict(row, msg_id=i + 1), None)
+        worker.submit("main", dict(row, msg_id=i + 1), None, f"document:{i + 1}")
     assert worker.status()["pending"] == 16 and worker.status()["dropped"] == 34
     await ctx.syncer.stop()
     assert worker.status()["pending"] == 0 and not worker.status()["running"]

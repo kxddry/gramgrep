@@ -1344,28 +1344,20 @@ async def run_doctor(
         )
 
     if cfg is not None:
-        if cfg.transcribe.configured:
-            checks.append(
-                DoctorCheck(
-                    name="transcribe",
-                    status="PASS",
-                    summary=f"Configured (engine={cfg.transcribe.engine}, model={cfg.transcribe.model})",
-                    details={
-                        "configured": True,
-                        "engine": cfg.transcribe.engine,
-                        "model": cfg.transcribe.model,
-                    },
-                )
+        speech = cfg.transcribe
+        enabled = speech.configured or cfg.telegram_voice_enabled or bool(speech.auto_chats)
+        checks.append(
+            DoctorCheck(
+                name="transcribe",
+                status="PASS" if enabled else "WARN",
+                summary=(
+                    f"External={speech.model if speech.configured else 'off'}, "
+                    f"Telegram on read={'on' if cfg.telegram_voice_enabled else 'off'}, "
+                    f"background={speech.auto_provider if speech.auto_chats else 'off'}"
+                ),
+                details=cfg.transcription_status(),
             )
-        else:
-            checks.append(
-                DoctorCheck(
-                    name="transcribe",
-                    status="WARN",
-                    summary="Not configured (optional; set TELEGRAM_TRANSCRIBE_OPENAI_API_KEY for voice STT)",
-                    details={"configured": False, "engine": cfg.transcribe.engine},
-                )
-            )
+        )
 
         if offline:
             checks.append(

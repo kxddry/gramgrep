@@ -986,13 +986,14 @@ class _Transcript(NamedTuple):
     model: str
     segments: list[dict[str, Any]]
     source_id: str | None
+    cached: bool = False
 
     def matches(self, source: str | None) -> bool:
         # Legacy cache rows predate Telegram document IDs.
         return self.source_id is None or self.source_id == source
 
-    def fields(self, *, cached: bool, timestamps: bool) -> dict[str, Any]:
-        data: dict[str, Any] = {"transcript": self.text, "cached": cached, "model": self.model}
+    def fields(self, *, timestamps: bool) -> dict[str, Any]:
+        data: dict[str, Any] = {"transcript": self.text, "cached": self.cached, "model": self.model}
         if timestamps:
             data["segments"] = self.segments
         return data
@@ -1024,20 +1025,21 @@ async def _get_cached_transcript(
     segments = row.get("segments") or []
     if not text.strip() or (timestamps and not segments):
         return None
-    return _Transcript(text, row.get("model") or ctx.config.transcribe.model, segments, row.get("source_id"))
+    return _Transcript(
+        text, row.get("model") or ctx.config.transcribe.model, segments, row.get("source_id"), cached=True
+    )
 
 
 def _build_transcript_payload(
     *,
     transcript: _Transcript,
-    cached: bool,
     cid: int | None,
     msg_id: int | None,
     story_id: int | None,
     info: dict[str, Any] | None,
     timestamps: bool = False,
 ) -> dict[str, Any]:
-    data = transcript.fields(cached=cached, timestamps=timestamps)
+    data = transcript.fields(timestamps=timestamps)
     data.update(chat_id=cid, duration=(info or {}).get("duration"))
     if msg_id is not None:
         data["msg_id"] = int(msg_id)
@@ -1061,6 +1063,32 @@ def _speech_params(ctx: AppContext, timestamps: bool) -> dict[str, str]:
     return {"model": model, "response_format": "verbose_json", "timestamp_granularities[]": "segment"}
 
 
+async def _require_automatic_upload(
+    ctx: AppContext,
+    label: str,
+    cid: int | None,
+    cache_id: int,
+    source_id: str | None,
+    topic_id: int | None,
+    username: str | None,
+) -> None:
+    cfg = ctx.config.transcribe
+    if (
+        cfg.auto_provider != "external"
+        or not cfg.configured
+        or cid is None
+        or not ((label, cid, None) in cfg.auto_chats or (label, cid, topic_id) in cfg.auto_chats)
+    ):
+        raise TgMcpError("TRANSCRIBE_UNCONFIGURED", "External background transcription is disabled.")
+    await asyncio.to_thread(
+        ctx.mirror.require_current_recording, label, cid, cache_id, source_id=source_id, topic_id=topic_id
+    )
+    if cfg != ctx.config.transcribe or not ctx.config.mirror.sync_enabled:
+        raise TgMcpError("TRANSCRIBE_UNCONFIGURED", "Background transcription settings changed.")
+    require_tool_enabled(ctx.config.security, "media")
+    ctx.policy.check_access(chat_id=cid, username=username, topic_id=topic_id)
+
+
 async def _transcribe_local_file(
     ctx: AppContext,
     label: str,
@@ -1072,12 +1100,11 @@ async def _transcribe_local_file(
     audio_offset: float = 0.0,
     mime: str = "",
     automatic: bool = False,
+    topic_id: int | None = None,
+    username: str | None = None,
     timestamps: bool = False,
 ) -> _Transcript:
     """One audited provider request. Never retry a missing timestamp with a second upload."""
-    url = f"{ctx.config.transcribe.api_url.rstrip('/')}/audio/transcriptions"
-    headers = {"Authorization": f"Bearer {ctx.config.transcribe.api_key}"}
-    data = _speech_params(ctx, timestamps)
     timeout_sec = max(10.0, min(ctx.config.tool_timeout_sec - 3.0, 120.0))
     require_tool_enabled(ctx.config.security, "media")
     async with ctx.audit.operation(
@@ -1089,6 +1116,12 @@ async def _transcribe_local_file(
     ):
         async with httpx.AsyncClient(timeout=timeout_sec) as http:
             with audio_path.open("rb") as audio_fp:
+                # The recording or access rules can change during download and audio extraction.
+                if automatic:
+                    await _require_automatic_upload(ctx, label, cid, cache_id, source_id, topic_id, username)
+                url = f"{ctx.config.transcribe.api_url.rstrip('/')}/audio/transcriptions"
+                headers = {"Authorization": f"Bearer {ctx.config.transcribe.api_key}"}
+                data = _speech_params(ctx, timestamps)
                 files = {"file": (audio_path.name, audio_fp, mime or "application/octet-stream")}
                 try:
                     resp = await http.post(url, headers=headers, files=files, data=data)
@@ -1129,7 +1162,19 @@ async def _transcribe_local_file(
                 )
             if timestamps and not segments:
                 raise TgMcpError("TIMESTAMPS_UNAVAILABLE", "STT did not supply valid timed speech segments.")
-    if cid is not None and ctx.mirror is not None:
+    if automatic:
+        await asyncio.to_thread(
+            ctx.mirror.save_auto_transcript,
+            label,
+            cid,
+            cache_id,
+            data["model"],
+            transcript,
+            source_id=source_id,
+            topic_id=topic_id,
+            segments=segments,
+        )
+    elif cid is not None and ctx.mirror is not None:
         await asyncio.to_thread(
             safe_mirror_call,
             ctx.mirror,
@@ -1155,7 +1200,10 @@ async def transcribe_media(
     info: dict[str, Any],
     *,
     automatic: bool = False,
+    topic_id: int | None = None,
+    username: str | None = None,
     timestamps: bool = False,
+    force: bool = False,
 ) -> _Transcript:
     """Only voice/audio media or a locally extracted track may cross the STT boundary."""
     kind = info.get("type")
@@ -1165,36 +1213,48 @@ async def transcribe_media(
         raise TgMcpError(
             "TRANSCRIBE_UNCONFIGURED", "Audio transcription requires TELEGRAM_TRANSCRIBE_OPENAI_API_KEY."
         )
-    _speech_params(ctx, timestamps)
-    _check_media_size(info, MAX_TRANSCRIBE_BYTES)
-    with tempfile.TemporaryDirectory(prefix="tg_mcp_stt_") as tmpdir:
-        path = await _download_to_temp_file(
-            client,
-            downloadable,
-            Path(tmpdir),
-            f"audio{_pick_audio_ext(info)}",
-            max_bytes=MAX_TRANSCRIBE_BYTES,
-        )
-        mime = info.get("mime", "")
-        audio_offset = 0.0
-        if kind in _MOTION_TYPES:
-            async with ctx.decode_lock:
-                video = await motion.probe(path)
-                path = await motion.extract_audio(path, video)
-                audio_offset = video.audio_offset
-                mime = "audio/mpeg"
-        return await _transcribe_local_file(
-            ctx,
-            label,
-            cid,
-            cache_id,
-            path,
-            source_id=media_source_id(downloadable),
-            audio_offset=audio_offset,
-            mime=mime,
-            automatic=automatic,
-            timestamps=timestamps,
-        )
+    source = media_source_id(downloadable)
+    key = (label, cid, cache_id, source) if cid is not None and source else None
+    # Another transcribe, full inspect or background request can finish during the peer check.
+    async with ctx.video_cache.lock(key):
+        if key and not force:
+            cached = await _get_cached_transcript(ctx, label, cid, cache_id, timestamps=timestamps)
+            if cached and cached.source_id == source:
+                return cached
+        if automatic:
+            await _require_automatic_upload(ctx, label, cid, cache_id, source, topic_id, username)
+        _speech_params(ctx, timestamps)
+        _check_media_size(info, MAX_TRANSCRIBE_BYTES)
+        with tempfile.TemporaryDirectory(prefix="tg_mcp_stt_") as tmpdir:
+            path = await _download_to_temp_file(
+                client,
+                downloadable,
+                Path(tmpdir),
+                f"audio{_pick_audio_ext(info)}",
+                max_bytes=MAX_TRANSCRIBE_BYTES,
+            )
+            mime = info.get("mime", "")
+            audio_offset = 0.0
+            if kind in _MOTION_TYPES:
+                async with ctx.decode_lock:
+                    video = await motion.probe(path)
+                    path = await motion.extract_audio(path, video)
+                    audio_offset = video.audio_offset
+                    mime = "audio/mpeg"
+            return await _transcribe_local_file(
+                ctx,
+                label,
+                cid,
+                cache_id,
+                path,
+                source_id=source,
+                audio_offset=audio_offset,
+                mime=mime,
+                automatic=automatic,
+                topic_id=topic_id,
+                username=username,
+                timestamps=timestamps,
+            )
 
 
 async def _do_transcribe(
@@ -1212,16 +1272,16 @@ async def _do_transcribe(
     story_id: int | None,
     cached: _Transcript | None,
     timestamps: bool,
+    force: bool,
 ) -> str:
     if cached and not cached.matches(media_source_id(downloadable)):
         cached = None
     transcript = cached or await transcribe_media(
-        ctx, client, label, cid, cache_id, downloadable, info, timestamps=timestamps
+        ctx, client, label, cid, cache_id, downloadable, info, timestamps=timestamps, force=force
     )
     return ok_response(
         _build_transcript_payload(
             transcript=transcript,
-            cached=cached is not None,
             cid=cid,
             msg_id=msg_id,
             story_id=story_id,
@@ -1320,7 +1380,7 @@ async def _inspect_video(
         if cached and not cached.matches(source):
             cached = None
         if cached and not request.targeted:
-            extra.update(cached.fields(cached=True, timestamps=timestamps))
+            extra.update(cached.fields(timestamps=timestamps))
         try:
             if not ready:
                 raise TgMcpError("FFMPEG_UNAVAILABLE", "Video inspection requires ffmpeg and ffprobe.")
@@ -1355,7 +1415,7 @@ async def _inspect_video(
                                 audio_offset=preview.video.audio_offset,
                                 timestamps=timestamps,
                             )
-                            extra.update(transcript.fields(cached=False, timestamps=timestamps))
+                            extra.update(transcript.fields(timestamps=timestamps))
                         except (TgMcpError, httpx.HTTPError, TimeoutError) as exc:
                             if _is_rate_limit_exc(exc):
                                 raise
@@ -2364,7 +2424,6 @@ async def _handle_targets_batch(
             if cached_stt and not cached_stt.source_id and scoped is None and t_topic is None:
                 entry = _build_transcript_payload(
                     transcript=cached_stt,
-                    cached=True,
                     cid=cid,
                     msg_id=t_msg_id,
                     story_id=t_story_id,
@@ -2416,11 +2475,10 @@ async def _handle_targets_batch(
                 if cached_stt and not cached_stt.matches(media_source_id(downloadable)):
                     cached_stt = None
                 transcript = cached_stt or await transcribe_media(
-                    ctx, t_client, t_label, cid, cache_id, downloadable, info
+                    ctx, t_client, t_label, cid, cache_id, downloadable, info, force=force
                 )
                 entry = _build_transcript_payload(
                     transcript=transcript,
-                    cached=cached_stt is not None,
                     cid=cid,
                     msg_id=t_msg_id,
                     story_id=t_story_id,
@@ -2800,7 +2858,6 @@ async def tg_media_impl(
             return ok_response(
                 _build_transcript_payload(
                     transcript=cached_stt,
-                    cached=True,
                     cid=cid,
                     msg_id=msg_id,
                     story_id=story_id,
@@ -3085,6 +3142,7 @@ async def tg_media_impl(
                 story_id=story_id,
                 cached=cached_stt,
                 timestamps=timestamps,
+                force=force,
             )
 
         # action == "inspect"
@@ -3192,6 +3250,7 @@ async def tg_media_impl(
                     story_id=story_id,
                     cached=cached_audio,
                     timestamps=timestamps,
+                    force=force,
                 )
             return ok_response(
                 {"kind": kind, "transcribe_configured": False, "media": info},

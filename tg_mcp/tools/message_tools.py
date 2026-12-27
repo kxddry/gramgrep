@@ -168,6 +168,7 @@ async def _sync_messages_to_mirror(
     msgs: list[dict[str, Any]],
     *,
     force_pinned: bool = False,
+    snapshot_started: float,
 ) -> None:
     if mirror is None or not msgs:
         return
@@ -179,7 +180,9 @@ async def _sync_messages_to_mirror(
     if not rows:
         return
     if hasattr(mirror, "upsert_messages"):
-        await asyncio.to_thread(safe_mirror_call, mirror, "upsert_messages", account, rows)
+        await asyncio.to_thread(
+            safe_mirror_call, mirror, "upsert_messages", account, rows, snapshot_started=snapshot_started
+        )
     elif hasattr(mirror, "upsert_message"):
 
         def _write_each() -> None:
@@ -867,20 +870,6 @@ async def _fetch_single_chat_messages(
                 )
             )
 
-        if kind_norm != "scheduled":
-            await attach_transcripts(
-                ctx,
-                label,
-                client,
-                entity,
-                serialized,
-                raw_messages,
-                transcript_budget,
-                premium=getattr(runtime, "is_premium", False),
-                sync_to_db=sync_to_db,
-                include_source="transcript_source" in includes,
-            )
-
         await add_details(ctx, label, client, entity, serialized, sender_map, includes, extra_meta)
 
     except Exception as exc:
@@ -891,7 +880,11 @@ async def _fetch_single_chat_messages(
             await _sync_chats_to_mirror(ctx.mirror, label, [serialize_chat(entity)])
         if serialized:
             await _sync_messages_to_mirror(
-                ctx.mirror, label, serialized, force_pinned=(kind_norm == "pinned")
+                ctx.mirror,
+                label,
+                serialized,
+                force_pinned=(kind_norm == "pinned"),
+                snapshot_started=transcript_budget.timer.started_monotonic,
             )
         if cid is not None and ctx.mirror is not None and hasattr(ctx.mirror, "update_chat_coverage"):
             is_full_complete = (
@@ -921,6 +914,22 @@ async def _fetch_single_chat_messages(
                 if is_full_complete
                 else None,
             )
+
+    # Persist the live snapshot before waiting for speech. A concurrent edit must
+    # win over this snapshot and invalidate late results for the old recording.
+    if kind_norm != "scheduled":
+        await attach_transcripts(
+            ctx,
+            label,
+            client,
+            entity,
+            serialized,
+            raw_messages,
+            transcript_budget,
+            premium=getattr(runtime, "is_premium", False),
+            sync_to_db=sync_to_db,
+            include_source="transcript_source" in includes,
+        )
 
     if not inc_reactions:
         for message in serialized:

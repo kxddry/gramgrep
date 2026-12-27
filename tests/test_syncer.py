@@ -989,9 +989,9 @@ async def test_syncer_registers_with_pool_for_late_recovery_and_offloads_mirror_
     observed_threads: list[int] = []
 
     class TrackingMirror(MirrorStore):
-        def upsert_messages(self, account, messages, *, chat_id=None):
+        def upsert_messages(self, account, messages, **kwargs):
             observed_threads.append(threading.get_ident())
-            return super().upsert_messages(account, messages, chat_id=chat_id)
+            return super().upsert_messages(account, messages, **kwargs)
 
         def prune_old(self, retention_days=None):
             observed_threads.append(threading.get_ident())

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import threading
+import time
+from collections import deque
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,9 +19,12 @@ from tg_mcp.mirror_index import (
     ensure_message_index,
     repair_legacy_rows,
 )
+from tg_mcp.models import TgMcpError
 from tg_mcp.security import sanitize_name, sanitize_text
 from tg_mcp.speech import parse_segments_json, serialize_segments
 from tg_mcp.storage import open_state_db
+
+_RECENT_EDITS = 4096
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -341,6 +346,7 @@ class MirrorStore:
         self._retention_days = max(1, int(retention_days))
         self._lock = threading.RLock()
         self._closed = False
+        self._edits: deque[tuple[float, str, int, int]] = deque(maxlen=_RECENT_EDITS)
 
         self._conn = open_state_db(self._db_path, "mirror")
         try:
@@ -387,6 +393,19 @@ class MirrorStore:
                             "UPDATE transcripts SET origin='telegram' WHERE model='telegram' AND segments_json IS NULL"
                         )
                 ensure_message_index(self._conn)
+                # A replacement must not leave the previous document searchable under the same ID.
+                # This trigger belongs to the mirror writer and requires no migration on rollback.
+                self._conn.execute("""
+                    CREATE TEMP TRIGGER IF NOT EXISTS recording_changed AFTER UPDATE OF media_json ON messages
+                    WHEN old.media_type IN ('voice','video_note') AND old.media_json IS NOT new.media_json
+                    BEGIN
+                        DELETE FROM transcripts
+                        WHERE account=new.account AND chat_id=new.chat_id AND msg_id=new.msg_id
+                          AND source_id IS NOT NULL AND source_id IS NOT
+                            CASE WHEN json_valid(new.media_json)
+                                 THEN json_extract(new.media_json, '$.source_id') END;
+                    END
+                """)
                 if upgrade:
                     repair_legacy_rows(self._conn)
                     self._conn.execute("PRAGMA user_version=2")
@@ -886,6 +905,8 @@ class MirrorStore:
         *,
         chat_id: int | None = None,
         complete_pins: bool = False,
+        snapshot_started: float | None = None,
+        live_edit: bool = False,
     ) -> int:
         clean_account = sanitize_name(account)
         rows: list[dict[str, Any]] = []
@@ -940,6 +961,22 @@ class MirrorStore:
         if not rows and not complete_pins:
             return 0
         with self._lock, self._conn:
+            # History, pins and dialog pages may have been in flight when an edit arrived.
+            # Discard stale rows under the same lock as the write, including denied topic moves.
+            if snapshot_started is not None and self._edits and self._edits[-1][0] >= snapshot_started:
+                if len(self._edits) == _RECENT_EDITS and self._edits[0][0] >= snapshot_started:
+                    return 0  # The snapshot predates the entire bounded edit log.
+                changed = set()
+                for stamp, label, cid, mid in reversed(self._edits):
+                    if stamp < snapshot_started:
+                        break
+                    if label == clean_account:
+                        changed.add((cid, mid))
+                if complete_pins and any(cid == chat_id for cid, _ in changed):
+                    complete_pins = False
+                rows = [r for r in rows if (r["chat_id"], r["msg_id"]) not in changed]
+            if live_edit:
+                self._edits.extend((time.monotonic(), clean_account, r["chat_id"], r["msg_id"]) for r in rows)
             if complete_pins:
                 self._conn.execute(
                     "UPDATE messages SET is_pinned=0 WHERE account=? AND chat_id=? AND is_pinned=1",
@@ -1393,6 +1430,59 @@ class MirrorStore:
                 else parse_segments_json(row["segments_json"], model=row["model"]),
                 "source_id": clean_source_id or None,
             }
+
+    def invalidate_recording(self, account: str, chat_id: int, msg_id: int) -> None:
+        """A recording moved out of scope. Retain no new metadata from the denied topic."""
+        with self._lock, self._conn:
+            self._edits.append((time.monotonic(), account, chat_id, msg_id))
+            self._conn.execute(
+                """UPDATE messages SET media_json=NULL WHERE account=? AND chat_id=? AND msg_id=?
+                   AND media_type IN ('voice', 'video_note')""",
+                (account, chat_id, msg_id),
+            )
+
+    def require_current_recording(
+        self,
+        account: str,
+        chat_id: int,
+        msg_id: int,
+        *,
+        source_id: str | None,
+        topic_id: int | None,
+        incoming_only: bool = True,
+    ) -> None:
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT 1 FROM messages WHERE account=? AND chat_id=? AND msg_id=?
+                   AND NOT is_deleted AND (NOT ? OR NOT out) AND media_type IN ('voice', 'video_note')
+                   AND json_extract(media_json, '$.source_id')=? AND topic_id IS ?""",
+                (account, chat_id, msg_id, incoming_only, source_id, topic_id),
+            ).fetchone()
+            if row is None:
+                raise TgMcpError("MESSAGE_CHANGED", "The recording is no longer current.")
+
+    def save_auto_transcript(
+        self,
+        account: str,
+        chat_id: int,
+        msg_id: int,
+        model: str,
+        text: str,
+        *,
+        source_id: str | None,
+        origin: Literal["external", "telegram"] = "external",
+        segments: object = None,
+        topic_id: int | None = None,
+        incoming_only: bool = True,
+    ) -> str | None:
+        """Serialize the final source check and write with respect to edits and deletions."""
+        with self._lock:
+            self.require_current_recording(
+                account, chat_id, msg_id, source_id=source_id, topic_id=topic_id, incoming_only=incoming_only
+            )
+            return self.save_transcript(
+                account, chat_id, msg_id, model, text, source_id=source_id, origin=origin, segments=segments
+            )
 
     def save_transcript(
         self,

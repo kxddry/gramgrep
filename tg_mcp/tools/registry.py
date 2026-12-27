@@ -116,12 +116,17 @@ def build_server_instructions(config: AppConfig | None = None) -> str:
         )
     if "media" in enabled:
         stt = (
-            "Configured speech recognition sends audio externally on inspect/transcribe."
+            "Full inspect/transcribe can send audio externally."
             if config and config.transcribe.configured
-            else "New media tool transcriptions require configured speech recognition."
+            else "Media can return cached speech. External uploads are disabled."
         )
         if config and config.transcribe.auto_chats:
-            stt += " Background STT is active on explicitly selected incoming voice and video notes."
+            provider = (
+                "Telegram Premium only"
+                if config.transcribe.auto_provider == "telegram"
+                else "external uploads"
+            )
+            stt += f" Background speech for selected incoming voice and video notes uses {provider}."
         lines.append(
             f"`{prefix}media` view/sheet/inspect can return JPEGs. Inspect documents or timed video grids. "
             "For video, inspect at_sec for one sharp frame or start_sec/end_sec for a window. "

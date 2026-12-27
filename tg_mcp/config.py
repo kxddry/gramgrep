@@ -27,6 +27,7 @@ WRITE_TOOLS: frozenset[str] = frozenset({"draft", "send", "forward", "watch", "m
 ALL_TOOLS: frozenset[str] = READ_TOOLS | WRITE_TOOLS
 
 _TOOL_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+type _AutoScope = tuple[str, int | None, int | None]  # account, chat (None for *), topic
 
 # Backward-compatible mapping from legacy chigwell/telegram-mcp TELEGRAM_EXPOSED_TOOLS names
 _LEGACY_TOOL_MAP: dict[str, set[str]] = {
@@ -59,15 +60,25 @@ class TranscribeConfig:
     api_url: str = "https://api.openai.com/v1"
     api_key: str = ""
     model: str = "whisper-1"
-    auto_chats: frozenset[tuple[str, int, int | None]] = frozenset()
+    auto_chats: frozenset[_AutoScope] = frozenset()
     timed_model: str = ""
     telegram_on_read: bool = False
     priority: str = "external"
     include_transcripts: bool = True
+    auto_provider: str = "external"
 
     def __post_init__(self) -> None:
         if self.priority not in {"external", "telegram"}:
             raise ValueError("TELEGRAM_TRANSCRIBE_PRIORITY must be external or telegram.")
+        if self.engine != "openai":
+            raise ValueError(
+                "TELEGRAM_TRANSCRIBE_ENGINE must be openai for OpenAI-compatible endpoints. "
+                "Use TG_MIRROR_AUTO_STT_PROVIDER=telegram for Telegram background transcription."
+            )
+        if self.auto_provider not in {"external", "telegram"}:
+            raise ValueError("TG_MIRROR_AUTO_STT_PROVIDER must be external or telegram.")
+        if self.auto_provider == "external" and any(cid is None for _, cid, _ in self.auto_chats):
+            raise ValueError("TG_MIRROR_AUTO_STT account:* requires TG_MIRROR_AUTO_STT_PROVIDER=telegram.")
 
     @property
     def timestamp_model(self) -> str | None:
@@ -166,6 +177,22 @@ class AppConfig:
             and {"messages", "media"} <= self.security.registered_tools
         )
 
+    def transcription_status(self) -> dict[str, object]:
+        """Report speech settings without exposing endpoint credentials or selected peers."""
+        cfg = self.transcribe
+        return {
+            "configured": cfg.configured,
+            "include_transcripts": cfg.include_transcripts,
+            "telegram_on_read": self.telegram_voice_enabled,
+            "priority": cfg.priority,
+            "auto_stt_provider": cfg.auto_provider if cfg.auto_chats else None,
+            "auto_stt_accounts": sorted({account for account, _, _ in cfg.auto_chats}),
+            "auto_stt_scope_count": len(cfg.auto_chats),
+            "engine": cfg.engine,
+            "model": cfg.model,
+            "timestamp_model": cfg.timestamp_model,
+        }
+
     def protected_files(self) -> frozenset[Path]:
         """Reserve private files and SQLite sidecars before opening any state stores."""
         databases = {"TG_MIRROR_DB_PATH": self.mirror.db_path}
@@ -215,10 +242,13 @@ def _parse_csv(raw: str | None) -> tuple[str, ...]:
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
-def _parse_auto_chats(raw: str | None, accounts: set[str]) -> frozenset[tuple[str, int, int | None]]:
-    result: set[tuple[str, int, int | None]] = set()
+def _parse_auto_chats(raw: str | None, accounts: set[str]) -> frozenset[_AutoScope]:
+    result: set[_AutoScope] = set()
     for entry in _parse_csv(raw):
         parts = entry.split(":")
+        if len(parts) == 2 and parts[0] in accounts and parts[1] == "*":
+            result.add((parts[0], None, None))
+            continue
         if (
             len(parts) not in (2, 3)
             or parts[0] not in accounts
@@ -228,7 +258,9 @@ def _parse_auto_chats(raw: str | None, accounts: set[str]) -> frozenset[tuple[st
                 and (not re.fullmatch(r"[1-9][0-9]{0,9}", parts[2]) or int(parts[2]) > 2**31 - 1)
             )
         ):
-            raise ValueError("TG_MIRROR_AUTO_STT requires account:chat_id[:topic_id] for each chat.")
+            raise ValueError(
+                "TG_MIRROR_AUTO_STT requires account:chat_id[:topic_id] or account:* (Telegram only)."
+            )
         result.add((parts[0], int(parts[1]), int(parts[2]) if len(parts) == 3 else None))
     return frozenset(result)
 
@@ -476,6 +508,7 @@ def load_config(
         include_transcripts=_parse_bool(merged.get("TELEGRAM_INCLUDE_TRANSCRIPTS"), default=True),
         telegram_on_read=_parse_bool(merged.get("TELEGRAM_TRANSCRIBE_ON_READ")),
         priority=merged.get("TELEGRAM_TRANSCRIBE_PRIORITY", "").strip().lower() or "external",
+        auto_provider=merged.get("TG_MIRROR_AUTO_STT_PROVIDER", "external").strip().lower(),
         auto_chats=_parse_auto_chats(merged.get("TG_MIRROR_AUTO_STT"), account_labels),
         engine=merged.get("TELEGRAM_TRANSCRIBE_ENGINE", "openai").strip().lower() or "openai",
         api_url=merged.get("TELEGRAM_TRANSCRIBE_OPENAI_URL", "https://api.openai.com/v1").strip().rstrip("/"),
@@ -497,12 +530,14 @@ def load_config(
         sql_step_limit=max(10_000, int(merged.get("TG_SQL_STEP_LIMIT", "500000"))),
     )
 
-    if transcribe.auto_chats and not (
-        "media" in exposed_tools and transcribe.configured and mirror.sync_enabled
-    ):
-        raise ValueError(
-            "TG_MIRROR_AUTO_STT requires media exposure, mirror sync and configured transcription."
-        )
+    if transcribe.auto_chats:
+        if "media" not in exposed_tools or not mirror.sync_enabled:
+            raise ValueError("TG_MIRROR_AUTO_STT requires media exposure and mirror sync.")
+        if transcribe.auto_provider == "external" and not transcribe.configured:
+            raise ValueError(
+                "TG_MIRROR_AUTO_STT_PROVIDER=external requires TELEGRAM_TRANSCRIBE_OPENAI_API_KEY "
+                "and TELEGRAM_TRANSCRIBE_OPENAI_URL."
+            )
 
     allowed_hosts = _parse_csv(merged.get("MCP_ALLOWED_HOSTS")) or (
         "127.0.0.1:*",

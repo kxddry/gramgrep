@@ -87,15 +87,40 @@ Read `transcript` on each message. Add `include=["transcript_source"]` to see wh
 
 Use `media(action="transcribe",chat=123456789,msg_id=32,force=true)` to request fresh external speech even with a Telegram cache hit. The response includes that fresh version. A later plain read follows your configured priority. Timed reads always use the provider version.
 
-Set `TELEGRAM_TRANSCRIBE_OPENAI_API_KEY`, `TELEGRAM_TRANSCRIBE_OPENAI_URL` and `TELEGRAM_TRANSCRIBE_OPENAI_MODEL` for an OpenAI-compatible endpoint. A full `inspect` on speech media can send audio too. Videos send a locally extracted mono track. Silent videos still produce grids.
+Set `TELEGRAM_TRANSCRIBE_OPENAI_API_KEY`, `TELEGRAM_TRANSCRIBE_OPENAI_URL` and `TELEGRAM_TRANSCRIBE_OPENAI_MODEL` for an OpenAI-compatible endpoint. Keep `TELEGRAM_TRANSCRIBE_ENGINE=openai` for this API format. A full `inspect` on speech media can send audio too. Videos send a locally extracted mono track. Silent videos still produce grids.
 
 Use `media(action="transcribe",chat=123456789,msg_id=32,timestamps=true)` for one recording or add `timestamps=true` to a full video inspection. A successful response includes the transcript and a `segments` array. Each entry has `start` and `end` in seconds and `text`. For example, take the midpoint of a segment and use it as `at_sec` to see what was on screen during that phrase.
 
-- To keep the ordinary model and use a separate model only for timed calls, set `TELEGRAM_TRANSCRIBE_TIMED_MODEL=gpt-4o-transcribe-diarize` for [OpenAI diarized JSON](https://developers.openai.com/api/docs/guides/speech-to-text). For providers that support `verbose_json` with segment timestamps, specify a compatible model such as `whisper-1`. When the ordinary model is one of these two names, leaving the setting blank reuses it. Check `health().data.transcribe.timestamp_model`.
+- To keep the ordinary model and use a separate model only for timed calls, set `TELEGRAM_TRANSCRIBE_TIMED_MODEL=gpt-4o-transcribe-diarize` for [OpenAI diarized JSON](https://developers.openai.com/api/docs/guides/speech-to-text). Each segment can include a `speaker` label. Using this model as the main model also caches segments on ordinary and background requests. For providers that support `verbose_json` with segment timestamps, specify a compatible model such as `whisper-1`. When the ordinary model is one of these two names, leaving the setting blank reuses it. Check `health().data.transcribe.timestamp_model`.
 - A cached transcript with no timings can trigger one new upload on an explicit timed request. `force=true` bypasses cached results. Invalid or missing timings leave previous speech intact. `transcribe` reports `TIMESTAMPS_UNAVAILABLE` when the selected model cannot supply segments. An otherwise successful video inspection reports speech failures separately in `transcribe_error`. The server never guesses when a phrase was spoken.
 - Timed requests work on one full message or story. For a sequence of questions, request timed speech once and then use visual controls for detail.
 
-Background speech recognition is off by default. `TG_MIRROR_AUTO_STT=personal:123456789,work:-1001234567890:42` enables it for new incoming voice messages and round video notes in the specified chats or topics. It needs sync, `media`, STT credentials and chat access. It does not process historical messages.
+### Background transcription
+
+Leave `TG_MIRROR_AUTO_STT` empty to keep background transcription off, even with an API key. To enable it, choose one of the following setups and restart the server. Both require `media` and mirror sync. Only new incoming voice and round video notes qualify. The worker skips disappearing recordings, edits and history scans. Chat and topic permissions still apply.
+
+**Telegram Premium** uses the logged-in account for [voice](https://core.telegram.org/api/transcribe) and [round video](https://telegram.org/blog/topics-in-groups-collectible-usernames#voice-to-text-for-video-messages) recognition. Replace the example labels with your own. Use `default:*` for a single unlabeled account. The star selects every allowed chat for that account. Exact chat or topic selectors also work.
+
+```dotenv
+TG_MIRROR_AUTO_STT_PROVIDER=telegram
+TG_MIRROR_AUTO_STT=personal:*,team:*
+```
+
+The worker skips accounts without Premium. It sends Telegram the peer and message ID, waits for final text and saves it in SQLite. It never downloads audio or calls the external API, even when Telegram refuses a recording, times out or rate limits the account. The on-read switch is independent. A configured key still permits explicit external media requests.
+
+**External transcription** uploads audio and can incur charges. Set `TELEGRAM_TRANSCRIBE_OPENAI_API_KEY` privately. Use exact `account:chat_id[:topic_id]` entries. The example selects one chat and one topic. Existing installations with selectors and no provider setting keep using `external`. Account-wide selectors require `telegram`.
+
+```dotenv
+TG_MIRROR_AUTO_STT_PROVIDER=external
+TG_MIRROR_AUTO_STT=personal:123456789,team:-1001234567890:42
+TELEGRAM_TRANSCRIBE_OPENAI_URL=https://api.openai.com/v1
+TELEGRAM_TRANSCRIBE_OPENAI_MODEL=gpt-transcribe
+TELEGRAM_TRANSCRIBE_TIMED_MODEL=gpt-4o-transcribe-diarize
+```
+
+The default model remains `whisper-1` for compatibility. OpenAI [plans to retire](https://developers.openai.com/api/docs/deprecations) `whisper-1` and `gpt-4o-transcribe-diarize` on February 26, 2027. Check your endpoint's model and timing support before enabling uploads.
+
+Check `health().data.transcribe` for `auto_stt_provider` (`null` when off), `auto_stt_accounts` and `auto_stt_scope_count`. The `configured` flag refers to the external endpoint. Check each account's `is_premium` and `health().data.syncer.auto_stt` for worker status and failures. Queues are bounded and held in memory. A restart or heavy traffic can leave notes unprocessed.
 
 ## Mirror and batching
 
@@ -116,6 +141,19 @@ JOIN messages AS m ON m.rowid = messages_fts.rowid
 JOIN chats AS c ON c.account = m.account AND c.chat_id = m.chat_id
 WHERE messages_fts MATCH '"budget" OR "смета"'
   AND c.in_dialogs = 1 AND m.is_deleted = 0
+ORDER BY m.date_utc DESC
+LIMIT 20
+```
+
+Search saved speech with the `sql` tool. `origin` identifies the indexed text. When both versions exist, the external version is indexed and `telegram_text` holds the alternate. Use the returned account, chat and message IDs in `messages` with `include=["transcript_source"]` to read the preferred version.
+
+```sql
+SELECT t.account, t.chat_id, t.msg_id, t.origin,
+       snippet(transcripts_fts, 0, '[', ']', '...', 12) AS hit
+FROM transcripts_fts
+JOIN transcripts AS t ON t.rowid = transcripts_fts.rowid
+JOIN messages AS m USING (account, chat_id, msg_id)
+WHERE transcripts_fts MATCH '"budget" OR "смета"' AND m.is_deleted = 0
 ORDER BY m.date_utc DESC
 LIMIT 20
 ```

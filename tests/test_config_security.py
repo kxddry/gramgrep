@@ -117,6 +117,32 @@ class TestExposedToolsParsing:
 
 
 class TestLoadConfig:
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"TG_MIRROR_AUTO_STT_PROVIDER": "external"},
+            {"TG_MIRROR_AUTO_STT_PROVIDER": "auto", "TG_MIRROR_AUTO_STT": "main:7"},
+            {"TG_MIRROR_AUTO_STT_PROVIDER": "", "TG_MIRROR_AUTO_STT": "main:7"},
+            {"TG_MIRROR_AUTO_STT": "main:*:7"},
+            {"TG_MIRROR_AUTO_STT": "other:*"},
+            {"TG_MIRROR_AUTO_STT": "*:*"},
+            {"TG_MIRROR_SYNC_ENABLED": "false"},
+            {"TELEGRAM_EXPOSED_TOOLS": "messages"},
+            {"TELEGRAM_TRANSCRIBE_ENGINE": "telegram"},
+        ],
+    )
+    def test_invalid_background_speech_fails_before_uploads(self, override):
+        env = {
+            "TELEGRAM_API_ID": "1",
+            "TELEGRAM_API_HASH": "test",
+            "TELEGRAM_SESSION_NAME_MAIN": "main",
+            "TELEGRAM_TRANSCRIBE_OPENAI_API_KEY": "test",
+            "TG_MIRROR_AUTO_STT_PROVIDER": "telegram",
+            "TG_MIRROR_AUTO_STT": "main:*",
+        }
+        with pytest.raises(ValueError, match="TG_MIRROR_AUTO_STT|TELEGRAM_TRANSCRIBE_ENGINE"):
+            load_config(environ=env | override)
+
     def test_multi_account_discovery_and_expected_usernames(self, tmp_path: Path) -> None:
         env_file = tmp_path / ".env"
         env_file.write_text(

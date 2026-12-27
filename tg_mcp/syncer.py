@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ from tg_mcp.tools.serializers import (
     folder_matches_chat,
     folder_to_mirror_row,
     mark_channel_id,
+    media_source_id,
     message_peer_id,
     message_to_mirror_row,
     notify_category_for_chat_type,
@@ -43,6 +45,7 @@ from tg_mcp.tools.serializers import (
     serialize_draft,
     serialize_folder,
     serialize_message,
+    temporary_message,
     topic_to_mirror_row,
 )
 
@@ -440,6 +443,7 @@ class MirrorSyncer:
 
     async def _handle_message_event(self, runtime: Any, event: Any, *, kind: str) -> None:
         account = runtime.config.label
+        started = time.monotonic()
         try:
             msg = getattr(event, "message", event)
             actual = message_peer_id(msg)
@@ -492,12 +496,24 @@ class MirrorSyncer:
             topic_id = msg_row["topic_id"]
             scoped_topics = self._policy.allowed_topics_for(chat_id=chat_id, username=chat_username)
             if scoped_topics is not None and topic_id not in scoped_topics:
+                if kind == "edit":
+                    await asyncio.to_thread(
+                        self._mirror.invalidate_recording, account, chat_id, msg_row["msg_id"]
+                    )
                 return
 
             date_utc = msg_row["date_utc"] or _utc_now()
             msg_row["date_utc"] = date_utc
 
-            await asyncio.to_thread(self._mirror.upsert_messages, account, [msg_row])
+            written = await asyncio.to_thread(
+                self._mirror.upsert_messages,
+                account,
+                [msg_row],
+                live_edit=kind == "edit",
+                snapshot_started=started if kind == "new" else None,
+            )
+            if not written:
+                return
             self._synced_messages += 1
 
             chat_type = chat_type_of(chat, event)
@@ -510,8 +526,12 @@ class MirrorSyncer:
             if kind == "edit" and getattr(msg, "edit_hide", False):
                 return
             if kind == "new":
-                if self.auto_stt is not None:
-                    self.auto_stt.submit(account, msg_row, chat_username)
+                if (
+                    self.auto_stt is not None
+                    and not temporary_message(msg)
+                    and (source := media_source_id(msg))
+                ):
+                    self.auto_stt.submit(account, msg_row, chat_username, source)
                 await asyncio.to_thread(
                     self._mirror.touch_chat_last_message,
                     account,
@@ -1168,6 +1188,7 @@ class MirrorSyncer:
 
     async def _sync_pins(self, account: str, client: Any, target: _Target) -> list[dict[str, Any]]:
         """One bounded page per peer. Never clear old pins on partial or filtered results."""
+        started = time.monotonic()
         await self._acquire(account, "sync_pins", peer_key=str(target.cid))
         peer = target.peer
         if not isinstance(
@@ -1215,6 +1236,7 @@ class MirrorSyncer:
             rows,
             chat_id=target.cid,
             complete_pins=complete and scoped is None and len(rows) == len(batch),
+            snapshot_started=started,
         )
         return rows
 
@@ -1222,6 +1244,7 @@ class MirrorSyncer:
         """Run one bounded, rate-limit-aware sync pass for a single connected AccountRuntime."""
         account = runtime.config.label
         client = runtime.client
+        started = time.monotonic()
 
         await asyncio.to_thread(
             self._mirror.upsert_account,
@@ -1435,7 +1458,9 @@ class MirrorSyncer:
                 if contact_rows:
                     await asyncio.to_thread(self._mirror.upsert_contacts, account, contact_rows)
                 if dialog_msgs:
-                    await asyncio.to_thread(self._mirror.upsert_messages, account, dialog_msgs)
+                    await asyncio.to_thread(
+                        self._mirror.upsert_messages, account, dialog_msgs, snapshot_started=started
+                    )
                     synced_messages += len(dialog_msgs)
             except TgMcpError as exc:
                 if exc.code == "RATE_LIMITED":
@@ -1477,7 +1502,9 @@ class MirrorSyncer:
                         await asyncio.to_thread(self._mirror.reconcile_forum_unread, account, cid)
                     if snap.latest:
                         latest = [message_to_mirror_row(account, m) for m in snap.latest]
-                        await asyncio.to_thread(self._mirror.upsert_messages, account, latest)
+                        await asyncio.to_thread(
+                            self._mirror.upsert_messages, account, latest, snapshot_started=started
+                        )
                         seen_msg_keys.update((cid, m["msg_id"]) for m in latest)
                     self._last_forum_scan[account, cid] = _utc_now()
                 except TgMcpError as exc:
@@ -1674,7 +1701,9 @@ class MirrorSyncer:
                         max_id=window.before,
                     )
                     if msgs:
-                        await asyncio.to_thread(self._mirror.upsert_messages, account, msgs)
+                        await asyncio.to_thread(
+                            self._mirror.upsert_messages, account, msgs, snapshot_started=started
+                        )
                         for m in msgs:
                             key = (m["chat_id"], m["msg_id"])
                             if key not in seen_msg_keys:
@@ -1828,6 +1857,7 @@ class MirrorSyncer:
         if isinstance(entity, int) and scoped:
             is_forum = True
         await self._acquire(resolved_account, "history", peer_key=str(cid))
+        started = time.monotonic()
         effective_limit = max(1, int(limit))
         try:
             msgs, contacts, raw_count = await self._fetch_chat_messages(
@@ -1858,7 +1888,9 @@ class MirrorSyncer:
         )
         await asyncio.to_thread(self._mirror.upsert_chats, resolved_account, [chat_row])
         if msgs:
-            await asyncio.to_thread(self._mirror.upsert_messages, resolved_account, msgs)
+            await asyncio.to_thread(
+                self._mirror.upsert_messages, resolved_account, msgs, snapshot_started=started
+            )
             self._synced_messages += len(msgs)
         if contacts:
             await asyncio.to_thread(self._mirror.upsert_contacts, resolved_account, contacts)

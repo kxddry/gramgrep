@@ -38,6 +38,8 @@ printf 'Database backup in %s\n' "$backup"
 
 This example copies only the databases. Keep backup directories outside all transfer roots. Check for `ok` from each integrity check.
 
+For [background transcription](guide.md#background-transcription), existing exact chat selectors keep using the external endpoint unless you set `TG_MIRROR_AUTO_STT_PROVIDER=telegram`. Keep `TELEGRAM_TRANSCRIBE_ENGINE=openai` for all OpenAI-compatible endpoints. Unsupported engine names now fail validation. Before rolling back, restore your matching environment file or clear `TG_MIRROR_AUTO_STT`. Older versions ignore the provider switch and can upload audio from exact chat selectors.
+
 ## From Gramgrep 2.0.0
 
 The 2.0.0 tag contains a different package and launcher. Keep the existing configuration in place so relative session names still resolve. Use the same OS user throughout.

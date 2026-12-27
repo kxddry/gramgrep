@@ -39,6 +39,7 @@ class AppContext:
     video_cache: VideoCache = field(default_factory=VideoCache)
     decode_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     folder_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    telegram_transcripts: dict[tuple[str, int, int, str | None], Any] = field(default_factory=dict)
     updates: UpdateChecker = field(init=False)
     _decoder: ThreadPoolExecutor = field(
         default_factory=lambda: ThreadPoolExecutor(max_workers=1, thread_name_prefix="tg-decode"),

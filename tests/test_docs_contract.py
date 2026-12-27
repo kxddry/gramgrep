@@ -2,14 +2,17 @@
 
 import json
 import re
+from io import StringIO
 from pathlib import Path
 
 from defusedxml.ElementTree import parse
+from dotenv import dotenv_values
 
 from benchmarks import local, worker
 from tests.test_audit_fixes_media_write import _make_doc_msg
 from tests.test_batch_tools import _make_dialog, _make_msg, _make_user
 from tests.test_tools import call_json, make_env
+from tg_mcp.cli_wizard import run_doctor
 from tg_mcp.config import READ_TOOLS, load_config
 from tg_mcp.server import build_server
 from tg_mcp.webhooks import WatchStore, WebhookConfig, WebhookDispatcher, _matches_contains
@@ -126,11 +129,45 @@ def test_example_env_is_read_only(tmp_path):
     assert cfg.security.registered_tools == READ_TOOLS
     assert not cfg.security.allow_file_send and not cfg.security.allow_media_download
     assert not cfg.transcribe.configured and not cfg.transcribe.auto_chats
+    assert cfg.transcription_status()["auto_stt_provider"] is None
     _, ctx = build_server(cfg)
     try:
         assert ctx.webhooks is None and not (tmp_path / "watches.sqlite3").exists()
     finally:
         ctx.mirror.close()
+
+
+async def test_guide_background_providers_and_diagnostics(tmp_path):
+    examples = re.findall(r"```dotenv\n(.*?)\n```", GUIDE, re.S)
+    telegram, external = [dotenv_values(stream=StringIO(body)) for body in examples]
+    env = {
+        "TELEGRAM_SESSION_NAME_PERSONAL": "personal",
+        "TELEGRAM_SESSION_NAME_TEAM": "team",
+        "TG_DATA_DIR": str(tmp_path),
+    }
+    template = ROOT / ".env.example"
+    cfg = load_config(env_file=template, environ=env | telegram)
+    assert cfg.transcribe.auto_chats == {("personal", None, None), ("team", None, None)}
+    assert not cfg.transcribe.configured and not cfg.telegram_voice_enabled
+    report = await run_doctor(env_file=template, environ=env | telegram, offline=True)
+    check = next(c for c in report.checks if c.name == "transcribe")
+    assert check.status == "PASS" and check.details["auto_stt_provider"] == "telegram"
+
+    env.update(TELEGRAM_TRANSCRIBE_OPENAI_API_KEY="test-key")
+    for settings in (telegram, external):
+        cfg = load_config(env_file=template, environ=env | settings)
+        server, ctx = build_server(cfg)
+        try:
+            speech = (await call_json(server, "health", {}))["data"]["transcribe"]
+            assert (
+                speech["configured"]
+                and speech["auto_stt_provider"] == settings["TG_MIRROR_AUTO_STT_PROVIDER"]
+            )
+            assert speech["auto_stt_accounts"] == ["personal", "team"]
+            assert speech["auto_stt_scope_count"] == 2
+            assert not any(value in str(speech) for value in ("test-key", "api.openai.com", "123456789"))
+        finally:
+            ctx.mirror.close()
 
 
 async def test_guide_pipeline_and_sql(tmp_path):
@@ -147,10 +184,15 @@ async def test_guide_pipeline_and_sql(tmp_path):
         response = await call_json(server, "batch", pipeline)
         assert response["ok"], response
         assert response["data"]["results"]["recent"][0]["messages"][0]["text"] == "budget report"
-        (query,) = re.findall(r"```sql\n(.*?)\n```", GUIDE, re.S)
+        query, speech_query = re.findall(r"```sql\n(.*?)\n```", GUIDE, re.S)
         result = await call_json(server, "sql", {"sql": query})
         assert result["ok"] and result["data"]["rows"][0][2] == 42, result
         assert "[budget]" in result["data"]["rows"][0][5]
+        ctx.mirror.save_transcript(
+            "main", user.id, 42, "telegram", "смета", source_id="document:42", origin="telegram"
+        )
+        speech = await call_json(server, "sql", {"sql": speech_query})
+        assert speech["data"]["rows"] == [["main", user.id, 42, "telegram", "[смета]"]]
     finally:
         ctx.mirror.close()
 

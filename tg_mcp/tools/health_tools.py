@@ -88,16 +88,7 @@ async def tg_health_impl(ctx: AppContext, *, timer: CallTimer, check_updates: bo
             if ctx.webhooks is not None and callable(getattr(ctx.webhooks, "status", None))
             else {"enabled": False}
         ),
-        "transcribe": {
-            "configured": ctx.config.transcribe.configured,
-            "include_transcripts": ctx.config.transcribe.include_transcripts,
-            "telegram_on_read": ctx.config.telegram_voice_enabled,
-            "priority": ctx.config.transcribe.priority,
-            "auto_stt_scope_count": len(ctx.config.transcribe.auto_chats),
-            "engine": ctx.config.transcribe.engine,
-            "model": ctx.config.transcribe.model,
-            "timestamp_model": ctx.config.transcribe.timestamp_model,
-        },
+        "transcribe": ctx.config.transcription_status(),
         "security": {
             "exposed_tools": sorted(ctx.config.tool_name(t) for t in ctx.config.security.registered_tools),
             "tool_prefix": ctx.config.tool_prefix,
