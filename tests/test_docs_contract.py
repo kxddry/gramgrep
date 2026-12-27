@@ -99,10 +99,19 @@ def test_readme_benchmark_chart():
 def test_local_document_links_resolve():
     for doc in (*ROOT.glob("*.md"), *(ROOT / "docs").glob("*.md"), ROOT / "benchmarks/README.md"):
         for href in re.findall(r"\]\(([^()\s]+)\)", doc.read_text(encoding="utf-8")):
+            base = doc.parent
+            for prefix in (
+                "https://github.com/kxddry/tg-mcp/blob/main/",
+                "https://raw.githubusercontent.com/kxddry/tg-mcp/main/",
+            ):
+                if href.startswith(prefix):
+                    base = ROOT
+                    href = href.removeprefix(prefix)
+                    break
             if "://" in href:
                 continue
             relative, _, anchor = href.partition("#")
-            path = doc.parent / relative if relative else doc
+            path = base / relative if relative else doc
             assert path.is_file(), (doc, href)
             if anchor:
                 headings = re.findall(r"^#+ (.*)$", path.read_text(encoding="utf-8"), re.M)
@@ -163,3 +172,22 @@ async def test_guide_watch_example_is_valid_without_dispatch(tmp_path):
     finally:
         store.close()
         ctx.mirror.close()
+
+
+def test_release_metadata_matches_installer_and_package():
+    import tomllib
+
+    from tg_mcp import __version__
+    from tg_mcp.updates import REPOSITORY
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    manifest = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
+    assert project["name"] == "tg-mcp"
+    assert project["scripts"] == {"tg-mcp": "tg_mcp.cli:main"}
+    assert project["version"] == manifest["version"] == __version__
+    assert project["urls"]["Repository"] == manifest["repository"]["url"] == REPOSITORY
+    assert project["urls"]["Homepage"] == manifest["websiteUrl"]
+    assert manifest["websiteUrl"] in README
+    assert manifest["name"] == "io.github.kxddry/tg-mcp"
+    assert f"<!-- mcp-name: {manifest['name']} -->" in README
+    assert (ROOT / manifest["icons"][0]["src"].split("/main/")[1]).is_file()

@@ -9,5 +9,14 @@
     "url": "https://github.com/kxddry/tg-mcp",
     "source": "github",
     "id": "1497011017"
-  }
+  },
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/kxddry/tg-mcp/main/docs/assets/tg-mcp-mark.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": [
+        "any"
+      ]
+    }
+  ]
 }
