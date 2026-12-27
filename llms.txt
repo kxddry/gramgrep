@@ -4,7 +4,8 @@
 
 ## Start here
 
-- [Project and interactive example](https://ivakudry.me/tg-mcp)
+- [Project and installation guide](https://ivakudry.me/tg-mcp)
+- [The Red Sail (35s), an eight-chat benchmark and a separate voice note and photo demo](https://ivakudry.me/tg-mcp#film)
 - [Install tg-mcp on macOS, Linux or Windows](https://github.com/kxddry/tg-mcp#install)
 - [Source and MIT license](https://github.com/kxddry/tg-mcp)
 - [Client setup, HTTP, Docker and systemd](https://github.com/kxddry/tg-mcp/blob/main/docs/deployment.md)

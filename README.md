@@ -4,7 +4,7 @@
 
 A self-hosted MCP server for personal Telegram accounts. Search chats and open attachments from Codex, Cursor, Claude Code, OpenCode, T3 Code or another MCP client. **Read-only by default.**
 
-[Install](#install) · [Website](https://ivakudry.me/tg-mcp) · [Examples](#try-it) · [Tool guide](https://github.com/kxddry/tg-mcp/blob/main/docs/guide.md) · [Permissions](#permissions) · [Benchmark](#agent-benchmark) · [Updates](#updates) · [Uninstall](#uninstall)
+[Install](#install) · [Website](https://ivakudry.me/tg-mcp) · [Watch the film (35s)](https://ivakudry.me/tg-mcp#film) · [Examples](#try-it) · [Tool guide](https://github.com/kxddry/tg-mcp/blob/main/docs/guide.md) · [Permissions](#permissions) · [Benchmark](#agent-benchmark) · [Updates](#updates) · [Uninstall](#uninstall)
 
 ## Install
 
@@ -115,7 +115,7 @@ In a [synthetic inbox](https://github.com/kxddry/tg-mcp/blob/main/benchmarks/inb
 
 ![Request and response tokens for 80 messages across four MCP servers.](https://raw.githubusercontent.com/kxddry/tg-mcp/main/docs/assets/benchmark.svg)
 
-Selecting just `id` and `text` used 60–74% fewer tokens than the other three servers on this task. For one message, chigwell used 66 tokens and tg-mcp used 114. We repeated both tg-mcp calls on 2.1.0 and got the same counts. [Compare the two responses](https://ivakudry.me/tg-mcp#example). The [benchmark](https://github.com/kxddry/tg-mcp/blob/main/benchmarks/README.md#method) used tg-mcp 1.5.0 and scripted tool calls. Counts cover requests and response text with `o200k_base`, excluding tool discovery and JSON-RPC overhead.
+Selecting just `id` and `text` used 60–74% fewer tokens than the other three servers on this task. For one message, chigwell used 66 tokens and tg-mcp used 114. We repeated both tg-mcp calls on 2.1.0 and got the same counts. The [benchmark](https://github.com/kxddry/tg-mcp/blob/main/benchmarks/README.md#method) used tg-mcp 1.5.0 and scripted tool calls. Counts cover requests and response text with `o200k_base`, excluding tool discovery and JSON-RPC overhead.
 
 <details>
 <summary>See the first two steps of the eight-chat batch</summary>
@@ -130,6 +130,10 @@ Selecting just `id` and `text` used 60–74% fewer tokens than the other three s
 ```
 
 </details>
+
+<a href="https://ivakudry.me/tg-mcp#film"><img src="https://ivakudry.me/media/tg-mcp-poster.webp?v=68257e4494e0" alt="Watch The Red Sail. Eight chats in one call." width="400"></a>
+
+[The Red Sail (35s)](https://ivakudry.me/tg-mcp#film) shows the eight-chat test, then a separate demo with transcription and downloads enabled. An agent uses a voice note and a photo to update a fictional race website.
 
 ## Updates
 
