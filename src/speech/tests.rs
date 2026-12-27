@@ -1,5 +1,225 @@
 use super::*;
+use crate::catalog::MediaAction;
 use futures::FutureExt;
+
+async fn offline(settings: &[(&str, &str)]) -> Result<(tempfile::TempDir, App, Account)> {
+    let dir = tempfile::tempdir()?;
+    let values = settings
+        .iter()
+        .map(|&(k, v)| (k.into(), v.into()))
+        .collect();
+    let cfg = crate::Config::from_values(values, &dir.path().join(".env"))?;
+    Ok((
+        dir,
+        App::start(cfg, true).await?,
+        Account::offline("default", 7),
+    ))
+}
+
+#[tokio::test]
+async fn cached_media_respects_priority_timing_and_force() -> Result<()> {
+    let (_dir, app, account) = offline(&[("TELEGRAM_TRANSCRIBE_PRIORITY", "telegram")]).await?;
+    let recording = Recording::document(37, 4, 6);
+    let mut args = Media {
+        action: Some(MediaAction::Transcribe),
+        ..Default::default()
+    };
+    let segments = json!([{"start":0, "end":1, "text":"external"}]);
+    app.mirror.save_transcript(
+        &account.label,
+        37,
+        4,
+        6,
+        &json!({"origin":"external", "model":"timed", "text":"external", "segments":segments}),
+    )?;
+    app.mirror.save_transcript(
+        &account.label,
+        37,
+        4,
+        6,
+        &json!({"origin":"telegram", "text":"telegram"}),
+    )?;
+
+    for (timed, expected) in [
+        (
+            None,
+            json!({"cached":true,"model":"telegram","transcript":"telegram"}),
+        ),
+        (
+            Some(true),
+            json!({"cached":true,"model":"timed","transcript":"external","segments":segments}),
+        ),
+    ] {
+        args.timestamps = timed;
+        assert_eq!(
+            recording.cached_media(&app, &account, &args)?.unwrap(),
+            expected
+        );
+        assert_eq!(
+            transcribe(&app, &account, recording, &[], "audio/ogg", &args).await?,
+            expected
+        );
+    }
+
+    args.force = Some(true);
+    assert!(recording.cached_media(&app, &account, &args)?.is_none());
+    let err = transcribe(&app, &account, recording, &[], "audio/ogg", &args)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().starts_with("TRANSCRIBE_UNCONFIGURED:"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn focused_inspection_only_supplies_cached_segments() -> Result<()> {
+    let (_dir, app, account) = offline(&[]).await?;
+    let recording = Recording::document(37, -4, 6);
+    let segments = json!([{"start":0,"end":1,"text":"segment"}]);
+    app.mirror.save_transcript(
+        &account.label,
+        37,
+        -4,
+        6,
+        &json!({"text":"full transcript","segments":segments}),
+    )?;
+    for key in ["at_sec", "start_sec", "end_sec", "frames"] {
+        let args: Media = serde_json::from_value(json!({"action":"inspect","story_id":4,(key):1}))?;
+        assert_eq!(
+            recording.cached_media(&app, &account, &args)?,
+            Some(json!({"segments":segments}))
+        );
+        let err = transcribe(&app, &account, recording, &[], "video/mp4", &args)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "NO_AUDIO: visual_only");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn media_cache_is_scoped_to_account_chat_message_and_document() -> Result<()> {
+    let (_dir, app, account) = offline(&[]).await?;
+    let args = Media {
+        action: Some(MediaAction::Transcribe),
+        ..Default::default()
+    };
+    app.mirror
+        .save_transcript(&account.label, 37, 4, 6, &json!({"text":"message"}))?;
+    let recording = Recording::document(37, 4, 6);
+    assert_eq!(
+        recording.cached_media(&app, &account, &args)?.unwrap()["transcript"],
+        "message"
+    );
+    for other in [
+        Recording::document(38, 4, 6),
+        Recording::document(37, 5, 6),
+        Recording::document(37, -4, 6),
+        Recording::document(37, 4, 7),
+    ] {
+        assert!(other.cached_media(&app, &account, &args)?.is_none());
+    }
+    let other = Account::offline("other", 8);
+    assert!(recording.cached_media(&app, &other, &args)?.is_none());
+    let invalid = Recording::document(37, 4, 0);
+    assert!(invalid.cached_media(&app, &account, &args).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn waiting_request_reuses_the_completed_upload() -> Result<()> {
+    let (_dir, app, account) = offline(&[]).await?;
+    let args = Media {
+        action: Some(MediaAction::Transcribe),
+        ..Default::default()
+    };
+    let recording = Recording::document(37, 4, 6);
+    let guard = external::reserve(&app.events, &account.label, recording).await;
+    let request = transcribe(&app, &account, recording, &[], "audio/ogg", &args);
+    tokio::pin!(request);
+    assert!(futures::poll!(&mut request).is_pending());
+    app.mirror.save_transcript(
+        &account.label,
+        37,
+        4,
+        6,
+        &json!({"text":"completed","model":"fixture"}),
+    )?;
+    drop(guard);
+    assert_eq!(
+        request.await?,
+        json!({"cached":true,"model":"fixture","transcript":"completed"})
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn disabled_media_blocks_explicit_and_on_read_recognition() -> Result<()> {
+    let (_dir, app, account) = offline(&[
+        ("TELEGRAM_EXPOSED_TOOLS", "messages"),
+        ("TELEGRAM_TRANSCRIBE_ON_READ", "true"),
+    ])
+    .await?;
+    let args = Media {
+        action: Some(MediaAction::Transcribe),
+        ..Default::default()
+    };
+    let recording = Recording::document(37, 4, 6);
+    let err = transcribe(&app, &account, recording, &[], "audio/ogg", &args)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "TOOL_DISABLED: media");
+
+    let original = json!({"chat_id":37,"id":4,"media":{"kind":"voice","source_id":6}});
+    let mut row = original.clone();
+    let args = Messages {
+        sync_to_db: Some(false),
+        ..Default::default()
+    };
+    read_scope(enrich(&app, &account, &mut row, &args)).await;
+    assert_eq!(row, original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_preserves_sync_default_and_requires_opt_in_for_source() -> Result<()> {
+    let (_dir, app, account) = offline(&[("TELEGRAM_ALLOWED_CHAT_IDS", "37:7")]).await?;
+    let original = json!({"chat_id":37,"id":4,"topic_id":7,"media":{"kind":"voice","source_id":6}});
+    app.mirror.save_transcript(
+        &account.label,
+        37,
+        4,
+        6,
+        &json!({"text":"cached","origin":"telegram"}),
+    )?;
+    let mut args = Messages::default();
+    let mut missing = original.clone();
+    enrich(&app, &account, &mut missing, &args).await;
+    assert_eq!(missing["transcript_error"], "STALE_RECORDING");
+    assert!(missing.get("transcript").is_none());
+
+    args.sync_to_db = Some(false);
+    let mut unsynced = original.clone();
+    enrich(&app, &account, &mut unsynced, &args).await;
+    assert_eq!(unsynced["transcript"], "cached");
+    assert!(unsynced.get("transcript_source").is_none());
+    args.include = Some(vec![Include::TranscriptSource]);
+    let mut requested = original.clone();
+    enrich(&app, &account, &mut requested, &args).await;
+    assert_eq!(requested["transcript_source"], "telegram");
+
+    for (field, value) in [
+        ("topic_id", json!(8)),
+        ("ttl_period", json!(30)),
+        ("is_deleted", json!(true)),
+    ] {
+        let mut hidden = original.clone();
+        hidden[field] = value;
+        let expected = hidden.clone();
+        enrich(&app, &account, &mut hidden, &args).await;
+        assert_eq!(hidden, expected);
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn uploads_share_only_the_same_document_and_account() {
@@ -35,10 +255,16 @@ async fn uploads_share_only_the_same_document_and_account() {
 #[test]
 fn timed_cache_never_substitutes_telegram() {
     let data = json!({"text":"external","origin":"external","telegram_text":"alternate","segments":[{"start":0,"end":1,"text":"external"}]});
-    assert_eq!(select(&data, true, false).unwrap()["text"], "alternate");
-    assert_eq!(select(&data, false, false).unwrap()["text"], "external");
-    assert_eq!(select(&data, true, true).unwrap()["text"], "external");
-    assert!(select(&json!({"text":"ok","origin":"telegram"}), true, true).is_none());
+    assert_eq!(
+        select(data.clone(), true, false).unwrap()["text"],
+        "alternate"
+    );
+    assert_eq!(
+        select(data.clone(), false, false).unwrap()["text"],
+        "external"
+    );
+    assert_eq!(select(data, true, true).unwrap()["text"], "external");
+    assert!(select(json!({"text":"ok","origin":"telegram"}), true, true).is_none());
 }
 #[test]
 fn skips_ephemeral_and_missing_documents() {

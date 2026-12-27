@@ -29,18 +29,18 @@ fn unpack(result: e::messages::Messages, scanned: usize) -> Result<Page> {
     })
 }
 
-fn filter(kind: &str) -> e::MessagesFilter {
+fn filter(kind: History) -> e::MessagesFilter {
     use e::MessagesFilter::*;
     match kind {
-        "calls" => {
+        History::Calls => {
             InputMessagesFilterPhoneCalls(t::InputMessagesFilterPhoneCalls { missed: false })
         }
-        "pinned" => InputMessagesFilterPinned,
-        "photos" => InputMessagesFilterPhotos,
-        "files" => InputMessagesFilterDocument,
-        "voice" => InputMessagesFilterRoundVoice,
-        "links" => InputMessagesFilterUrl,
-        _ => InputMessagesFilterEmpty,
+        History::Pinned => InputMessagesFilterPinned,
+        History::Photos => InputMessagesFilterPhotos,
+        History::Files => InputMessagesFilterDocument,
+        History::Voice => InputMessagesFilterRoundVoice,
+        History::Links => InputMessagesFilterUrl,
+        History::Normal | History::Scheduled => InputMessagesFilterEmpty,
     }
 }
 
@@ -76,8 +76,8 @@ impl Reader<'_> {
         let min_id = w.after.unwrap_or_default();
         let max_id = w.before.unwrap_or_default();
         let top_msg_id = w.topic.filter(|t| *t != 1);
-        let kind = self.args["kind"].as_str().unwrap_or("normal");
-        let q = self.args["query"].as_str().unwrap_or_default();
+        let kind = self.args.kind.unwrap_or(History::Normal);
+        let q = self.args.query.as_deref().unwrap_or_default();
         // Telegram ignores from_id for DMs, so we enforce it locally too.
         let from_id = self
             .from
@@ -94,7 +94,8 @@ impl Reader<'_> {
             Mode::Saved { source, tag } => (source.map(Into::into), tag.clone().map(|t| vec![t])),
             _ => (None, None),
         };
-        if !q.is_empty() || kind != "normal" || from_id.is_some() || saved_reaction.is_some() {
+        if !q.is_empty() || kind != History::Normal || from_id.is_some() || saved_reaction.is_some()
+        {
             self.charge("search")?;
             // Search has min_date but no offset_date, so even a date-only
             // ascending query needs an explicit start-of-history offset.
@@ -175,7 +176,7 @@ impl Reader<'_> {
             .await?)
     }
 
-    async fn scan(&mut self, w: Window) -> Result<Vec<Value>> {
+    async fn scan(&mut self, w: Window) -> Result<Vec<Row>> {
         let special = self.mode.special();
         let scheduled = matches!(self.mode, Mode::Scheduled);
         let sparse = w.topic == Some(1)
@@ -284,11 +285,17 @@ impl Reader<'_> {
                 break;
             }
         }
-        self.continuation(&rows, more, overflow, bound);
+        self.continuation(rows.last().map(|row| row.id), more, overflow, bound);
         Ok(rows)
     }
 
-    pub(super) fn continuation(&mut self, rows: &[Value], more: bool, overflow: bool, bound: i32) {
+    pub(super) fn continuation(
+        &mut self,
+        last_id: Option<i32>,
+        more: bool,
+        overflow: bool,
+        bound: i32,
+    ) {
         // A server-side count includes hidden peers and topics. Under a
         // policy only an additional verified row proves another page exists.
         if !more || (self.app.config.restricted() && !overflow) {
@@ -296,23 +303,19 @@ impl Reader<'_> {
         }
         self.truncated = true;
         if self.mode.special() {
-            if let Some(row) = rows.last() {
-                self.meta["next_before_id"] = row["id"].clone();
+            if let Some(id) = last_id {
+                self.meta["next_before_id"] = json!(id);
             } else if !self.app.config.restricted() {
                 self.meta["next_before_id"] = json!(bound);
             }
         }
     }
 
-    pub(super) async fn ids(&mut self, values: &[Value], w: Window) -> Result<Vec<Value>> {
+    pub(super) async fn ids(&mut self, ids: &[i32], w: Window) -> Result<Vec<Row>> {
         let peer = self.peer.context("INVALID_ARGUMENT: chat required")?;
-        let ids = values
-            .iter()
-            .map(|v| id(v, false)?.context("INVALID_ARGUMENT: missing message ID"))
-            .collect::<Result<Vec<_>>>()?;
         let mut out = vec![];
-        let cap = if self.args["chats"].is_array() || self.args["after_map"].is_object() {
-            DEFAULT_LIMIT
+        let cap = if self.args.chats.is_some() || self.args.after_map.is_some() {
+            batch::MAX_PER_CHAT
         } else {
             MAX_LIMIT
         };
@@ -365,12 +368,13 @@ impl Reader<'_> {
         Ok(out)
     }
 
-    pub(super) async fn context(&mut self, center: i32, mut w: Window) -> Result<Vec<Value>> {
+    pub(super) async fn context(&mut self, center: i32, mut w: Window) -> Result<Vec<Row>> {
         let peer = self.peer.context("INVALID_ARGUMENT: chat required")?;
-        w.limit = self.args["context_size"]
-            .as_i64()
-            .unwrap_or(5)
-            .clamp(0, MAX_CONTEXT as i64) as usize;
+        w.limit = self
+            .args
+            .context_size
+            .map_or(DEFAULT_CONTEXT, |n| n as usize)
+            .min(MAX_CONTEXT);
         if matches!(self.mode, Mode::Scheduled) {
             let page = unpack(self.page(w, 0, PAGE as i32).await?, 0)?;
             self.scanned += page.messages.len();
@@ -385,15 +389,10 @@ impl Reader<'_> {
         if let Some(p) = m.sender() {
             self.remember(p.clone());
         }
-        w.topic = record::topic_in(
-            &m.raw,
-            self.peers
-                .get(&cid(peer))
-                .is_some_and(|c| c["is_forum"] == true),
-        );
         let Some(center_row) = self.serialize(&m.raw, w) else {
             return Ok(vec![]);
         };
+        w.topic = center_row.topic;
         let mut rows = vec![center_row];
         if w.limit > 0 {
             let mut prior = self
@@ -424,7 +423,7 @@ impl Reader<'_> {
         center: i32,
         mut w: Window,
         messages: &[e::Message],
-    ) -> Result<Vec<Value>> {
+    ) -> Result<Vec<Row>> {
         let target = messages
             .iter()
             .find(|m| m.id() == center && record::chat_id(m) == self.peer.map(cid))
@@ -432,13 +431,15 @@ impl Reader<'_> {
         let Some(center_row) = self.serialize(target, w) else {
             return Ok(vec![]);
         };
-        w.topic = center_row["topic_id"].as_i64().map(|n| n as i32);
+        w.topic = center_row.topic;
         let mut rows = messages
             .iter()
+            .filter(|m| m.id() != center)
             .filter_map(|m| self.serialize(m, w))
             .collect::<Vec<_>>();
-        rows.sort_by_key(|row| row["id"].as_i64());
-        let index = rows.partition_point(|row| row["id"].as_i64() < Some(i64::from(center)));
+        rows.push(center_row);
+        rows.sort_by_key(|row| row.id);
+        let index = rows.partition_point(|row| row.id < center);
         let end = (index + w.limit + 1).min(rows.len());
         Ok(rows.drain(index.saturating_sub(w.limit)..end).collect())
     }
@@ -493,10 +494,10 @@ impl Reader<'_> {
         }))
     }
 
-    pub(super) async fn history(&mut self, mut w: Window) -> Result<Vec<Value>> {
+    pub(super) async fn history(&mut self, mut w: Window) -> Result<Vec<Row>> {
         let initial = w;
         let mut fallback = false;
-        if self.args["unread_only"] == true {
+        if self.args.unread_only.unwrap_or(false) {
             if let Some(u) = self.unread(w.topic).await? {
                 self.meta["read_inbox_max_id"] = json!(u.read);
                 if u.mark {
@@ -508,7 +509,7 @@ impl Reader<'_> {
                     w.limit = 0;
                 } else if u.read > 0 {
                     w.after = w.after.max(Some(u.read));
-                    w.ascending = self.args["reverse"].as_bool().unwrap_or(w.before.is_none());
+                    w.ascending = self.args.ascending(w.after);
                     fallback = u.mark && initial.after.is_none();
                 } else {
                     w.limit = w.limit.min(u.count.max(0) as usize);
@@ -541,21 +542,32 @@ mod tests {
         assert!(unpack(omitted(5), 4).is_err());
         assert!(unpack(omitted(5), 5).is_ok());
         assert!(matches!(
-            filter("calls"),
+            filter(History::Calls),
             e::MessagesFilter::InputMessagesFilterPhoneCalls(_)
         ));
         assert_eq!(
-            filter("voice"),
+            filter(History::Voice),
             e::MessagesFilter::InputMessagesFilterRoundVoice
         );
-        assert_eq!(filter("links"), e::MessagesFilter::InputMessagesFilterUrl);
+        assert_eq!(
+            filter(History::Links),
+            e::MessagesFilter::InputMessagesFilterUrl
+        );
     }
 
     #[test]
     fn offsets_move_past_last_returned_id() {
-        let w = Window::parse(&json!({"after_id":100})).unwrap();
+        let w = Window::new(&Messages {
+            after_id: Some(100),
+            ..Messages::default()
+        })
+        .unwrap();
         assert_eq!(w.offsets(100, 31), (101, 0, -31));
-        let w = Window::parse(&json!({"before_id":100})).unwrap();
+        let w = Window::new(&Messages {
+            before_id: Some(100),
+            ..Messages::default()
+        })
+        .unwrap();
         assert_eq!(w.offsets(100, 31), (100, 0, 0));
     }
 }

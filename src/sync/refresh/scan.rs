@@ -16,12 +16,7 @@ impl Pass<'_> {
         }
         let result = timeout(
             RPC_TIMEOUT,
-            dialogs::Filters::new(
-                self.app,
-                self.account,
-                &json!({"include":["folders"]}),
-                true,
-            ),
+            dialogs::Filters::new(self.app, self.account, dialogs::FilterSource::Refresh),
         )
         .await?;
         if let Err(error) = &result {

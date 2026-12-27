@@ -1,4 +1,5 @@
 use super::*;
+use TriageAction::{CreateFolder, DeleteFolder, FolderAdd, FolderRemove, RenameFolder};
 use rusqlite::params;
 use std::collections::BTreeMap;
 use tokio::sync::Mutex;
@@ -148,8 +149,8 @@ fn project(op: &Mutation<'_>, filters: &Filters, id: i32) -> Result<()> {
             &json!({"title":record::name(&title.text),"is_chatlist":shared,"filter":fields}),
         )?;
     }
-    if op.action != "rename_folder" {
-        let include = matches!(op.action, "create_folder" | "folder_add");
+    if op.operation != Operation::Triage(RenameFolder) {
+        let include = matches!(op.operation, Operation::Triage(CreateFolder | FolderAdd));
         tx.execute("UPDATE chats SET folder_ids_json=(
             SELECT json_group_array(value) FROM (
                 SELECT value FROM json_each(CASE WHEN json_valid(folder_ids_json) THEN folder_ids_json ELSE '[]' END)
@@ -182,7 +183,7 @@ pub(super) async fn change(
             "DIALOG_STATE_UNAVAILABLE: duplicate folder ID"
         );
     }
-    let id = if op.action == "create_folder" {
+    let id = if op.operation == Operation::Triage(CreateFolder) {
         let id = CUSTOM_FOLDER_IDS
             .into_iter()
             .find(|i| !filters.contains_key(i))
@@ -206,15 +207,15 @@ pub(super) async fn change(
                 op.app.config.allows(cid, None)
             })?;
         }
-        match op.action {
-            "rename_folder" => folder.title = plain_title(title)?,
-            "folder_add" | "folder_remove" => membership(
+        match op.operation {
+            Operation::Triage(RenameFolder) => folder.title = plain_title(title)?,
+            Operation::Triage(FolderAdd | FolderRemove) => membership(
                 folder,
                 op.account.user_id,
                 target.context("INVALID_ARGUMENT: folder membership requires chat")?,
-                op.action == "folder_add",
+                op.operation == Operation::Triage(FolderAdd),
             )?,
-            "delete_folder" => {
+            Operation::Triage(DeleteFolder) => {
                 filters.remove(&id);
             }
             _ => bail!("INVALID_ARGUMENT: unknown folder action"),

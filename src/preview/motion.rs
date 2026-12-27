@@ -1,5 +1,5 @@
 use super::{check_size, grid};
-use crate::Output;
+use crate::{Output, catalog::Media};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -33,67 +33,45 @@ const TIMED_OUT: &str = "VIDEO_DECODE_FAILED: Video decoder timed out.";
 const INVALID: &str = "INVALID_ARGUMENT: Invalid video inspection controls.";
 const SOURCE: &str = "video.bin";
 
-struct Selection {
-    start: Option<f64>,
-    end: Option<f64>,
-    at: Option<f64>,
-    frames: Option<usize>,
+pub(crate) fn validate_video(args: &Media) -> Result<()> {
+    for t in [args.start_sec, args.end_sec, args.at_sec]
+        .into_iter()
+        .flatten()
+    {
+        ensure!((0.0..=DAY).contains(&t), INVALID);
+    }
+    if let Some(count) = args.frames {
+        ensure!((2..=MAX_TILES).contains(&(count as usize)), INVALID);
+    }
+    ensure!(
+        args.at_sec.is_none()
+            || (args.start_sec.is_none() && args.end_sec.is_none() && args.frames.is_none()),
+        INVALID
+    );
+    ensure!(
+        args.end_sec
+            .is_none_or(|end| end > args.start_sec.unwrap_or(0.0)),
+        INVALID
+    );
+    Ok(())
 }
 
-impl Selection {
-    fn parse(args: &Value) -> Result<Self> {
-        let seconds = |key: &str| -> Result<_> {
-            if args[key].is_null() {
-                return Ok(None);
-            }
-            let t = args[key].as_f64().context(INVALID)?;
-            ensure!((0.0..=DAY).contains(&t), INVALID);
-            Ok(Some(t))
-        };
-        let start = seconds("start_sec")?;
-        let end = seconds("end_sec")?;
-        let at = seconds("at_sec")?;
-        let frames = if args["frames"].is_null() {
-            None
-        } else {
-            let count = args["frames"].as_u64().context(INVALID)?;
-            ensure!((2..=MAX_TILES as u64).contains(&count), INVALID);
-            Some(count as usize)
-        };
+fn bounds(args: &Media, duration: f64) -> Result<(i64, i64)> {
+    let us = |s: f64| (s * SECOND as f64).round_ties_even() as i64;
+    if let Some(at) = args.at_sec {
         ensure!(
-            at.is_none() || (start.is_none() && end.is_none() && frames.is_none()),
-            INVALID
+            at < duration,
+            "INVALID_ARGUMENT: at_sec must be before the video ends."
         );
-        ensure!(end.is_none_or(|e| e > start.unwrap_or(0.0)), INVALID);
-        Ok(Self {
-            start,
-            end,
-            at,
-            frames,
-        })
+        return Ok((0, us(at) + 1));
     }
-
-    fn bounds(&self, duration: f64) -> Result<(i64, i64)> {
-        let us = |s: f64| (s * SECOND as f64).round_ties_even() as i64;
-        if let Some(at) = self.at {
-            ensure!(
-                at < duration,
-                "INVALID_ARGUMENT: at_sec must be before the video ends."
-            );
-            return Ok((0, us(at) + 1));
-        }
-        let start = us(self.start.unwrap_or(0.0));
-        let end = us(self.end.unwrap_or(duration));
-        ensure!(
-            start < end && end <= us(duration),
-            "INVALID_ARGUMENT: Window must lie inside the video."
-        );
-        Ok((start, end))
-    }
-}
-
-pub(crate) fn validate_video(args: &Value) -> Result<()> {
-    Selection::parse(args).map(|_| ())
+    let start = us(args.start_sec.unwrap_or(0.0));
+    let end = us(args.end_sec.unwrap_or(duration));
+    ensure!(
+        start < end && end <= us(duration),
+        "INVALID_ARGUMENT: Window must lie inside the video."
+    );
+    Ok((start, end))
 }
 
 pub(super) struct Samples {
@@ -407,8 +385,8 @@ fn candidates(scores: &BTreeMap<i64, f64>, budget: usize, explicit: bool) -> Vec
     selected.into_iter().collect()
 }
 
-async fn sample(input: &Input<'_>, request: &Selection, start: i64, end: i64) -> Result<Samples> {
-    if request.at.is_some() {
+async fn sample(input: &Input<'_>, request: &Media, start: i64, end: i64) -> Result<Samples> {
+    if request.at_sec.is_some() {
         let pts = last_pts(input, start, end).await?;
         return Ok(Samples {
             frames: render(input, (pts - SECOND).max(0), end, &[pts], true).await?,
@@ -434,6 +412,7 @@ async fn sample(input: &Input<'_>, request: &Selection, start: i64, end: i64) ->
     let coverage = 1 + (2.0 * (span as f64 / SECOND as f64).sqrt()).ceil() as usize;
     let budget = request
         .frames
+        .map(|n| n as usize)
         .unwrap_or(coverage.max(cuts + 2).clamp(4, MAX_TILES));
     let explicit = request.frames.is_some();
     let (frames, mode) = if let Some(map) = &scores {
@@ -462,8 +441,8 @@ async fn sample(input: &Input<'_>, request: &Selection, start: i64, end: i64) ->
     })
 }
 
-pub async fn video(bytes: &[u8], args: &Value) -> Result<Output> {
-    let request = Selection::parse(args)?;
+pub(crate) async fn video(bytes: &[u8], request: &Media) -> Result<Output> {
+    validate_video(request)?;
     check_size(bytes)?;
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
@@ -476,8 +455,8 @@ pub async fn video(bytes: &[u8], args: &Value) -> Result<Output> {
     fs::write(dir.join(SOURCE), bytes).await.context(FAILED)?;
     let input = probe(dir).await?;
     let (duration, has_audio) = (input.duration, input.has_audio);
-    let (start, end) = request.bounds(duration)?;
-    let samples = timeout(SAMPLE_TIMEOUT, sample(&input, &request, start, end))
+    let (start, end) = bounds(request, duration)?;
+    let samples = timeout(SAMPLE_TIMEOUT, sample(&input, request, start, end))
         .await
         .context(TIMED_OUT)??;
     drop(tmp);
@@ -488,17 +467,13 @@ pub async fn video(bytes: &[u8], args: &Value) -> Result<Output> {
     data["duration"] = json!(duration);
     data["has_audio"] = json!(has_audio);
     data["ffmpeg_available"] = true.into();
-    if let Some(t) = request.at {
+    if let Some(t) = request.at_sec {
         data["requested_at_sec"] = json!(t);
     } else {
-        data["start_sec"] = json!(request.start.unwrap_or(0.0));
-        data["end_sec"] = json!(request.end.unwrap_or(duration));
+        data["start_sec"] = json!(request.start_sec.unwrap_or(0.0));
+        data["end_sec"] = json!(request.end_sec.unwrap_or(duration));
     }
-    if request.at.is_some()
-        || request.start.is_some()
-        || request.end.is_some()
-        || request.frames.is_some()
-    {
+    if request.focused() {
         data["transcribe_skipped"] = json!("visual_only");
     } else if !has_audio {
         data["transcribe_skipped"] = json!("no_audio");
@@ -536,28 +511,34 @@ mod tests {
     }
 
     #[test]
-    fn selectors_are_strict() {
-        for args in [
+    fn selectors_are_strict() -> Result<()> {
+        for invalid in [
             json!({"frames":true}),
             json!({"frames":1.5}),
+            json!({"end_sec":"1"}),
+        ] {
+            assert!(serde_json::from_value::<Media>(invalid).is_err());
+        }
+        for args in [
             json!({"frames":1}),
             json!({"frames":17}),
             json!({"at_sec":-1}),
             json!({"at_sec":1,"frames":3}),
             json!({"at_sec":0,"start_sec":0}),
-            json!({"end_sec":"1"}),
             json!({"start_sec":2,"end_sec":2}),
             json!({"at_sec":10}),
             json!({"start_sec":12}),
             json!({"end_sec":10.2}),
             json!({"end_sec":86401}),
         ] {
+            let args = serde_json::from_value::<Media>(args)?;
             assert!(
-                Selection::parse(&args)
-                    .and_then(|s| s.bounds(10.0))
+                validate_video(&args)
+                    .and_then(|()| bounds(&args, 10.0))
                     .is_err(),
-                "{args}"
+                "{args:?}"
             );
         }
+        Ok(())
     }
 }

@@ -1,4 +1,7 @@
 use super::*;
+use crate::catalog::{Either, Sql};
+use std::time::Duration;
+
 fn setup() -> Result<(tempfile::TempDir, Mirror)> {
     let dir = tempfile::Builder::new().prefix("Иван #1 100%").tempdir()?;
     let db = Mirror::open(dir.path())?;
@@ -9,13 +12,33 @@ fn setup() -> Result<(tempfile::TempDir, Mirror)> {
     db.upsert_messages("a",&[json!({"id":1,"chat_id":9,"text":"Привет budget","sender":"Иван","date_utc":"2000-01-02T03:04:05Z","links":["link"],"media":{"kind":"voice","source_id":33,"filename":"radio.mp3"},"reactions":["👍"]})])?;
     Ok((dir, db))
 }
-fn rows(db: &Mirror, sql: &str) -> Result<Value> {
-    Ok(db.read(&json!({"sql":sql}), 200, 65536, 500000)?.data["rows"].clone())
+
+fn query(sql: &str) -> Sql {
+    Sql {
+        sql: sql.into(),
+        ..Default::default()
+    }
 }
+
+fn read(db: &Mirror, args: &Sql, rows: usize, bytes: usize) -> Result<Output> {
+    let deadline = Instant::now() + Duration::from_secs(55);
+    db.read_until(args, rows, bytes, 500_000, deadline)
+}
+
+fn rows(db: &Mirror, sql: &str) -> Result<Value> {
+    Ok(read(db, &query(sql), 200, 65536)?.data["rows"].take())
+}
+
 #[test]
 fn guarded_fts_and_bindings() -> Result<()> {
     let (_dir, db) = setup()?;
-    let out=db.read(&json!({"sql":"-- hello;\n SELECT snippet(messages_fts,0,'[',']','...',8),bm25(messages_fts) FROM messages_fts WHERE messages_fts MATCH ? ORDER BY rank; /* ok */","params":["привет"]}),10,1024,500000)?;
+    let args = Sql {
+        params: Some(Either::First(vec![json!("привет")])),
+        ..query(
+            "-- hello;\n SELECT snippet(messages_fts,0,'[',']','...',8),bm25(messages_fts) FROM messages_fts WHERE messages_fts MATCH ? ORDER BY rank; /* ok */",
+        )
+    };
+    let out = read(&db, &args, 10, 1024)?;
     assert_eq!(out.data["rows"][0][0], "[Привет] budget");
     for term in ["radio", "👍", "link", "sender_name:иван"] {
         assert_eq!(
@@ -41,12 +64,11 @@ fn guarded_fts_and_bindings() -> Result<()> {
         )?,
         json!([["media_json"]])
     );
-    let out = db.read(
-        &json!({"sql":"SELECT :test,';''x',X'DEADBEEF'","params":{"test":"hi"}}),
-        1,
-        1024,
-        500000,
-    )?;
+    let args = Sql {
+        params: Some(Either::Second([("test".into(), json!("hi"))].into())),
+        ..query("SELECT :test,';''x',X'DEADBEEF'")
+    };
+    let out = read(&db, &args, 1, 1024)?;
     assert_eq!(out.data["rows"], json!([["hi", ";'x", "3q2+7w=="]]));
     assert_eq!(out.meta["truncated"], false);
     Ok(())
@@ -84,18 +106,13 @@ fn unauthorized_and_expensive_queries() -> Result<()> {
     .unwrap_err();
     assert!(err.to_string().contains("SQL_STEP_LIMIT"), "{err}");
     assert_eq!(rows(&db, "SELECT title FROM chats")?, json!([["Chat"]]));
-    let out = db.read(
-        &json!({"sql":"SELECT 1 UNION ALL SELECT 2"}),
-        1,
-        1024,
-        500000,
-    )?;
+    let out = read(&db, &query("SELECT 1 UNION ALL SELECT 2"), 1, 1024)?;
     assert_eq!(out.meta["truncated"], true);
-    let out = db.read(
-        &json!({"sql":"SELECT 'я' UNION ALL SELECT printf('%900s','b')"}),
+    let out = read(
+        &db,
+        &query("SELECT 'я' UNION ALL SELECT printf('%900s','b')"),
         10,
         900,
-        500000,
     )?;
     assert_eq!(out.meta["truncated"], true);
     assert_eq!(out.data["rows"], json!([["я"]]));
@@ -258,20 +275,25 @@ fn configured_policy_disables_sql_before_prepare() -> Result<()> {
             [("TELEGRAM_ALLOWED_CHAT_IDS".into(), rule.into())].into(),
             &dir.path().join(".env"),
         )?;
-        let err = db.query(&json!({"sql":"SELECT 1"}), &cfg).err().unwrap();
-        assert!(
-            err.to_string()
-                .starts_with("SQL_DISABLED_WITH_CHAT_ALLOWLIST")
-        );
+        for sql in ["SELECT 1", "SELECT 1; SELECT 2"] {
+            let err = db.query(&query(sql), &cfg).err().unwrap();
+            assert!(
+                err.to_string()
+                    .starts_with("SQL_DISABLED_WITH_CHAT_ALLOWLIST"),
+                "{err}"
+            );
+        }
     }
     let cfg = Config::from_values(
         [("TG_SQL_MAX_ROWS".into(), "1".into())].into(),
         &dir.path().join(".env"),
     )?;
-    let out = db.query(
-        &json!({"sql":"SELECT 1 UNION ALL SELECT 2","max_rows":100}),
-        &cfg,
-    )?;
+    let args = Sql {
+        max_rows: Some(100),
+        ..query("SELECT 1 UNION ALL SELECT 2")
+    };
+    let out = db.query(&args, &cfg)?;
+    assert_eq!(out.data["rows"], json!([[1]]));
     assert_eq!(out.meta["truncated"], true);
     Ok(())
 }
@@ -419,7 +441,11 @@ fn edit_timestamps_tombstones_and_rollback_protect_both_indexes() -> Result<()> 
     let mut row = json!({"chat_id":9, "id":1, "date_utc":"2020-01-01T00:00:00Z",
         "edit_date":"2020-01-02T00:00:00Z", "text":"latest", "media":{"kind":"voice","source_id":34}});
     db.live_edit("a", 9, 1, Some(&row))?;
-    db.save_auto_transcript("a", 9, 1, 34, Some(1), true, &json!({"text":"recording"}))?;
+    let scope = TranscriptScope {
+        topic_id: Some(1),
+        incoming_only: true,
+    };
+    db.save_auto_transcript("a", 9, 1, 34, scope, &json!({"text":"recording"}))?;
     row["text"] = json!("obsolete");
     row["media"] = Value::Null;
     row["edit_date"] = json!("2020-01-01T01:00:00+00:00");
@@ -478,16 +504,12 @@ fn edit_timestamps_tombstones_and_rollback_protect_both_indexes() -> Result<()> 
 #[test]
 fn automatic_recognition_requires_the_current_eligible_message() -> Result<()> {
     let (_dir, db) = setup()?;
-    let save = |id, source, topic, incoming| {
-        db.save_auto_transcript(
-            "a",
-            9,
-            id,
-            source,
-            topic,
-            incoming,
-            &json!({"text":"speech"}),
-        )
+    let save = |id, source, topic_id, incoming_only| {
+        let scope = TranscriptScope {
+            topic_id,
+            incoming_only,
+        };
+        db.save_auto_transcript("a", 9, id, source, scope, &json!({"text":"speech"}))
     };
     assert!(save(2, 33, Some(1), true).is_err());
     assert!(save(1, 34, Some(1), true).is_err());
@@ -553,16 +575,20 @@ fn trigger_drift_rebuilds_once_and_reopen_keeps_valid_fts() -> Result<()> {
 #[test]
 fn oversized_cells_and_expired_queries_release_the_read_transaction() -> Result<()> {
     let (_dir, db) = setup()?;
-    let out = db.read(
-        &json!({"sql":"SELECT 1 UNION ALL SELECT CAST(printf('%200000s','v') AS BLOB)"}),
+    let out = read(
+        &db,
+        &query("SELECT 1 UNION ALL SELECT CAST(printf('%200000s','v') AS BLOB)"),
         2,
         1024,
-        500000,
     )?;
     assert_eq!(out.data["rows"], json!([[1]]));
     assert_eq!(out.meta["truncated"], true);
-    let err = db.read_until(&json!({"sql":"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n) SELECT sum(i) FROM n"}),
-        1,1024,500000,Instant::now()).err().unwrap();
+    let args =
+        query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n) SELECT sum(i) FROM n");
+    let err = db
+        .read_until(&args, 1, 1024, 500000, Instant::now())
+        .err()
+        .unwrap();
     assert!(err.to_string().starts_with("TIMEOUT"), "{err}");
     db.upsert_messages("a", &[json!({"id":1,"chat_id":9,"text":"updated"})])?;
     assert_eq!(

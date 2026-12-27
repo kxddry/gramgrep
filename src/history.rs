@@ -1,5 +1,6 @@
 //! Single-account message history. Every mode passes through the same
 //! peer/topic checks before enrichment, mirror ingestion or disclosure.
+use crate::catalog::{History, Include, Messages, Peer as PeerArg};
 use crate::{Account, App, Output, record, session};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
@@ -20,6 +21,7 @@ mod tests;
 
 const MAX_LIMIT: usize = 200;
 const DEFAULT_LIMIT: usize = 30;
+const DEFAULT_CONTEXT: usize = 5;
 const MAX_CONTEXT: usize = 50;
 const PAGE: usize = 100;
 const MAX_SPECIAL_PAGES: usize = 5;
@@ -36,20 +38,27 @@ fn sent_at(m: &e::Message) -> Option<i32> {
     }
 }
 
-fn id(v: &Value, allow_zero: bool) -> Result<Option<i32>> {
-    if v.is_null() {
-        return Ok(None);
+impl Messages {
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+            .map_or(DEFAULT_LIMIT, |n| n as usize)
+            .clamp(1, MAX_LIMIT)
     }
-    let i = v
-        .as_i64()
-        .and_then(|n| i32::try_from(n).ok())
-        .filter(|n| *n > 0 || (allow_zero && *n == 0))
-        .context("INVALID_ARGUMENT: invalid Telegram message or topic ID")?;
-    Ok(Some(i))
+
+    pub(crate) fn ascending(&self, after: Option<i32>) -> bool {
+        self.reverse
+            .unwrap_or(after.is_some() && self.before_id.unwrap_or(0) == 0)
+    }
+
+    pub(crate) fn includes(&self, section: Include) -> bool {
+        self.include
+            .as_ref()
+            .is_some_and(|sections| sections.contains(&section))
+    }
 }
 
-pub(crate) fn date(v: &Value, end: bool) -> Result<Option<i32>> {
-    let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+pub(crate) fn date(value: Option<&str>, end: bool) -> Result<Option<i32>> {
+    let Some(s) = value.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
     let dt = if let Ok(day) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
@@ -73,12 +82,6 @@ pub(crate) fn date(v: &Value, end: bool) -> Result<Option<i32>> {
             .try_into()
             .context("INVALID_DATE: outside Telegram date range")?,
     ))
-}
-
-fn includes(args: &Value, key: &str) -> bool {
-    args["include"]
-        .as_array()
-        .is_some_and(|v| v.iter().any(|x| x == key))
 }
 
 fn tag(v: &str) -> Result<e::Reaction> {
@@ -115,29 +118,34 @@ struct Window {
 }
 
 impl Window {
-    fn parse(a: &Value) -> Result<Self> {
-        let before = id(&a["before_id"], true)?.filter(|x| *x != 0);
-        let after = id(&a["after_id"], true)?;
-        let from = date(&a["from_date"], false)?;
-        let to = date(&a["to_date"], true)?;
+    fn new(a: &Messages) -> Result<Self> {
+        let from = date(a.from_date.as_deref(), false)?;
+        let to = date(a.to_date.as_deref(), true)?;
         ensure!(
             from.zip(to).is_none_or(|(l, r)| l <= r),
             "INVALID_DATE: from_date must precede to_date"
         );
-        Ok(Self {
-            before,
-            after,
+        let window = Self {
+            before: a.before_id.filter(|&id| id != 0),
+            after: a.after_id,
             from,
             to,
-            topic: id(&a["topic_id"], false)?,
-            ascending: a["reverse"]
-                .as_bool()
-                .unwrap_or(after.is_some() && before.is_none()),
-            limit: a["limit"]
-                .as_i64()
-                .unwrap_or(DEFAULT_LIMIT as i64)
-                .clamp(1, MAX_LIMIT as i64) as usize,
-        })
+            topic: a.topic_id,
+            ascending: a.ascending(a.after_id),
+            limit: a.limit(),
+        };
+        window.check_ids()?;
+        Ok(window)
+    }
+
+    fn check_ids(&self) -> Result<()> {
+        ensure!(
+            self.before.is_none_or(|id| id > 0)
+                && self.after.is_none_or(|id| id >= 0)
+                && self.topic.is_none_or(|id| id > 0),
+            "INVALID_ARGUMENT: invalid Telegram message or topic ID"
+        );
+        Ok(())
     }
 
     fn accepts(&self, mid: i32, date: i32) -> bool {
@@ -167,69 +175,94 @@ impl Mode {
     }
 }
 
-fn validate(a: &Value, batch: bool) -> Result<()> {
-    let calls = a["kind"] == "calls";
-    let comments = id(&a["comments_of"], false)?.is_some();
-    let saved = !a["saved_peer"].is_null() || !a["saved_tag"].is_null();
-    if let Some(v) = a["saved_tag"].as_str() {
-        tag(v)?;
-    }
+fn validate(a: &Messages, batch: bool) -> Result<()> {
+    let kind = a.kind.unwrap_or(History::Normal);
+    let calls = kind == History::Calls;
+    let comments = a.comments_of.is_some();
+    let saved = a.saved_peer.is_some() || a.saved_tag.is_some();
     ensure!(
-        (batch && a["chat"].is_null()) || (!batch && (!a["chat"].is_null() || calls)),
+        a.comments_of.is_none_or(|id| id > 0)
+            && a.around_id.is_none_or(|id| id > 0)
+            && a.ids
+                .as_ref()
+                .is_none_or(|ids| ids.iter().all(|&id| id > 0)),
+        "INVALID_ARGUMENT: invalid Telegram message or topic ID"
+    );
+    ensure!(
+        if batch {
+            a.chat.is_none()
+        } else {
+            a.chat.is_some() || calls
+        },
         "INVALID_ARGUMENT: provide one chat or chats/after_map, calls may omit chat"
     );
     if calls || comments || saved {
+        let one_mode = matches!(
+            (kind, comments, saved),
+            (History::Calls, false, false)
+                | (History::Normal, true, false)
+                | (History::Normal, false, true)
+        );
         ensure!(
-            !batch
-                && a["account"] != "all"
-                && a["topic_id"].is_null()
-                && a["ids"].is_null()
-                && a["around_id"].is_null()
-                && a["unread_only"] != true
-                && a["reverse"] != true
-                && a["query"].as_str().is_none_or(str::is_empty)
-                && a["from_user"].is_null()
-                && !(comments && saved)
-                && (!(comments || saved) || a["kind"].as_str().unwrap_or("normal") == "normal")
-                && !(calls && a["include"].as_array().is_some_and(|v| !v.is_empty())),
+            one_mode
+                && !batch
+                && a.account.as_deref() != Some("all")
+                && a.topic_id.is_none()
+                && a.ids.is_none()
+                && a.around_id.is_none()
+                && !a.unread_only.unwrap_or(false)
+                && !a.reverse.unwrap_or(false)
+                && a.query.as_deref().is_none_or(str::is_empty)
+                && a.from_user.is_none()
+                && (!calls || a.include.as_ref().is_none_or(Vec::is_empty)),
             "INVALID_ARGUMENT: special histories take one mode and account, ID or date bounds and limit. Calls do not support include"
         );
     }
     ensure!(
-        a["ids"].is_null() || a["around_id"].is_null(),
+        a.ids.is_none() || a.around_id.is_none(),
         "INVALID_ARGUMENT: choose ids or around_id"
     );
     ensure!(
-        a["unread_only"] != true
-            || (a["ids"].is_null() && a["around_id"].is_null() && a["kind"] != "scheduled"),
+        !a.unread_only.unwrap_or(false)
+            || (a.ids.is_none() && a.around_id.is_none() && kind != History::Scheduled),
         "INVALID_ARGUMENT: unread_only requires a history scan of delivered messages"
     );
     ensure!(
-        a["kind"] != "scheduled" || !(includes(a, "read_by") || includes(a, "stats")),
+        kind != History::Scheduled || !(a.includes(Include::ReadBy) || a.includes(Include::Stats)),
         "INVALID_ARGUMENT: read_by and stats require delivered messages"
     );
     Ok(())
 }
 
-pub async fn run(app: &App, account: &Account, args: &Value) -> Result<Output> {
+pub(crate) async fn run(app: &App, account: &Account, args: &Messages) -> Result<Output> {
     validate(args, false)?;
-    Ok(single(app, account, args).await?.0)
+    let window = Window::new(args)?;
+    let (output, _) = single(app, account, args, args.chat.as_ref(), window).await?;
+    Ok(output)
 }
 
-pub(crate) async fn multi(app: &App, label: &str, args: &Value) -> Result<Output> {
+pub(crate) async fn multi(app: &App, label: &str, args: &Messages) -> Result<Output> {
     validate(args, true)?;
     ensure!(
-        label != "all" && args["account"] != "all",
+        label != "all" && args.account.as_deref() != Some("all"),
         "INVALID_ARGUMENT: choose an account for each batch entry"
     );
     batch::run(app, label, args).await
+}
+
+// Keep the verified Telegram identity for pagination and follow-up RPCs.
+struct Row {
+    chat_id: i64,
+    topic: Option<i32>,
+    id: i32,
+    data: Value,
 }
 
 struct Reader<'a> {
     started: Instant,
     app: &'a App,
     account: &'a Account,
-    args: &'a Value,
+    args: &'a Messages,
     peer: Option<PeerRef>,
     from: Option<PeerRef>,
     mode: Mode,
@@ -241,7 +274,7 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn new(app: &'a App, account: &'a Account, args: &'a Value) -> Self {
+    fn new(app: &'a App, account: &'a Account, args: &'a Messages) -> Self {
         Self {
             started: Instant::now(),
             app,
@@ -336,50 +369,52 @@ impl<'a> Reader<'a> {
         bail!("NO_DISCUSSION: no linked discussion thread was returned")
     }
 
-    async fn prepare(&mut self, window: &mut Window) -> Result<()> {
+    async fn prepare(&mut self, chat: Option<&PeerArg>, window: &mut Window) -> Result<()> {
         let a = self.args;
-        if !a["chat"].is_null() {
-            let p = session::resolve(self.app, self.account, &a["chat"]).await?;
+        let saved_tag = a.saved_tag.as_deref().map(tag).transpose()?;
+        let saved = a.saved_peer.is_some() || saved_tag.is_some();
+        if let Some(chat) = chat {
+            let p = session::resolve(self.app, self.account, chat).await?;
             self.peer = Some(p);
             if window.topic.is_some()
-                || !a["comments_of"].is_null()
-                || a["kind"] == "calls"
-                || !a["saved_peer"].is_null()
-                || !a["saved_tag"].is_null()
+                || a.comments_of.is_some()
+                || a.kind == Some(History::Calls)
+                || saved
             {
                 self.app.config.require(cid(p), window.topic)?;
             }
         }
-        if !a["from_user"].is_null() && a["from_user"].as_str().is_none_or(|s| !s.trim().is_empty())
+        if let Some(user) = &a.from_user
+            && !matches!(user, PeerArg::Name(s) if s.trim().is_empty())
         {
-            self.from = Some(session::resolve(self.app, self.account, &a["from_user"]).await?);
+            self.from = Some(session::resolve(self.app, self.account, user).await?);
         }
-        if a["kind"] == "calls" {
+        if a.kind == Some(History::Calls) {
             self.mode = Mode::Calls;
-        } else if let Some(post) = id(&a["comments_of"], false)? {
+        } else if let Some(post) = a.comments_of {
             self.discussion(
                 self.peer.context("INVALID_ARGUMENT: channel required")?,
                 post,
             )
             .await?;
-        } else if !a["saved_peer"].is_null() || !a["saved_tag"].is_null() {
+        } else if saved {
             ensure!(
                 self.peer.map(cid) == Some(self.account.user_id),
                 "INVALID_ARGUMENT: saved_peer and saved_tag require Saved Messages (chat='me')"
             );
-            let source = if a["saved_peer"].is_null() {
-                None
-            } else {
-                let p = session::resolve(self.app, self.account, &a["saved_peer"]).await?;
+            let source = if let Some(source) = &a.saved_peer {
+                let p = session::resolve(self.app, self.account, source).await?;
                 self.app.config.require(cid(p), None)?;
                 self.data["saved_peer_id"] = json!(cid(p));
                 Some(p)
+            } else {
+                None
             };
             self.mode = Mode::Saved {
                 source,
-                tag: a["saved_tag"].as_str().map(tag).transpose()?,
+                tag: saved_tag,
             };
-        } else if a["kind"] == "scheduled" {
+        } else if a.kind == Some(History::Scheduled) {
             self.mode = Mode::Scheduled;
         }
         if self.mode.special() {
@@ -389,7 +424,7 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn serialize(&self, m: &e::Message, w: Window) -> Option<Value> {
+    fn serialize(&self, m: &e::Message, w: Window) -> Option<Row> {
         let actual = record::chat_id(m)?;
         if self.peer.is_some_and(|p| cid(p) != actual)
             || (self.peer.is_none() && !matches!(self.mode, Mode::Calls))
@@ -442,10 +477,9 @@ impl<'a> Reader<'a> {
             }
         }
         // By-ID and scheduled RPCs have no query or media filters.
-        if (matches!(self.mode, Mode::Scheduled)
-            || !self.args["ids"].is_null()
-            || !self.args["around_id"].is_null())
-            && self.args["query"].as_str().is_some_and(|q| {
+        let by_id = self.args.ids.is_some() || self.args.around_id.is_some();
+        if (matches!(self.mode, Mode::Scheduled) || by_id)
+            && self.args.query.as_deref().is_some_and(|q| {
                 !row["text"]
                     .as_str()
                     .unwrap_or_default()
@@ -455,65 +489,63 @@ impl<'a> Reader<'a> {
         {
             return None;
         }
-        if !self.args["ids"].is_null()
-            || !self.args["around_id"].is_null()
-            || self.args["kind"] == "pinned"
-        {
-            let matches = match self.args["kind"].as_str() {
-                Some("pinned") => row["pinned"] == true,
-                Some("photos") => row["media"]["type"] == "photo",
-                Some("files") => row["media"]["type"] == "document",
-                Some("voice") => {
+        let kind = self.args.kind.unwrap_or(History::Normal);
+        if by_id || kind == History::Pinned {
+            let matches = match kind {
+                History::Pinned => row["pinned"] == true,
+                History::Photos => row["media"]["type"] == "photo",
+                History::Files => row["media"]["type"] == "document",
+                History::Voice => {
                     matches!(row["media"]["type"].as_str(), Some("voice" | "video_note"))
                 }
-                Some("links") => row["links"].as_array().is_some_and(|v| !v.is_empty()),
-                _ => true,
+                History::Links => row["links"].as_array().is_some_and(|v| !v.is_empty()),
+                History::Normal | History::Scheduled | History::Calls => true,
             };
             if !matches {
                 return None;
             }
         }
-        Some(row)
+        Some(Row {
+            chat_id: actual,
+            topic,
+            id: m.id(),
+            data: row,
+        })
     }
 
-    async fn finish(mut self, mut rows: Vec<Value>) -> Result<(Output, Value)> {
+    async fn finish(mut self, mut rows: Vec<Row>) -> Result<(Output, Value)> {
         let title = self
             .peer
             .and_then(|p| self.peers.get(&cid(p)))
             .map(|p| p["title"].clone())
             .unwrap_or_default();
         self.details(&mut rows).await?;
-        if !matches!(self.mode, Mode::Scheduled) {
-            if self.args["sync_to_db"] != false {
-                let mut ids: HashSet<_> =
-                    rows.iter().filter_map(|m| m["chat_id"].as_i64()).collect();
-                if !matches!(self.mode, Mode::Calls)
-                    && let Some(p) = self.peer
-                {
-                    ids.insert(cid(p));
-                }
-                for id in ids {
-                    if let Some(chat) = self.peers.get(&id) {
-                        self.app.mirror.upsert_chat(&self.account.label, chat)?;
-                    }
-                }
-                if !rows.is_empty() {
-                    self.app
-                        .mirror
-                        .upsert_snapshot(&self.account.label, &rows, self.started)?;
-                }
-            }
-            if self.app.config.flag("TELEGRAM_INCLUDE_TRANSCRIPTS", true)
-                && !matches!(self.mode, Mode::Calls)
+        let sync = !matches!(self.mode, Mode::Scheduled) && self.args.sync_to_db.unwrap_or(true);
+        if sync {
+            let mut ids: HashSet<_> = rows.iter().map(|m| m.chat_id).collect();
+            if !matches!(self.mode, Mode::Calls)
+                && let Some(p) = self.peer
             {
-                for row in &mut rows {
-                    if !row["media"].is_null() {
-                        crate::speech::enrich(self.app, self.account, row, self.args).await;
-                    }
+                ids.insert(cid(p));
+            }
+            for id in ids {
+                if let Some(chat) = self.peers.get(&id) {
+                    self.app.mirror.upsert_chat(&self.account.label, chat)?;
                 }
             }
         }
+        let mut rows: Vec<_> = rows.into_iter().map(|row| row.data).collect();
+        if sync && !rows.is_empty() {
+            self.app
+                .mirror
+                .upsert_snapshot(&self.account.label, &rows, self.started)?;
+        }
+        let transcripts = !matches!(self.mode, Mode::Scheduled | Mode::Calls)
+            && self.app.config.flag("TELEGRAM_INCLUDE_TRANSCRIPTS", true);
         for row in &mut rows {
+            if transcripts && !row["media"].is_null() {
+                crate::speech::enrich(self.app, self.account, row, self.args).await;
+            }
             project(row, self.args);
         }
         self.meta["returned"] = json!(rows.len());
@@ -553,32 +585,36 @@ fn in_discussion(m: &e::Message, root: i32, chat: i64) -> bool {
             .is_none_or(|peer| record::signed(peer) == chat)
 }
 
-fn project(row: &mut Value, args: &Value) {
+fn project(row: &mut Value, args: &Messages) {
     if let Some(obj) = row.as_object_mut() {
-        if !includes(args, "reactions") {
+        if !args.includes(Include::Reactions) {
             obj.remove("reactions");
             obj.remove("recent_reactions");
         }
-        if !includes(args, "buttons") {
+        if !args.includes(Include::Buttons) {
             obj.remove("buttons");
             obj.remove("keyboard");
         }
     }
 }
 
-async fn single(app: &App, account: &Account, args: &Value) -> Result<(Output, Value)> {
-    let mut window = Window::parse(args)?;
+async fn single(
+    app: &App,
+    account: &Account,
+    args: &Messages,
+    chat: Option<&PeerArg>,
+    mut window: Window,
+) -> Result<(Output, Value)> {
     let mut reader = Reader::new(app, account, args);
-    reader.prepare(&mut window).await?;
-    if let Some(p) = reader.peer
-        && !args["after_map"].is_null()
+    reader.prepare(chat, &mut window).await?;
+    if let (Some(p), Some(map)) = (reader.peer, &args.after_map)
         && window.after.is_none()
     {
-        batch::apply_after(&mut reader, p, &mut window).await?;
+        batch::apply_after(&mut reader, p, &mut window, map).await?;
     }
-    let rows = if let Some(ids) = args["ids"].as_array() {
+    let rows = if let Some(ids) = &args.ids {
         reader.ids(ids, window).await?
-    } else if let Some(center) = id(&args["around_id"], false)? {
+    } else if let Some(center) = args.around_id {
         reader.meta["order"] = json!("asc");
         reader.context(center, window).await?
     } else {

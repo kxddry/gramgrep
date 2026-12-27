@@ -15,8 +15,13 @@ impl Sink {
             U::DeleteChannelMessages(u) => self.deleted(Some(channel(u.channel_id)), &u.messages),
             U::MessageReactions(u) => self.reaction(u),
             U::DraftMessage(u) => self.mirror.update(&self.label, |tx, changes| {
+                // A fresh peer can revoke forum access even when the draft
+                // itself is out of scope. Fence older snapshots in both cases.
                 changes.push(Change::Draft);
-                self.draft(tx, u)
+                if let Some(row) = self.ingest_draft(tx, u, peers, Some(changes))? {
+                    crate::compose::cache_drafts(tx, &self.label, &[row], false)?;
+                }
+                Ok(())
             }),
             U::ReadHistoryInbox(u) if u.top_msg_id.is_none() => self.metadata(
                 record::signed(&u.peer),

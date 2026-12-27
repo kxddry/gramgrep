@@ -1,6 +1,7 @@
 use crate::{
     Account, App, Output,
     actions::{Target, delivery, optional_id},
+    catalog::{Draft, DraftAction, Either, FileMode, Parse, Send},
     mirror::Change,
     record,
     session::{resolve, verified},
@@ -20,7 +21,7 @@ use std::{
 
 mod probe;
 mod uploads;
-pub(crate) use uploads::Uploads;
+pub(crate) use uploads::{ObservedUploadRpc, Uploads};
 
 fn cid(p: PeerRef) -> i64 {
     p.id.bot_api_dialog_id_unchecked()
@@ -39,6 +40,7 @@ fn add_link(data: &mut Value, p: PeerRef, topic: Option<i32>, msg: i32) {
 // seconds away. The "when online" sentinel is not a wall-clock timestamp.
 const MIN_SCHEDULE_LEAD: i64 = 10;
 const WHEN_ONLINE: i32 = 0x7fff_fffe;
+const MAX_REACTIONS: usize = 10;
 
 fn validate_schedule(when: Option<i32>, now: i64) -> Result<()> {
     if let Some(time) = when {
@@ -64,32 +66,60 @@ fn schedule(s: &str) -> Result<i32> {
     i32::try_from(d.timestamp()).context("INVALID_DATE: schedule_at out of range")
 }
 type Body = (String, Option<Vec<e::MessageEntity>>);
-pub(crate) fn format_body(a: &Value) -> Result<Body> {
-    let text = a["text"].as_str().unwrap_or_default();
-    let (text, entities) = match a["parse_mode"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "" | "none" | "plain" => (text.to_string(), vec![]),
-        "md" | "markdown" => parsers::parse_markdown_message(text),
-        "html" => parsers::parse_html_message(text),
-        _ => bail!("INVALID_ARGUMENT: use plain, html or md"),
+pub(crate) fn format_body(text: Option<&str>, mode: Option<Parse>) -> Body {
+    let text = text.unwrap_or_default();
+    let (text, entities) = match mode.unwrap_or(Parse::Plain) {
+        Parse::Plain => (text.to_owned(), vec![]),
+        Parse::Md | Parse::Markdown => parsers::parse_markdown_message(text),
+        Parse::Html => parsers::parse_html_message(text),
     };
-    Ok((text, (!entities.is_empty()).then_some(entities)))
+    (text, (!entities.is_empty()).then_some(entities))
 }
-fn quote_start(original: &str, quote: &str, offset: &Value) -> Result<i32> {
-    ensure!(!quote.is_empty(), "INVALID_ARGUMENT: empty quote");
-    let start = if offset.is_null() {
-        original
-            .find(quote)
-            .map(|i| original[..i].encode_utf16().count())
+
+struct Reply<'a> {
+    id: i32,
+    quote: Option<Quote<'a>>,
+}
+struct Quote<'a> {
+    text: &'a str,
+    offset: Option<usize>,
+}
+
+fn reply_to(
+    id: Option<i32>,
+    quote: Option<&str>,
+    offset: Option<i32>,
+) -> Result<Option<Reply<'_>>> {
+    let id = optional_id(id)?;
+    ensure!(
+        offset.is_none() || quote.is_some(),
+        "INVALID_ARGUMENT: quote_offset requires quote"
+    );
+    let Some(id) = id else {
+        ensure!(quote.is_none(), "INVALID_ARGUMENT: quote requires reply_to");
+        return Ok(None);
+    };
+    let quote = if let Some(text) = quote {
+        ensure!(!text.is_empty(), "INVALID_ARGUMENT: empty quote");
+        let offset = offset
+            .map(usize::try_from)
+            .transpose()
+            .context("QUOTE_MISMATCH: invalid UTF-16 position")?;
+        Some(Quote { text, offset })
     } else {
-        offset.as_u64().and_then(|n| usize::try_from(n).ok())
-    }
-    .context("QUOTE_MISMATCH: quote not found")?;
+        None
+    };
+    Ok(Some(Reply { id, quote }))
+}
+
+fn quote_start(original: &str, quote: &str, offset: Option<usize>) -> Result<i32> {
+    let start = offset
+        .or_else(|| {
+            original
+                .find(quote)
+                .map(|i| original[..i].encode_utf16().count())
+        })
+        .context("QUOTE_MISMATCH: quote not found")?;
     ensure!(
         start <= original.len()
             && original
@@ -142,40 +172,46 @@ pub(crate) fn header(topic: Option<i32>, reply: Option<i32>) -> Option<t::InputR
 async fn reply_header(
     app: &App,
     account: &Account,
-    a: &Value,
+    reply: Option<Reply<'_>>,
     target: &mut Target,
 ) -> Result<Option<e::InputReplyTo>> {
-    let reply = optional_id(&a["reply_to"])?;
-    ensure!(
-        a["quote_offset"].is_null() || !a["quote"].is_null(),
-        "INVALID_ARGUMENT: quote_offset requires quote"
-    );
-    ensure!(
-        reply.is_some() || a["quote"].is_null(),
-        "INVALID_ARGUMENT: quote requires reply_to"
-    );
-    let Some(n) = reply else {
+    let Some(reply) = reply else {
         return Ok(header(target.topic, None).map(Into::into));
     };
-    let m = verified(app, account, target.peer, n, target.topic).await?;
+    let m = verified(app, account, target.peer, reply.id, target.topic).await?;
     target.topic = target.message_topic(&m);
-    let mut h = header(target.topic, reply).context("INVALID_ARGUMENT: missing reply")?;
-    if let Some(q) = a["quote"].as_str() {
-        let start = quote_start(m.text(), q, &a["quote_offset"])?;
-        let end = start + q.encode_utf16().count() as i32;
-        let entities: Vec<_> = m
-            .fmt_entities()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| clip(v.clone(), start, end))
-            .collect();
-        h.quote_text = Some(q.to_owned());
-        h.quote_offset = Some(start);
-        h.quote_entities = (!entities.is_empty()).then_some(entities);
+    let mut h = header(target.topic, Some(reply.id)).context("INVALID_ARGUMENT: missing reply")?;
+    if let Some(quote) = reply.quote {
+        quote.apply(
+            &mut h,
+            m.text(),
+            m.fmt_entities().map_or(&[], Vec::as_slice),
+        )?;
     }
     Ok(Some(h.into()))
 }
-fn cache_drafts(
+impl Quote<'_> {
+    fn apply(
+        self,
+        h: &mut t::InputReplyToMessage,
+        original: &str,
+        formatting: &[e::MessageEntity],
+    ) -> Result<()> {
+        let start = quote_start(original, self.text, self.offset)?;
+        let end = start
+            .checked_add(self.text.encode_utf16().count().try_into()?)
+            .context("QUOTE_MISMATCH: invalid UTF-16 span")?;
+        let entities: Vec<_> = formatting
+            .iter()
+            .filter_map(|v| clip(v.clone(), start, end))
+            .collect();
+        h.quote_text = Some(self.text.to_owned());
+        h.quote_offset = Some(start);
+        h.quote_entities = (!entities.is_empty()).then_some(entities);
+        Ok(())
+    }
+}
+pub(crate) fn cache_drafts(
     tx: &rusqlite::Connection,
     label: &str,
     rows: &[Value],
@@ -186,7 +222,17 @@ fn cache_drafts(
     }
     for row in rows {
         let chat = row["chat_id"].as_i64().context("missing draft chat")?;
-        let topic = row["topic_id"].as_i64().unwrap_or_default();
+        // A save or clear without an explicit thread addresses General in a forum.
+        let topic = match row["topic_id"].as_i64() {
+            Some(id) => id,
+            None if PeerId::from_bot_api_dialog_id(chat)
+                .is_some_and(|p| p.kind() == PeerKind::Channel)
+                && crate::sync::known_forum(tx, label, chat)? =>
+            {
+                1
+            }
+            None => 0,
+        };
         if topic == 1 {
             tx.execute(
                 "DELETE FROM drafts WHERE account=? AND chat_id=? AND topic_id=0",
@@ -264,15 +310,51 @@ async fn save(
     });
     Ok(())
 }
-async fn list(app: &App, account: &Account, a: &Value, topic: Option<i32>) -> Result<Output> {
-    let filter = if a["chat"].is_null() {
-        None
-    } else {
-        Some(cid(resolve(app, account, &a["chat"]).await?))
-    };
+fn draft_forum(app: &App, label: &str, peer: PeerId, reported: Option<bool>) -> Result<bool> {
+    match reported {
+        Some(forum) => Ok(forum),
+        None if peer.kind() == PeerKind::Channel => crate::sync::known_forum(
+            &*app.mirror.lock()?,
+            label,
+            peer.bot_api_dialog_id_unchecked(),
+        ),
+        None => Ok(false),
+    }
+}
+
+fn cache_forums(tx: &rusqlite::Connection, label: &str, forums: &HashMap<i64, bool>) -> Result<()> {
+    for (&chat, &reported) in forums {
+        if crate::sync::known_forum(tx, label, chat)? != reported {
+            crate::mirror::Mirror::put_chat(tx, label, &json!({"id":chat,"is_forum":reported}))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn list_drafts(
+    app: &App,
+    account: &Account,
+    chat: Option<PeerRef>,
+    topic: Option<i32>,
+    sync: bool,
+) -> Result<Vec<Value>> {
+    let filter = chat.map(cid);
     app.charge(&account.label, "draft", filter)?;
     let started = Instant::now();
-    let (updates, chats, users) = match account.client.invoke(&rpc::GetAllDrafts {}).await? {
+    let response = account.client.invoke(&rpc::GetAllDrafts {}).await?;
+    draft_rows(app, account, filter, topic, sync, started, response)
+}
+
+fn draft_rows(
+    app: &App,
+    account: &Account,
+    filter: Option<i64>,
+    topic: Option<i32>,
+    sync: bool,
+    started: Instant,
+    response: e::Updates,
+) -> Result<Vec<Value>> {
+    let (updates, chats, users) = match response {
         e::Updates::Updates(u) => (u.updates, u.chats, u.users),
         e::Updates::Combined(u) => (u.updates, u.chats, u.users),
         _ => bail!("DRAFT_UNAVAILABLE: incomplete draft list"),
@@ -315,29 +397,35 @@ async fn list(app: &App, account: &Account, a: &Value, topic: Option<i32>) -> Re
         }
     }
     let mut drafts = vec![];
+    let mut forums = HashMap::new();
     for u in updates {
         let e::Update::DraftMessage(v) = u else {
             continue;
         };
-        if v.saved_peer_id.is_some() {
+        if v.saved_peer_id.is_some() || v.top_msg_id.is_some_and(|id| id <= 0) {
             continue;
         }
         let e::DraftMessage::Message(d) = v.draft else {
             continue;
         };
-        let chat = PeerId::from(v.peer).bot_api_dialog_id_unchecked();
+        let peer = PeerId::from(v.peer);
+        let chat = peer.bot_api_dialog_id_unchecked();
+        if filter.is_some_and(|c| c != chat) || !app.config.visible(chat) {
+            continue;
+        }
         let info = peers.get(&chat);
+        let forum = draft_forum(app, &account.label, peer, info.map(|x| x.2))?;
+        if peer.kind() == PeerKind::Channel && info.is_some() {
+            forums.insert(chat, forum);
+        }
+        let top = crate::sync::draft_topic(forum, v.top_msg_id);
+        if topic.is_some() && topic != top || !app.config.allows(chat, top) {
+            continue;
+        }
         let reply = match d.reply_to {
             Some(e::InputReplyTo::Message(h)) => Some(h),
             _ => None,
         };
-        let top = v.top_msg_id.or_else(|| info.filter(|x| x.2).map(|_| 1));
-        if filter.is_some_and(|c| c != chat)
-            || topic.is_some() && topic != top
-            || !app.config.allows(chat, top)
-        {
-            continue;
-        }
         let reply = reply
             .map(|v| v.reply_to_msg_id)
             .filter(|n| *n > 0 && Some(*n) != top);
@@ -345,96 +433,103 @@ async fn list(app: &App, account: &Account, a: &Value, topic: Option<i32>) -> Re
             "text":record::text(&d.message),"date":record::iso(d.date),"chat_title":info.map(|x|record::name(&x.0)),
             "chat_username":info.and_then(|x|x.1.as_deref()).map(record::name),"chat_type":info.map(|x|x.3)}));
     }
-    let _ = app.mirror.snapshot(&account.label, started, |tx, changes| {
-        if changes.contains(&Change::Draft) {
-            return Ok(());
-        }
-        cache_drafts(
-            tx,
-            &account.label,
-            &drafts,
-            filter.is_none() && topic.is_none() && !app.config.restricted(),
-        )
-    });
-    Ok(Output::new(json!({"drafts":drafts})))
+    if sync {
+        let _ = app.mirror.snapshot(&account.label, started, |tx, changes| {
+            if changes.contains(&Change::Draft)
+                || forums.keys().any(|id| changes.contains(&Change::Chat(*id)))
+            {
+                return Ok(());
+            }
+            cache_forums(tx, &account.label, &forums)?;
+            cache_drafts(
+                tx,
+                &account.label,
+                &drafts,
+                filter.is_none() && topic.is_none() && !app.config.restricted(),
+            )
+        });
+    }
+    Ok(drafts)
 }
-pub async fn draft(app: &App, account: &Account, args: &Value) -> Result<Output> {
-    let topic = optional_id(&args["topic_id"])?;
-    let clear = match args["action"].as_str().unwrap_or("list") {
-        "list" => return list(app, account, args, topic).await,
-        "clear" => true,
-        "save" => false,
-        _ => bail!("INVALID_ARGUMENT: unknown draft action"),
-    };
-    let body = if clear {
+
+pub(crate) async fn draft(app: &App, account: &Account, args: &Draft) -> Result<Output> {
+    let topic = optional_id(args.topic_id)?;
+    let action = args.action.unwrap_or(DraftAction::List);
+    if action != DraftAction::Save {
         ensure!(
-            ["text", "parse_mode", "reply_to"]
-                .iter()
-                .all(|k| args[*k].is_null()),
-            "INVALID_ARGUMENT: clear accepts only a destination"
+            args.text.is_none() && args.parse_mode.is_none() && args.reply_to.is_none(),
+            "INVALID_ARGUMENT: {} accepts only a destination",
+            action.as_str()
         );
-        Body::default()
-    } else {
-        format_body(args)?
+    }
+    let body = match action {
+        DraftAction::List => {
+            let chat = match &args.chat {
+                Some(chat) => Some(resolve(app, account, chat).await?),
+                None => None,
+            };
+            let drafts = list_drafts(app, account, chat, topic, true).await?;
+            return Ok(Output::new(json!({"drafts":drafts})));
+        }
+        DraftAction::Clear => Body::default(),
+        DraftAction::Save => {
+            let body = format_body(args.text.as_deref(), args.parse_mode);
+            ensure!(!body.0.is_empty(), "INVALID_ARGUMENT: draft text required");
+            body
+        }
     };
-    ensure!(
-        clear || !body.0.is_empty(),
-        "INVALID_ARGUMENT: draft text required"
-    );
-    let mut target = Target::resolve(app, account, &args["chat"], topic).await?;
-    let reply = reply_header(app, account, args, &mut target).await?;
+    let chat = args
+        .chat
+        .as_ref()
+        .context("INVALID_ARGUMENT: chat required")?;
+    let reply = reply_to(args.reply_to, None, None)?;
+    let mut target = Target::resolve(app, account, chat, topic).await?;
+    let reply = reply_header(app, account, reply, &mut target).await?;
     let (p, topic) = (target.peer, target.topic);
     save(app, account, p, topic, reply, body).await?;
-    Ok(Output::new(if clear {
+    Ok(Output::new(if action == DraftAction::Clear {
         json!({"cleared":true,"chat_id":cid(p),"topic_id":topic})
     } else {
-        json!({"saved":true,"chat_id":cid(p),"topic_id":topic,"reply_to":args["reply_to"]})
+        json!({"saved":true,"chat_id":cid(p),"topic_id":topic,"reply_to":args.reply_to})
     }))
 }
-fn reactions(a: &Value) -> Result<(Vec<e::Reaction>, Vec<String>)> {
+fn reactions(a: &Send) -> Result<(Vec<e::Reaction>, Vec<String>)> {
     ensure!(
-        [
-            "file_path",
-            "file_paths",
-            "quote",
-            "quote_offset",
-            "parse_mode",
-            "reply_to",
-            "schedule_at",
-            "upload_id"
-        ]
-        .iter()
-        .all(|k| a[*k].is_null())
-            && ["silent", "voice_note", "clear_draft"]
-                .iter()
-                .all(|k| a[*k] != true)
-            && a["link_preview"] != false
-            && a["text"].as_str().unwrap_or("").is_empty()
-            && a["file_mode"].as_str().unwrap_or("auto") == "auto",
+        a.file_path.is_none()
+            && a.file_paths.is_none()
+            && a.quote.is_none()
+            && a.quote_offset.is_none()
+            && a.parse_mode.is_none()
+            && a.reply_to.is_none()
+            && a.schedule_at.is_none()
+            && a.upload_id.is_none()
+            && a.silent != Some(true)
+            && a.voice_note != Some(true)
+            && a.clear_draft != Some(true)
+            && a.link_preview != Some(false)
+            && a.text.as_deref().is_none_or(str::is_empty)
+            && a.file_mode.unwrap_or(FileMode::Auto) == FileMode::Auto,
         "INVALID_ARGUMENT: reaction cannot include send options"
     );
-    let values = match &a["reaction"] {
-        Value::Array(v) => v.as_slice(),
-        Value::Null => &[],
-        Value::String(s) if s.trim().is_empty() => &[],
-        v => std::slice::from_ref(v),
+    let values: &[String] = match a.reaction.as_ref() {
+        None => &[],
+        Some(Either::First(s)) if s.trim().is_empty() => &[],
+        Some(Either::First(s)) => std::slice::from_ref(s),
+        Some(Either::Second(values)) => values.as_slice(),
     };
     ensure!(
         if values.is_empty() {
-            a["big"] != true
+            a.big != Some(true)
         } else {
-            a["remove_reaction"] != true
+            a.remove_reaction != Some(true)
         },
         "INVALID_ARGUMENT: conflicting reaction options"
     );
     let mut labels = vec![];
     let mut result = vec![];
     for v in values {
-        let label = v
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .context("INVALID_ARGUMENT: empty reaction")?;
+        let label = v.trim();
+        ensure!(!label.is_empty(), "INVALID_ARGUMENT: empty reaction");
         let (label, r): (String, e::Reaction) = if let Some(custom) = label.strip_prefix("custom:")
         {
             let document_id = custom
@@ -460,17 +555,19 @@ fn reactions(a: &Value) -> Result<(Vec<e::Reaction>, Vec<String>)> {
             labels.push(label);
             result.push(r)
         }
-        ensure!(labels.len() <= 10, "INVALID_ARGUMENT: too many reactions");
+        ensure!(
+            labels.len() <= MAX_REACTIONS,
+            "INVALID_ARGUMENT: too many reactions"
+        );
     }
     Ok((result, labels))
 }
-async fn react(app: &App, account: &Account, a: &Value, topic: Option<i32>) -> Result<Output> {
-    let msg_id =
-        optional_id(&a["msg_id"])?.context("INVALID_ARGUMENT: reaction requires msg_id")?;
+async fn react(app: &App, account: &Account, a: &Send, topic: Option<i32>) -> Result<Output> {
+    let msg_id = optional_id(a.msg_id)?.context("INVALID_ARGUMENT: reaction requires msg_id")?;
     let (reaction, labels) = reactions(a)?;
     let removed = labels.is_empty();
-    let big = a["big"] == true;
-    let target = Target::resolve(app, account, &a["chat"], topic).await?;
+    let big = a.big.unwrap_or_default();
+    let target = Target::resolve(app, account, &a.chat, topic).await?;
     let p = target.peer;
     let msg = verified(app, account, p, msg_id, topic).await?;
     let topic = target.message_topic(&msg);
@@ -504,14 +601,14 @@ async fn react(app: &App, account: &Account, a: &Value, topic: Option<i32>) -> R
 async fn dispatch(
     account: &Account,
     p: PeerRef,
-    a: &Value,
+    a: &Send,
     reply_to: Option<e::InputReplyTo>,
     (message, entities): Body,
     schedule_date: Option<i32>,
     mut media: Vec<e::InputMedia>,
 ) -> Result<(e::Updates, Vec<i64>)> {
     let peer = p.into();
-    let silent = a["silent"] == true;
+    let silent = a.silent.unwrap_or_default();
     let random: Vec<i64> = (0..media.len().max(1)).map(|_| rand::random()).collect();
     let random_id = random[0];
     let response = match media.len() {
@@ -526,7 +623,7 @@ async fn dispatch(
                     random_id,
                     silent,
                     schedule_date,
-                    no_webpage: a["link_preview"] == false,
+                    no_webpage: a.link_preview == Some(false),
                     background: false,
                     clear_draft: false,
                     noforwards: false,
@@ -616,7 +713,7 @@ async fn dispatch(
 fn sent_data(
     account: &str,
     target: Target,
-    reply_to: &Value,
+    reply_to: Option<i32>,
     when: Option<i32>,
     receipt: delivery::Receipt<'_>,
     mut videos: Vec<Value>,
@@ -702,31 +799,32 @@ async fn clear_after_send(app: &App, account: &Account, target: Target, budget: 
     true
 }
 
-pub async fn send(app: &App, account: &Account, args: &Value) -> Result<Output> {
+pub(crate) async fn send(app: &App, account: &Account, args: &Send) -> Result<Output> {
     let started = Instant::now();
-    let topic = optional_id(&args["topic_id"])?;
-    if !args["reaction"].is_null() || args["remove_reaction"] == true {
+    let topic = optional_id(args.topic_id)?;
+    if args.reaction.is_some() || args.remove_reaction == Some(true) {
         return react(app, account, args, topic).await;
     }
     ensure!(
-        args["msg_id"].is_null() && args["big"] != true,
+        args.msg_id.is_none() && args.big != Some(true),
         "INVALID_ARGUMENT: msg_id and big require reactions"
     );
-    let clear = args["clear_draft"] == true;
+    let clear = args.clear_draft.unwrap_or_default();
     ensure!(
         !clear || app.enabled("draft"),
         "TOOL_DISABLED: clear_draft requires draft"
     );
-    let body = format_body(args)?;
+    let reply = reply_to(args.reply_to, args.quote.as_deref(), args.quote_offset)?;
+    let body = format_body(args.text.as_deref(), args.parse_mode);
     let paths = uploads::paths(args)?;
     ensure!(
         !paths.is_empty() || !body.0.is_empty(),
         "INVALID_ARGUMENT: text or file required"
     );
-    let when = args["schedule_at"].as_str().map(schedule).transpose()?;
+    let when = args.schedule_at.as_deref().map(schedule).transpose()?;
     validate_schedule(when, Utc::now().timestamp())?;
-    let mut target = Target::resolve(app, account, &args["chat"], topic).await?;
-    let reply = reply_header(app, account, args, &mut target).await?;
+    let mut target = Target::resolve(app, account, &args.chat, topic).await?;
+    let reply = reply_header(app, account, reply, &mut target).await?;
     let (p, chat) = (target.peer, target.cid);
     let action = match paths.len() {
         0 => "send_message",
@@ -760,7 +858,7 @@ pub async fn send(app: &App, account: &Account, args: &Value) -> Result<Output> 
             Ok(sent_data(
                 &account.label,
                 target,
-                &args["reply_to"],
+                args.reply_to,
                 when,
                 receipt,
                 staged.videos,
@@ -779,13 +877,16 @@ pub async fn send(app: &App, account: &Account, args: &Value) -> Result<Output> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::Peer;
     #[test]
     fn quote_units_and_boundaries() {
-        assert_eq!(quote_start("🚀abc abc", "abc", &Value::Null).unwrap(), 2);
-        assert_eq!(quote_start("🚀abc abc", "abc", &json!(6)).unwrap(), 6);
-        for bad in [json!(1), json!(3), json!(-1), json!(false)] {
-            assert!(quote_start("🚀abc abc", "abc", &bad).is_err());
+        assert_eq!(quote_start("🚀abc abc", "abc", None).unwrap(), 2);
+        assert_eq!(quote_start("🚀abc abc", "abc", Some(6)).unwrap(), 6);
+        for bad in [1, 3, 10] {
+            assert!(quote_start("🚀abc abc", "abc", Some(bad)).is_err());
         }
+        assert!(reply_to(Some(8), Some("abc"), Some(-1)).is_err());
+        assert!(serde_json::from_value::<Send>(json!({"chat":7,"quote_offset":false})).is_err());
         let bold = t::MessageEntityBold {
             offset: 1,
             length: 5,
@@ -808,6 +909,53 @@ mod tests {
         }
         .into();
         assert!(clip(custom, 1, 3).is_none());
+    }
+    #[test]
+    fn quoted_reply_preserves_thread_and_rebases_utf16_entities() -> Result<()> {
+        let reply = reply_to(Some(30), Some("🚀go"), Some(5))?.unwrap();
+        let mut h = header(Some(20), Some(reply.id)).unwrap();
+        reply.quote.unwrap().apply(
+            &mut h,
+            "🚀go 🚀go!",
+            &[
+                t::MessageEntityBold {
+                    offset: 2,
+                    length: 10,
+                }
+                .into(),
+                t::MessageEntityCustomEmoji {
+                    offset: 5,
+                    length: 2,
+                    document_id: 7,
+                }
+                .into(),
+                t::MessageEntityItalic {
+                    offset: 0,
+                    length: 4,
+                }
+                .into(),
+            ],
+        )?;
+        assert_eq!((h.reply_to_msg_id, h.top_msg_id), (30, Some(20)));
+        assert_eq!(h.quote_text.as_deref(), Some("🚀go"));
+        assert_eq!(h.quote_offset, Some(5));
+        assert_eq!(
+            h.quote_entities,
+            Some(vec![
+                t::MessageEntityBold {
+                    offset: 0,
+                    length: 4
+                }
+                .into(),
+                t::MessageEntityCustomEmoji {
+                    offset: 0,
+                    length: 2,
+                    document_id: 7
+                }
+                .into(),
+            ])
+        );
+        Ok(())
     }
     #[test]
     fn general_and_thread_headers() {
@@ -841,7 +989,7 @@ mod tests {
             sent_data(
                 "offline",
                 target,
-                &Value::Null,
+                Some(5),
                 when,
                 delivery::Receipt {
                     ids: vec![8],
@@ -853,6 +1001,7 @@ mod tests {
             )
         };
         let queued = data(Some(true), Some(42));
+        assert_eq!(queued["reply_to"], 5);
         assert!(queued["link"].is_null());
         assert_eq!(queued["schedule_at"], record::iso(42));
         assert!(data(Some(true), None)["link"].is_null());
@@ -865,16 +1014,236 @@ mod tests {
         assert!(immediate["schedule_at"].is_null() && immediate["warning"].is_string());
     }
 
-    #[tokio::test]
-    async fn offline_dispatch_is_attempted_once_and_never_clears_the_draft() -> Result<()> {
+    async fn offline() -> Result<(tempfile::TempDir, App, Account)> {
         let dir = tempfile::tempdir()?;
         let cfg = crate::Config::from_values(
             [("TELEGRAM_EXPOSED_TOOLS".into(), "send,draft".into())].into(),
             &dir.path().join("offline.env"),
         )?;
         let app = App::start(cfg, true).await?;
-        let account = Account::offline("default", 7);
-        let args = json!({"chat":7,"text":"private body","clear_draft":true});
+        Ok((dir, app, Account::offline("default", 7)))
+    }
+
+    #[tokio::test]
+    async fn unsynced_draft_list_returns_rows_without_caching_drafts_or_forums() -> Result<()> {
+        use grammers_client::tl::{Deserializable, Serializable};
+
+        let (_dir, app, account) = offline().await?;
+        let channel = PeerId::channel(42).unwrap();
+        let chat = channel.bot_api_dialog_id_unchecked();
+        let raw = [
+            0u32.to_bytes(),
+            0u32.to_bytes(),
+            channel.bare_id_unchecked().to_bytes(),
+            String::new().to_bytes(),
+            e::ChatPhoto::Empty.to_bytes(),
+            123i32.to_bytes(),
+        ]
+        .concat();
+        let mut forum = t::Channel::from_bytes(&raw).unwrap();
+        forum.megagroup = true;
+        forum.forum = true;
+        let response: e::Updates = t::Updates {
+            chats: vec![forum.into()],
+            users: vec![],
+            updates: vec![
+                t::UpdateDraftMessage {
+                    peer: t::PeerChannel {
+                        channel_id: channel.bare_id_unchecked(),
+                    }
+                    .into(),
+                    top_msg_id: Some(7),
+                    saved_peer_id: None,
+                    draft: t::DraftMessage {
+                        no_webpage: false,
+                        invert_media: false,
+                        reply_to: None,
+                        message: "private".into(),
+                        entities: None,
+                        media: None,
+                        date: 123,
+                        effect: None,
+                        suggested_post: None,
+                        rich_message: None,
+                    }
+                    .into(),
+                }
+                .into(),
+            ],
+            date: 123,
+            seq: 1,
+        }
+        .into();
+        let list = |sync| {
+            draft_rows(
+                &app,
+                &account,
+                Some(chat),
+                None,
+                sync,
+                Instant::now(),
+                response.clone(),
+            )
+        };
+        let before = app.mirror.lock()?.total_changes();
+        let rows = list(false)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["text"], "private");
+        assert_eq!(rows[0]["topic_id"], 7);
+        assert_eq!(app.mirror.lock()?.total_changes(), before);
+
+        assert_eq!(list(true)?, rows);
+        let db = app.mirror.lock()?;
+        assert!(crate::sync::known_forum(&db, &account.label, chat)?);
+        let text: String = db.query_row(
+            "SELECT text FROM drafts WHERE account=? AND chat_id=? AND topic_id=7",
+            rusqlite::params![account.label, chat],
+            |r| r.get(0),
+        )?;
+        assert_eq!(text, "private");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn draft_topic_needs_forum_evidence_for_this_account() -> Result<()> {
+        let (_dir, app, account) = offline().await?;
+        let peer = PeerId::channel(10).unwrap();
+        let topic = |label: &str, reported, top| -> Result<_> {
+            Ok(crate::sync::draft_topic(
+                draft_forum(&app, label, peer, reported)?,
+                top,
+            ))
+        };
+        assert_eq!(topic(&account.label, None, Some(20))?, None);
+        let chat = peer.bot_api_dialog_id_unchecked();
+        cache_forums(
+            &*app.mirror.lock()?,
+            &account.label,
+            &HashMap::from([(chat, true)]),
+        )?;
+        assert_eq!(topic(&account.label, None, None)?, Some(1));
+        assert_eq!(topic(&account.label, None, Some(20))?, Some(20));
+        assert_eq!(topic(&account.label, Some(false), Some(20))?, None);
+        assert_eq!(topic("other", None, Some(20))?, None);
+        let db = app.mirror.lock()?;
+        cache_drafts(
+            &db,
+            &account.label,
+            &[json!({"chat_id":chat,"text":"saved"})],
+            false,
+        )?;
+        assert_eq!(
+            db.query_row("SELECT topic_id FROM drafts", [], |row| row
+                .get::<_, i32>(0))?,
+            1
+        );
+        cache_drafts(
+            &db,
+            &account.label,
+            &[json!({"chat_id":chat,"text":null})],
+            false,
+        )?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM drafts", [], |row| row
+                .get::<_, i32>(0))?,
+            0
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_writes_fail_before_resolving_an_uncached_chat() -> Result<()> {
+        let (_dir, app, account) = offline().await?;
+        for raw in [
+            json!({"chat":8,"text":"x","topic_id":0}),
+            json!({"chat":8,"text":"x","reply_to":-1}),
+            json!({"chat":8,"text":"x","quote":"q"}),
+            json!({"chat":8,"text":"x","reply_to":5,"quote_offset":2}),
+            json!({"chat":8,"text":"x","reply_to":5,"quote":""}),
+            json!({"chat":8,"text":"x","msg_id":5}),
+            json!({"chat":8,"text":"x","big":true}),
+            json!({"chat":8,"reaction":"👍","msg_id":0}),
+            json!({"chat":8,"remove_reaction":true}),
+            json!({"chat":8,"reaction":"👍","msg_id":4,"file_path":"a"}),
+            json!({"chat":8,"reaction":"👍","msg_id":4,"clear_draft":true}),
+            json!({"chat":8,"voice_note":true,"file_path":"clip.mp4"}),
+        ] {
+            let args = serde_json::from_value(raw)?;
+            let err = send(&app, &account, &args).await.err().unwrap();
+            assert_eq!(
+                crate::failure(&err)["error"]["code"],
+                "INVALID_ARGUMENT",
+                "{args:?}"
+            );
+        }
+        for raw in [
+            json!({"chat":8,"text":"ignored"}),
+            json!({"action":"list","chat":8,"reply_to":4}),
+            json!({"action":"clear","chat":8,"parse_mode":"md"}),
+            json!({"action":"save","text":"missing chat"}),
+            json!({"action":"save","chat":8,"text":""}),
+            json!({"action":"save","chat":8,"text":"x","reply_to":0}),
+            json!({"action":"clear","chat":8,"topic_id":-1}),
+        ] {
+            let args = serde_json::from_value(raw)?;
+            let err = draft(&app, &account, &args).await.err().unwrap();
+            assert_eq!(
+                crate::failure(&err)["error"]["code"],
+                "INVALID_ARGUMENT",
+                "{args:?}"
+            );
+        }
+        assert!(!app.config.data_dir.join("audit.jsonl").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn draft_save_and_clear_are_separate_audited_writes() -> Result<()> {
+        let (_dir, app, account) = offline().await?;
+        let destination = Draft {
+            chat: Some(Peer::Name("me".into())),
+            ..Default::default()
+        };
+        for args in [
+            Draft {
+                action: Some(DraftAction::Save),
+                text: Some("<b>private draft</b>".into()),
+                parse_mode: Some(Parse::Html),
+                ..destination.clone()
+            },
+            Draft {
+                action: Some(DraftAction::Clear),
+                ..destination
+            },
+        ] {
+            let err = app
+                .audited(draft(&app, &account, &args))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(crate::failure(&err)["error"]["code"], "WRITE_UNCONFIRMED");
+        }
+        let log = std::fs::read_to_string(app.config.data_dir.join("audit.jsonl"))?;
+        assert!(!log.contains("private draft"));
+        let rows: Vec<Value> = log
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(rows.len(), 4);
+        for (pair, action) in rows.as_chunks::<2>().0.iter().zip(["save", "clear"]) {
+            assert_eq!(pair[0]["action"], action);
+            assert_eq!(pair[0]["chat_id"], 7);
+            assert_eq!(pair[0]["id"], pair[1]["id"]);
+            assert_eq!(pair[1]["ok"], false);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn offline_dispatch_is_attempted_once_and_never_clears_the_draft() -> Result<()> {
+        let (_dir, app, account) = offline().await?;
+        let args =
+            serde_json::from_value(json!({"chat":7,"text":"private body","clear_draft":true}))?;
         let err = send(&app, &account, &args).await.err().unwrap();
         let error = crate::failure(&err);
         assert_eq!(error["error"]["code"], "SEND_UNCONFIRMED");
@@ -927,8 +1296,7 @@ mod tests {
     }
     #[test]
     fn formatting_schedule_and_ids() {
-        let (text, entities) =
-            format_body(&json!({"parse_mode":"html","text":"🚀<b>go</b>"})).unwrap();
+        let (text, entities) = format_body(Some("🚀<b>go</b>"), Some(Parse::Html));
         assert_eq!(text, "🚀go");
         assert_eq!(
             entities.unwrap(),
@@ -942,21 +1310,54 @@ mod tests {
             schedule("2027-01-01 01:05:06").unwrap()
         );
         assert!(schedule("2100-01-01T00:00:00Z").is_err());
-        for v in [json!(true), json!(0), json!(-1), json!(2147483648u64)] {
-            assert!(optional_id(&v).is_err())
+        assert_eq!(
+            format_body(Some("<b>go</b>"), None),
+            ("<b>go</b>".to_string(), None)
+        );
+        assert_eq!(
+            format_body(Some("**go**"), Some(Parse::Md)),
+            format_body(Some("**go**"), Some(Parse::Markdown))
+        );
+        for v in [0, -1] {
+            assert!(optional_id(Some(v)).is_err())
+        }
+        for v in [json!(true), json!(2147483648u64)] {
+            assert!(serde_json::from_value::<Send>(json!({"chat":7,"reply_to":v})).is_err());
         }
     }
     #[test]
-    fn reactions_are_distinct_and_exclusive() {
-        let (_, v) = reactions(&json!({"reaction":["👍","👍","custom:10"]})).unwrap();
+    fn reactions_are_distinct_and_exclusive() -> Result<()> {
+        let args = serde_json::from_value(
+            json!({"chat":7,"reaction":["👍","👍","custom:10","custom: 010"]}),
+        )?;
+        let (reactions_sent, v) = reactions(&args)?;
         assert_eq!(v, ["👍", "custom:10"]);
+        assert_eq!(
+            reactions_sent,
+            vec![
+                e::Reaction::Emoji(t::ReactionEmoji {
+                    emoticon: "👍".into()
+                }),
+                e::Reaction::CustomEmoji(t::ReactionCustomEmoji { document_id: 10 }),
+            ]
+        );
         for a in [
-            json!({"reaction":"custom:0"}),
-            json!({"reaction":"❤️","text":"hi"}),
-            json!({"remove_reaction":true,"big":true}),
-            json!({"remove_reaction":true,"reaction":"❤️"}),
+            json!({"chat":7,"reaction":[]}),
+            json!({"chat":7,"reaction":" "}),
+            json!({"chat":7,"remove_reaction":true}),
         ] {
-            assert!(reactions(&a).is_err())
+            let (items, labels) = reactions(&serde_json::from_value(a)?)?;
+            assert!(items.is_empty() && labels.is_empty());
         }
+        for a in [
+            json!({"chat":7,"reaction":"custom:0"}),
+            json!({"chat":7,"reaction":"❤️","text":"hi"}),
+            json!({"chat":7,"remove_reaction":true,"big":true}),
+            json!({"chat":7,"remove_reaction":true,"reaction":"❤️"}),
+            json!({"chat":7,"reaction":[" "]}),
+        ] {
+            assert!(reactions(&serde_json::from_value(a)?).is_err())
+        }
+        Ok(())
     }
 }

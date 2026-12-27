@@ -1,60 +1,112 @@
 use super::*;
 use crate::{Config, record::tests::fixture};
 use grammers_client::{
-    session::types::PeerId,
+    session::types::{PeerAuth, PeerId, PeerInfo},
     tl::{Deserializable, Serializable},
 };
 
+fn messages(args: Value) -> Messages {
+    serde_json::from_value(args).unwrap()
+}
+
 #[test]
 fn bounds_and_ascending_defaults() {
-    let a = json!({"after_id":10,"from_date":"2026-03-08","to_date":"2026-03-08"});
-    let w = Window::parse(&a).unwrap();
+    let a = messages(json!({"after_id":10,"from_date":"2026-03-08","to_date":"2026-03-08"}));
+    let w = Window::new(&a).unwrap();
     let start = w.from.unwrap();
     let end = w.to.unwrap();
     assert_eq!(end - start, 86_399);
     assert!(w.ascending && w.accepts(11, start) && w.accepts(11, end));
     assert!(!w.accepts(10, start) && !w.accepts(11, end + 1));
     assert_eq!(
-        date(&json!("2026-03-08T03:00:00+03:00"), false).unwrap(),
+        date(Some("2026-03-08T03:00:00+03:00"), false).unwrap(),
         Some(start)
     );
     assert!(
-        !Window::parse(&json!({"after_id":10,"before_id":15}))
+        !Window::new(&messages(json!({"after_id":10,"before_id":15})))
             .unwrap()
             .ascending
     );
     assert!(
-        !Window::parse(&json!({"after_id":10,"reverse":false}))
+        !Window::new(&messages(json!({"after_id":10,"reverse":false})))
             .unwrap()
             .ascending
     );
-    assert!(Window::parse(&json!({"from_date":"2026-02-31"})).is_err());
-    assert!(Window::parse(&json!({"topic_id":0})).is_err());
+    assert!(Window::new(&messages(json!({"from_date":"2026-02-31"}))).is_err());
+    assert!(Window::new(&messages(json!({"topic_id":0}))).is_err());
+}
+
+#[test]
+fn zero_lower_bound_starts_at_the_oldest_message() -> Result<()> {
+    let initial = Window::new(&Messages::default())?;
+    assert!(!initial.ascending);
+    assert_eq!(initial.limit, DEFAULT_LIMIT);
+    let w = Window::new(&messages(json!({"after_id":0,"before_id":0,"limit":0})))?;
+    assert!(w.ascending && w.accepts(1, 0));
+    assert_eq!(w.limit, 1);
+    let w = Window::new(&messages(
+        json!({"before_id":30,"reverse":true,"limit":u32::MAX}),
+    ))?;
+    assert!(w.ascending && !w.accepts(30, 0));
+    assert_eq!(w.limit, MAX_LIMIT);
+    Ok(())
+}
+
+#[test]
+fn typed_message_and_topic_ids_still_need_valid_ranges() {
+    for args in [
+        json!({"chat":12,"ids":[1,0]}),
+        json!({"chat":12,"ids":[-3]}),
+        json!({"chat":12,"around_id":0}),
+        json!({"chat":12,"comments_of":-1}),
+    ] {
+        assert!(validate(&messages(args), false).is_err());
+    }
+    for args in [
+        json!({"before_id":-1}),
+        json!({"after_id":-1}),
+        json!({"topic_id":-1}),
+    ] {
+        assert!(Window::new(&messages(args)).is_err());
+    }
 }
 
 #[test]
 fn incompatible_special_modes_fail_before_access() {
-    assert!(validate(&json!({"kind":"calls"}), false).is_ok());
+    assert!(validate(&messages(json!({"kind":"calls"})), false).is_ok());
     assert!(
         validate(
-            &json!({"kind":"calls","chat":12,"include":["read_by"]}),
+            &messages(json!({"kind":"calls","chat":12,"include":["read_by"]})),
             false
         )
         .is_err()
     );
-    assert!(validate(&json!({"chat":"me","comments_of":1,"saved_peer":12}), false).is_err());
-    assert!(validate(&json!({"chat":"me","saved_tag":"custom:0"}), false).is_err());
+    assert!(
+        validate(
+            &messages(json!({"chat":"me","comments_of":1,"saved_peer":12})),
+            false
+        )
+        .is_err()
+    );
     assert!(matches!(
         tag("custom:73").unwrap(),
         e::Reaction::CustomEmoji(t::ReactionCustomEmoji { document_id: 73 })
     ));
     assert!(
         validate(
-            &json!({"chat":"me","saved_tag":"custom:72","saved_peer":12}),
+            &messages(json!({"chat":"me","saved_tag":"custom:72","saved_peer":12})),
             false
         )
         .is_ok()
     );
+}
+
+#[tokio::test]
+async fn invalid_saved_tag_fails_before_peer_resolution() {
+    let (_root, app, account) = offline().await;
+    let args = messages(json!({"chat":"me","saved_tag":"custom:0"}));
+    let error = run(&app, &account, &args).await.err().unwrap();
+    assert!(error.to_string().contains("custom:<positive_document_id>"));
 }
 
 async fn offline() -> (tempfile::TempDir, App, Account) {
@@ -74,18 +126,68 @@ async fn offline() -> (tempfile::TempDir, App, Account) {
 }
 
 #[tokio::test]
+async fn topic_grant_cannot_authorize_a_special_history_or_a_different_topic() -> Result<()> {
+    let (_root, app, mut account) = offline().await;
+    account.user_id = 12;
+    account
+        .session
+        .cache_peer(PeerInfo::Channel {
+            id: 81,
+            auth: Some(PeerAuth::from_hash(123)),
+            kind: None,
+        })
+        .await
+        .map_err(anyhow::Error::from_boxed)?;
+    let channel = -1000000000081_i64;
+    for args in [
+        json!({"chat":channel, "comments_of":1}),
+        json!({"chat":channel, "kind":"calls"}),
+        json!({"chat":"me", "saved_peer":channel}),
+        json!({"chat":channel, "topic_id":8, "ids":[]}),
+    ] {
+        let err = run(&app, &account, &messages(args))
+            .await
+            .err()
+            .context("unexpected access")?;
+        assert!(err.to_string().starts_with("ACCESS_DENIED:"), "{err}");
+    }
+    let args = messages(json!({"chat":channel, "topic_id":7, "ids":[]}));
+    let out = run(&app, &account, &args).await?;
+    assert_eq!(out.data["chat_id"], channel);
+    assert_eq!(out.data["messages"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn special_histories_page_backwards_even_with_an_incremental_bound() -> Result<()> {
+    let (_root, app, mut account) = offline().await;
+    account.user_id = 12;
+    for args in [
+        messages(json!({"kind":"calls","after_id":5})),
+        messages(json!({"chat":"me","saved_tag":"custom:12","after_id":5})),
+    ] {
+        let mut reader = Reader::new(&app, &account, &args);
+        let mut w = Window::new(&args)?;
+        reader.prepare(args.chat.as_ref(), &mut w).await?;
+        assert!(reader.mode.special());
+        assert!(!w.ascending && !w.accepts(5, 0) && w.accepts(6, 0));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn restricted_history_keeps_foreign_messages_out_of_records_and_metadata() {
     let (_root, app, account) = offline().await;
-    let args = json!({"chat":12});
+    let args = messages(json!({"chat":12}));
     let mut r = Reader::new(&app, &account, &args);
     r.peer = Some(PeerId::user(12).unwrap().to_ambient_ref());
-    let window = Window::parse(&args).unwrap();
+    let window = Window::new(&args).unwrap();
     let foreign = fixture(t::PeerUser { user_id: 14 }.into(), 42);
     assert!(r.serialize(&foreign.into(), window).is_none());
     let msg = fixture(t::PeerUser { user_id: 12 }.into(), 41);
     let row = r.serialize(&msg.into(), window).unwrap();
     r.scanned = 700;
-    r.continuation(std::slice::from_ref(&row), true, false, 33);
+    r.continuation(Some(row.id), true, false, 33);
     let (out, _) = r.finish(vec![row]).await.unwrap();
     assert_eq!(out.meta["scanned"], 1);
     assert_eq!(out.meta["truncated"], false);
@@ -103,13 +205,13 @@ async fn restricted_history_keeps_foreign_messages_out_of_records_and_metadata()
 #[tokio::test]
 async fn scoped_calls_do_not_reveal_scan_boundaries() {
     let (_root, app, account) = offline().await;
-    let args = json!({"kind":"calls"});
+    let args = messages(json!({"kind":"calls"}));
     let mut r = Reader::new(&app, &account, &args);
     r.mode = Mode::Calls;
     r.scanned = 500;
-    r.continuation(&[], true, false, 78);
+    r.continuation(None, true, false, 78);
     assert!(!r.truncated && r.meta.get("next_before_id").is_none());
-    r.continuation(&[json!({"id":91})], true, true, 78);
+    r.continuation(Some(91), true, true, 78);
     assert!(r.truncated);
     assert_eq!(r.meta["next_before_id"], 91);
     let ordinary = fixture(t::PeerUser { user_id: 12 }.into(), 90);
@@ -119,7 +221,7 @@ async fn scoped_calls_do_not_reveal_scan_boundaries() {
 #[tokio::test]
 async fn topic_scoped_scheduled_messages_are_filtered_and_never_indexed() {
     let (_root, app, account) = offline().await;
-    let args = json!({"chat":-1000000000081_i64,"topic_id":7,"kind":"scheduled"});
+    let args = messages(json!({"chat":-1000000000081_i64,"topic_id":7,"kind":"scheduled"}));
     let mut r = Reader::new(&app, &account, &args);
     r.peer = Some(PeerId::channel(81).unwrap().to_ambient_ref());
     r.mode = Mode::Scheduled;
@@ -128,7 +230,7 @@ async fn topic_scoped_scheduled_messages_are_filtered_and_never_indexed() {
     h.forum_topic = true;
     h.reply_to_msg_id = Some(8);
     msg.reply_to = Some(h.clone().into());
-    let w = Window::parse(&args).unwrap();
+    let w = Window::new(&args).unwrap();
     assert!(r.serialize(&msg.clone().into(), w).is_none());
     h.reply_to_msg_id = Some(7);
     msg.reply_to = Some(h.into());
@@ -149,12 +251,12 @@ async fn topic_scoped_scheduled_messages_are_filtered_and_never_indexed() {
 #[tokio::test]
 async fn late_history_cannot_overwrite_a_live_edit() {
     let (_root, app, account) = offline().await;
-    let args = json!({"chat":12});
+    let args = messages(json!({"chat":12}));
     let mut r = Reader::new(&app, &account, &args);
     r.peer = Some(PeerId::user(12).unwrap().to_ambient_ref());
     let msg = fixture(t::PeerUser { user_id: 12 }.into(), 41);
     let row = r.serialize(&msg.into(), Window::default()).unwrap();
-    let mut edit = row.clone();
+    let mut edit = row.data.clone();
     edit["text"] = json!("edited");
     app.mirror
         .live_edit(&account.label, 12, 41, Some(&edit))
@@ -178,32 +280,38 @@ async fn cached_reader_names_and_bounded_detail_requests() {
     app.mirror
         .set_alias(&account.label, 55, Some("private"))
         .unwrap();
-    let args = json!({"chat":12,"include":["reactions","stats"]});
+    let args = messages(json!({"chat":12,"include":["reactions","stats"]}));
     let mut r = Reader::new(&app, &account, &args);
     r.peer = Some(PeerId::user(12).unwrap().to_ambient_ref());
     let mut rows: Vec<_> = (1..=6)
-        .map(|id| json!({"id":id,"recent_reactions":[{"peer_id":12,"emoji":"👍"},{"peer_id":55,"emoji":"👍"}]}))
+        .map(|id| Row {
+            id, chat_id: 12, topic: None,
+            data: json!({"id":id,"recent_reactions":[{"peer_id":12,"emoji":"👍"},{"peer_id":55,"emoji":"👍"}]}),
+        })
         .collect();
     r.details(&mut rows).await.unwrap();
     assert_eq!(r.meta["stats_capped_at"], 5);
-    assert_eq!(rows[0]["recent_reactions"][0]["name"], "reader");
-    assert!(rows[0]["recent_reactions"][1].get("name").is_none());
-    assert_eq!(rows[4]["stats_error"], "UNSUPPORTED_STATS");
-    assert!(rows[5].get("stats_error").is_none());
+    assert_eq!(rows[0].data["recent_reactions"][0]["name"], "reader");
+    assert!(rows[0].data["recent_reactions"][1].get("name").is_none());
+    assert_eq!(rows[4].data["stats_error"], "UNSUPPORTED_STATS");
+    assert!(rows[5].data.get("stats_error").is_none());
 }
 
 #[tokio::test]
 async fn local_filters_reject_foreign_unpinned_and_nonmatching_id_results() {
     let (_root, app, account) = offline().await;
-    let args = json!({"chat":12,"kind":"pinned","ids":[91],"query":"hello"});
+    let args = messages(json!({"chat":12,"kind":"pinned","ids":[91],"query":"hello"}));
     let mut r = Reader::new(&app, &account, &args);
     r.peer = Some(PeerId::user(12).unwrap().to_ambient_ref());
     let mut m = fixture(t::PeerUser { user_id: 12 }.into(), 91);
     m.message = "HeLLo".into();
-    let w = Window::parse(&args).unwrap();
+    let w = Window::new(&args).unwrap();
     assert!(r.serialize(&m.clone().into(), w).is_none());
     m.pinned = true;
-    assert_eq!(r.serialize(&m.clone().into(), w).unwrap()["pinned"], true);
+    assert_eq!(
+        r.serialize(&m.clone().into(), w).unwrap().data["pinned"],
+        true
+    );
     m.message = "different".into();
     assert!(r.serialize(&m.clone().into(), w).is_none());
     m.message = "hello".into();
@@ -214,11 +322,11 @@ async fn local_filters_reject_foreign_unpinned_and_nonmatching_id_results() {
 #[tokio::test]
 async fn scheduled_context_uses_only_the_matching_scheduled_peer() {
     let (_root, app, account) = offline().await;
-    let args = json!({"chat":12,"kind":"scheduled","around_id":91,"limit":1});
+    let args = messages(json!({"chat":12,"kind":"scheduled","around_id":91,"limit":1}));
     let mut r = Reader::new(&app, &account, &args);
     r.peer = Some(PeerId::user(12).unwrap().to_ambient_ref());
     r.mode = Mode::Scheduled;
-    let messages: Vec<_> = [
+    let scheduled: Vec<_> = [
         (12, 95),
         (12, 90),
         (12, 93),
@@ -230,19 +338,17 @@ async fn scheduled_context_uses_only_the_matching_scheduled_peer() {
     .into_iter()
     .map(|(user_id, id)| fixture(t::PeerUser { user_id }.into(), id).into())
     .collect();
-    let w = Window::parse(&args).unwrap();
-    let rows = r.scheduled_context(91, w, &messages).unwrap();
+    let w = Window::new(&args).unwrap();
+    let rows = r.scheduled_context(91, w, &scheduled).unwrap();
     assert_eq!(
-        rows.iter()
-            .map(|v| v["id"].as_i64().unwrap())
-            .collect::<Vec<_>>(),
+        rows.iter().map(|row| row.id).collect::<Vec<_>>(),
         [90, 91, 93]
     );
-    assert!(r.scheduled_context(92, w, &messages).is_err());
+    assert!(r.scheduled_context(92, w, &scheduled).is_err());
     for key in ["stats", "read_by"] {
         assert!(
             validate(
-                &json!({"chat":12,"kind":"scheduled","include":[key]}),
+                &messages(json!({"chat":12,"kind":"scheduled","include":[key]})),
                 false
             )
             .is_err()
@@ -254,7 +360,7 @@ async fn scheduled_context_uses_only_the_matching_scheduled_peer() {
 async fn saved_source_needs_a_matching_origin_and_known_tags_must_agree() {
     let (_root, app, mut account) = offline().await;
     account.user_id = 12;
-    let args = json!({"chat":"me", "saved_peer":14,"saved_tag":"custom:666"});
+    let args = messages(json!({"chat":"me", "saved_peer":14,"saved_tag":"custom:666"}));
     let mut r = Reader::new(&app, &account, &args);
     r.peer = Some(PeerId::user(12).unwrap().to_ambient_ref());
     r.mode = Mode::Saved {
@@ -288,7 +394,7 @@ async fn saved_source_needs_a_matching_origin_and_known_tags_must_agree() {
     assert!(r.serialize(&m.clone().into(), Window::default()).is_none());
     m.reactions = Some(reactions(666));
     assert_eq!(
-        r.serialize(&m.into(), Window::default()).unwrap()["saved_peer_id"],
+        r.serialize(&m.into(), Window::default()).unwrap().data["saved_peer_id"],
         14
     );
 }
@@ -322,10 +428,40 @@ async fn batch_resolves_accounts_per_target_even_with_an_offline_default() {
     assert_eq!(out.data["errors"][0]["code"], "ACCOUNT_OFFLINE");
     assert_eq!(out.data["errors"][1]["code"], "UNKNOWN_ACCOUNT");
     assert_eq!(out.data["errors"][1]["account"], "missing");
-    assert!(multi(&app, "all", &json!({"chats":[12]})).await.is_err());
     assert!(
-        multi(&app, "default", &json!({"chat":12,"chats":[12]}))
+        multi(&app, "all", &messages(json!({"chats":[12]})))
             .await
             .is_err()
     );
+    assert!(
+        multi(&app, "default", &messages(json!({"chat":12,"chats":[12]})))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn resolved_chat_offset_recomputes_order_with_the_original_overrides() -> Result<()> {
+    let (_root, app, account) = offline().await;
+    let p = PeerId::user(12).unwrap().to_ambient_ref();
+    for (before_id, reverse, ascending) in [
+        (None, None, true),
+        (Some(0), None, true),
+        (Some(15), None, false),
+        (Some(15), Some(true), true),
+        (None, Some(false), false),
+    ] {
+        let args = Messages {
+            before_id,
+            reverse,
+            ..Messages::default()
+        };
+        let map = [("12".into(), 5), ("default:12".into(), 8)].into();
+        let mut reader = Reader::new(&app, &account, &args);
+        let mut w = Window::new(&args)?;
+        batch::apply_after(&mut reader, p, &mut w, &map).await?;
+        assert_eq!(w.ascending, ascending);
+        assert!(!w.accepts(8, 0) && w.accepts(9, 0));
+    }
+    Ok(())
 }

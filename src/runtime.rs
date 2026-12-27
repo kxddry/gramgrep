@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use futures::{FutureExt, StreamExt, stream};
-use grammers_client::{InvocationError, tl};
+use grammers_client::{InvocationError, peer::User, tl};
 use serde_json::{Value, json};
 use tokio::{
     sync::watch,
@@ -22,22 +22,59 @@ use crate::{
     updates,
 };
 
-type Connected = (Account, session::Updates);
+type Session = (Account, session::Updates, User, JoinSet<()>);
+type Connected = (Account, session::Updates, CancellationToken);
 const DRAIN: Duration = Duration::from_secs(5);
 
+struct Active {
+    account: Account,
+    stop: CancellationToken,
+    runner: JoinSet<()>,
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        // The SDK handles disconnect asynchronously. Dropping the JoinSet
+        // also aborts a sender blocked on a connection or holding a file lock.
+        self.stop.cancel();
+        self.account.client.disconnect();
+    }
+}
+
 #[derive(Default)]
-pub(super) struct Pool(Mutex<BTreeMap<String, Result<Account, String>>>);
+pub(super) struct Pool(Mutex<BTreeMap<String, Result<Active, String>>>);
 
 impl Pool {
-    fn offline(&self, label: &str, error: String) {
-        self.0.lock().unwrap().insert(label.into(), Err(error));
+    fn set(&self, label: String, state: Result<Active, String>) {
+        // Release the pool lock before dropping the previous sender.
+        let _previous = self.0.lock().unwrap().insert(label, state);
     }
-    fn connected(&self, ac: &Account) {
-        self.0
-            .lock()
-            .unwrap()
-            .insert(ac.label.clone(), Ok(ac.clone()));
+
+    // Both an RPC and the listener can finish after a replacement was installed.
+    fn retire(&self, account: &Account, reason: &str) -> Option<Active> {
+        let mut pool = self.0.lock().unwrap();
+        let state = pool.get_mut(&account.label)?;
+        let current = state.as_ref().ok()?;
+        if !Arc::ptr_eq(&current.account.session, &account.session) {
+            return None;
+        }
+        std::mem::replace(state, Err(reason.into())).ok()
     }
+
+    pub(crate) fn rpc_error(
+        &self,
+        limits: &crate::rate::Limits,
+        account: &Account,
+        error: &anyhow::Error,
+    ) {
+        limits.observe(&account.label, error);
+        if let Some(InvocationError::Rpc(rpc)) = error.downcast_ref::<InvocationError>()
+            && rpc.code == 401
+        {
+            self.retire(account, "AUTH_REQUIRED: Telegram authorization expired");
+        }
+    }
+
     pub(super) fn status(&self, labels: &[String]) -> Vec<Value> {
         let pool = self.0.lock().unwrap();
         labels
@@ -56,39 +93,37 @@ impl Pool {
 
 // Authentication and identity failures require operator action. Only a transport
 // failure, busy local session or a server-side error can recover unattended.
-fn transient(error: &anyhow::Error) -> bool {
+pub(crate) fn transient(error: &anyhow::Error) -> bool {
+    fn busy(error: &std::io::Error) -> bool {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )
+    }
+
     if let Some(err) = error.downcast_ref::<InvocationError>() {
         return match err {
             InvocationError::Rpc(rpc) => rpc.code >= 500 || rpc.code == 420,
-            _ => true,
+            InvocationError::Io(_)
+            | InvocationError::Dropped(_)
+            | InvocationError::Transport(_)
+            | InvocationError::Deserialize(_) => true,
+            InvocationError::Session(err) => err.downcast_ref().is_some_and(busy),
+            InvocationError::InvalidDc | InvocationError::Authentication(_) => false,
         };
     }
     error.is::<tokio::time::error::Elapsed>()
-        || error.is::<std::fs::TryLockError>()
-        || error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-            matches!(
-                e.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            )
-        })
+        || matches!(
+            error.downcast_ref::<fs::TryLockError>(),
+            Some(fs::TryLockError::WouldBlock)
+        )
+        || error.downcast_ref().is_some_and(busy)
 }
 
 impl App {
     pub(crate) fn rpc_error(&self, account: &Account, error: &anyhow::Error) {
-        self.limits.observe(&account.label, error);
-        if !matches!(error.downcast_ref::<InvocationError>(),Some(InvocationError::Rpc(rpc)) if rpc.code==401)
-        {
-            return;
-        }
-        let mut pool = self.accounts.0.lock().unwrap();
-        // A late error from a previous connection must not retire its replacement.
-        if let Some(state @ Ok(_)) = pool.get_mut(&account.label)
-            && state
-                .as_ref()
-                .is_ok_and(|active| Arc::ptr_eq(&active.session, &account.session))
-        {
-            *state = Err("AUTH_REQUIRED: Telegram authorization expired".into());
-            account.client.disconnect();
+        if !error.is::<crate::compose::ObservedUploadRpc>() {
+            self.accounts.rpc_error(&self.limits, account, error);
         }
     }
 
@@ -142,7 +177,12 @@ impl App {
             return Ok(app);
         }
         let connections = stream::iter(app.config.labels.iter())
-            .map(|label| async { (label.clone(), app.connect(label).await) })
+            .map(|label| async {
+                let result = app
+                    .connect(label, session::connect(&app.config, label))
+                    .await;
+                (label.clone(), result)
+            })
             .buffer_unordered(4)
             .collect::<Vec<_>>()
             .await;
@@ -177,60 +217,83 @@ impl App {
             );
         }
         for (label, result) in connections {
-            tasks.spawn(app.clone().supervise(label, result));
+            tasks.spawn(app.clone().supervise(label, result, session::connect));
         }
         app.tasks = Some(Arc::new(Mutex::new(tasks)));
         Ok(app)
     }
 
-    async fn connect(&self, label: &str) -> Result<Connected> {
+    async fn connect(
+        &self,
+        label: &str,
+        session: impl Future<Output = Result<Session>>,
+    ) -> Result<Connected> {
         let deadline =
             Duration::from_secs(self.config.number("TELEGRAM_DIRECT_CONNECT_TIMEOUT", 20) as u64);
         let result = timeout(deadline, async {
-            let (ac, updates, user) = session::connect(&self.config, label).await?;
-            self.config.resolve_rules(&ac).await?;
-            let premium = matches!(&user.raw,tl::enums::User::User(me) if me.premium);
+            let (account, updates, user, runner) = session.await?;
+            let active = Active {
+                account,
+                stop: self.stop.child_token(),
+                runner,
+            };
+            self.config.resolve_rules(&active.account).await?;
+            let premium = matches!(&user.raw, tl::enums::User::User(me) if me.premium);
             self.mirror.bind(
                 label,
-                ac.user_id,
+                active.account.user_id,
                 user.username(),
                 &record::name(&user.full_name()),
                 premium,
             )?;
-            Ok((ac, updates))
+            Ok((active, updates))
         })
         .await
         .context("connection timed out")
         .and_then(|r| r);
-        match &result {
-            Ok((ac, _)) => self.accounts.connected(ac),
+        match result {
+            Ok((active, updates)) => {
+                let connected = (active.account.clone(), updates, active.stop.clone());
+                self.accounts.set(label.into(), Ok(active));
+                Ok(connected)
+            }
             Err(error) => {
-                self.limits.observe(label, error);
-                self.accounts.offline(label, error.to_string());
+                self.limits.observe(label, &error);
+                self.accounts.set(label.into(), Err(error.to_string()));
+                Err(error)
             }
         }
-        result
     }
 
-    async fn supervise(self, label: String, mut connection: Result<Connected>) {
+    async fn supervise(
+        self,
+        label: String,
+        mut connection: Result<Connected>,
+        mut reconnect: impl AsyncFnMut(&Config, &str) -> Result<Session>,
+    ) {
         let interval = Duration::from_secs(
             self.config.number("TELEGRAM_CONNECTION_CHECK_INTERVAL", 60) as u64,
         );
         loop {
             match connection {
-                Ok((ac, updates)) => {
-                    let listener = sync::listen(self.clone(), ac.clone(), updates);
+                Ok((ac, updates, stop)) => {
+                    let worker = Self {
+                        stop,
+                        ..self.clone()
+                    };
+                    let listener = sync::listen(worker.clone(), ac.clone(), updates);
                     tokio::pin!(listener);
                     tokio::select! {
-                        _=&mut listener=>{},
-                        _=sync::refresh(self.clone(),ac.clone())=>listener.await,
+                        biased;
+                        _ = &mut listener => {},
+                        _ = sync::refresh(worker, ac.clone()) => listener.await,
                     }
-                    if self.account(&label).is_err() {
+                    let Some(mut active) =
+                        self.accounts.retire(&ac, "Telegram update stream closed")
+                    else {
                         return;
-                    }
-                    self.accounts
-                        .offline(&label, "Telegram update stream closed".into());
-                    ac.client.disconnect();
+                    };
+                    active.runner.shutdown().await;
                 }
                 Err(ref err) if !transient(err) => return,
                 Err(_) => {}
@@ -248,7 +311,8 @@ impl App {
                     break;
                 }
             }
-            let Some(result) = self.stop.run_until_cancelled(self.connect(&label)).await else {
+            let attempt = self.connect(&label, reconnect(&self.config, &label));
+            let Some(result) = self.stop.run_until_cancelled(attempt).await else {
                 return;
             };
             connection = result;
@@ -273,11 +337,9 @@ impl App {
                 tasks.shutdown().await;
             }
         }
-        for account in std::mem::take(&mut *self.accounts.0.lock().unwrap())
-            .into_values()
-            .flatten()
-        {
-            account.client.disconnect();
+        let accounts = std::mem::take(&mut *self.accounts.0.lock().unwrap());
+        for mut active in accounts.into_values().flatten() {
+            active.runner.shutdown().await;
         }
     }
 
@@ -292,7 +354,7 @@ impl App {
             .unwrap()
             .get(label)
             .and_then(|s| s.as_ref().ok())
-            .cloned()
+            .map(|active| active.account.clone())
             .with_context(|| {
                 format!("ACCOUNT_OFFLINE: {label} is unavailable. Check health or run tdotme auth.")
             })
@@ -307,89 +369,4 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use grammers_client::{Client, SenderPool, sender::UpdatesConfiguration};
-    use grammers_session::storages::MemorySession;
-
-    #[tokio::test]
-    async fn revoked_session_cannot_stay_ready_or_disable_its_replacement() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let app = App::start(
-            Config::from_profile_str("", &dir.path().join("test.env"))?,
-            true,
-        )
-        .await?;
-        let first = Account::offline("default", 1);
-        app.accounts.connected(&first);
-        let revoked = anyhow::Error::new(InvocationError::Rpc(
-            tl::types::RpcError {
-                error_code: 401,
-                error_message: "SESSION_REVOKED".into(),
-            }
-            .into(),
-        ));
-        app.rpc_error(&first, &revoked);
-        assert!(app.account("default").is_err());
-        assert_eq!(app.health(false).await.data["accounts"][0]["ready"], false);
-        let second = Account::offline("default", 1);
-        app.accounts.connected(&second);
-        app.rpc_error(&first, &revoked);
-        assert!(app.account("default").is_ok());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn closed_stream_clears_readiness_and_retries_without_replaying_calls() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let cfg = Config::from_profile_str(
-            "TG_MIRROR_SYNC_ENABLED=false\nTELEGRAM_CONNECTION_CHECK_INTERVAL=1",
-            &dir.path().join("test.env"),
-        )?;
-        let app = App::start(cfg, true).await?;
-        let SenderPool {
-            runner,
-            handle,
-            updates,
-        } = SenderPool::new(Arc::new(MemorySession::default()), 1);
-        let updates = session::Updates::create(
-            handle.thin.clone(),
-            handle.session.clone(),
-            updates,
-            UpdatesConfiguration::default(),
-        )
-        .await
-        .map_err(anyhow::Error::from_boxed)?;
-        let account = Account {
-            label: "default".into(),
-            user_id: 1,
-            session: handle.session.clone(),
-            client: Client::new(handle),
-        };
-        app.accounts.connected(&account);
-        assert!(app.account("default").is_ok());
-        // Closing the actual SDK channel forces Dropped. Reconnection finds no
-        // on-disk credentials in this isolated directory and must stop.
-        drop(runner);
-        timeout(
-            Duration::from_secs(4),
-            app.clone()
-                .supervise("default".into(), Ok((account, updates))),
-        )
-        .await?;
-        let before = app.health(false).await;
-        assert_eq!(before.data["accounts"][0]["ready"], false);
-        assert!(
-            before.data["accounts"][0]["error"]
-                .as_str()
-                .unwrap()
-                .contains("AUTH_REQUIRED")
-        );
-        assert!(app.account("default").is_err());
-        app.accounts.connected(&Account::offline("default", 1));
-        assert_eq!(app.health(false).await.data["accounts"][0]["ready"], true);
-        app.shutdown().await;
-        assert!(app.account("default").is_err());
-        Ok(())
-    }
-}
+mod tests;

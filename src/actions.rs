@@ -1,6 +1,7 @@
 //! Mutations on existing Telegram messages, dialogs and folders.
 use crate::{
     Account, App, Output,
+    catalog::{Action, MessageAction, Triage, TriageAction, What},
     mirror::{Change, Mirror},
     record, session,
 };
@@ -16,6 +17,18 @@ use grammers_client::{
 };
 use serde_json::{Value, json};
 
+// Destructure every field so adding a new argument requires deciding which
+// actions accept it. Explicit false and empty lists still count as supplied.
+macro_rules! check_fields {
+    ($args:expr, $request:ident { $($common:ident),* ; $($field:ident => $allowed:pat,)+ }) => {
+        let $request { action, $($common: _,)* $($field,)+ } = $args;
+        $(ensure!(
+            $field.is_none() || matches!(action, $allowed),
+            "INVALID_ARGUMENT: unexpected field for this action"
+        );)+
+    };
+}
+
 mod buttons;
 pub(crate) mod delivery;
 mod folders;
@@ -24,7 +37,8 @@ mod messages;
 mod receipts;
 mod triage;
 
-pub use triage::triage;
+pub(crate) use messages::{forward, message_action};
+pub(crate) use triage::triage;
 
 #[derive(Debug)]
 pub(crate) struct Detail(pub Value, String);
@@ -40,45 +54,15 @@ pub(crate) fn with_detail(error: anyhow::Error, detail: Value) -> anyhow::Error 
     error.context(Detail(detail, message))
 }
 
-pub async fn forward(app: &App, account: &Account, args: &Value) -> Result<Output> {
-    messages::run(app, account, args, "forward", "forward").await
+const INVALID_ID: &str = "INVALID_ARGUMENT: expected a positive 32-bit ID";
+
+fn id(value: i32) -> Result<i32> {
+    ensure!(value > 0, "{INVALID_ID}");
+    Ok(value)
 }
 
-pub async fn message_action(app: &App, account: &Account, args: &Value) -> Result<Output> {
-    messages::run(app, account, args, "message_action", action(args)?).await
-}
-
-fn action(args: &Value) -> Result<&str> {
-    args["action"]
-        .as_str()
-        .context("INVALID_ARGUMENT: action required")
-}
-
-fn fields(args: &Value, allowed: &[&str]) -> Result<()> {
-    for (key, value) in args
-        .as_object()
-        .context("INVALID_ARGUMENT: expected arguments")?
-    {
-        ensure!(
-            value.is_null()
-                || matches!(key.as_str(), "account" | "chat" | "action")
-                || allowed.contains(&key.as_str()),
-            "INVALID_ARGUMENT: unexpected field for this action"
-        );
-    }
-    Ok(())
-}
-
-fn id(value: &Value) -> Result<i32> {
-    value
-        .as_i64()
-        .and_then(|n| i32::try_from(n).ok())
-        .filter(|n| *n > 0)
-        .context("INVALID_ARGUMENT: expected a positive 32-bit ID")
-}
-
-pub(crate) fn optional_id(value: &Value) -> Result<Option<i32>> {
-    (!value.is_null()).then(|| id(value)).transpose()
+pub(crate) fn optional_id(value: Option<i32>) -> Result<Option<i32>> {
+    value.map(id).transpose()
 }
 
 fn grant(app: &App, tool: &str) -> Result<()> {
@@ -119,10 +103,9 @@ impl Target {
     pub(crate) async fn resolve(
         app: &App,
         account: &Account,
-        chat: &Value,
+        chat: &crate::catalog::Peer,
         topic: Option<i32>,
     ) -> Result<Self> {
-        ensure!(!chat.is_null(), "INVALID_ARGUMENT: chat required");
         let peer = session::resolve(app, account, chat).await?;
         let cid = peer
             .id
@@ -163,13 +146,41 @@ impl Target {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Operation {
+    Forward,
+    Message(Action),
+    Triage(TriageAction),
+    Receipt(What),
+}
+
+impl Operation {
+    fn tool(self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::Message(_) => "message_action",
+            Self::Triage(_) | Self::Receipt(_) => "triage",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::Message(action) => action.as_str(),
+            Self::Triage(action) => action.as_str(),
+            Self::Receipt(What::History) => "mark_read_history",
+            Self::Receipt(What::Mentions) => "mark_read_mentions",
+            Self::Receipt(What::Reactions) => "mark_read_reactions",
+        }
+    }
+}
+
 /// A missing chat is used only for invite hashes and folder-only edits.
 /// Audit records never contain the arguments, message text, callback data or invite hash.
 struct Mutation<'a> {
     app: &'a App,
     account: &'a Account,
-    tool: &'static str,
-    action: &'a str,
+    operation: Operation,
     cid: Option<i64>,
 }
 
@@ -177,10 +188,10 @@ impl Mutation<'_> {
     fn begin(&self) -> Result<()> {
         self.app.charge(&self.account.label, "write", self.cid)?;
         self.app.audit(
-            self.tool,
+            self.operation.tool(),
             &self.account.label,
             self.cid.unwrap_or_default(),
-            self.action,
+            self.operation.name(),
         )
     }
 
@@ -190,8 +201,10 @@ impl Mutation<'_> {
             .client
             .invoke(request)
             .await
-            .map_err(|err| match self.action {
-                "forward" | "click_button" => delivery::send_error(err),
+            .map_err(|err| match self.operation {
+                Operation::Forward | Operation::Message(Action::Forward | Action::ClickButton) => {
+                    delivery::send_error(err)
+                }
                 _ => delivery::write_error(err),
             })
     }
@@ -241,4 +254,12 @@ fn updates(response: &e::Updates) -> &[e::Update] {
         e::Updates::UpdateShort(u) => std::slice::from_ref(&u.update),
         _ => &[],
     }
+}
+
+#[cfg(test)]
+async fn offline(settings: &str) -> Result<(tempfile::TempDir, App, Account)> {
+    let dir = tempfile::tempdir()?;
+    let cfg = crate::Config::from_profile_str(settings, &dir.path().join("offline.env"))?;
+    let app = App::start(cfg, true).await?;
+    Ok((dir, app, Account::offline("default", 7)))
 }

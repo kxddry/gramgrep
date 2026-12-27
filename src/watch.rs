@@ -1,13 +1,19 @@
 mod delivery;
 mod endpoint;
 mod store;
-use crate::{App, Config, Output};
+use crate::{
+    App, Config, Output,
+    catalog::{Direction, Event, Peer, Watch, WatchAction},
+    events::{event_kinds, lookup_peer, numeric_peer},
+};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
-use grammers_client::session::types::PeerId;
 use regex::{Regex, RegexBuilder};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+
+const MAX_SETTLE_SEC: f64 = 120.0;
 
 struct Rule {
     view: Value,
@@ -61,117 +67,132 @@ fn pattern(s: &str) -> Result<Regex> {
         .build()
         .map_err(|_| anyhow::anyhow!("INVALID_REGEX: invalid contains expression"))
 }
-fn matches(v: &Value, event: &Value, contains: Option<&Regex>) -> bool {
-    let account = text(event, "account");
-    !matches!(account, "" | "*" | "all")
-        && account_matches(v, account)
-        && ["chat_id", "topic_id", "sender_id"]
-            .iter()
-            .all(|k| v[*k].is_null() || v[*k] == event[*k])
-        && v["kinds"]
-            .as_array()
-            .is_some_and(|ks| ks.contains(&event["kind"]))
-        && match text(v, "direction") {
-            "incoming" => event["out"] == false,
-            "outgoing" => event["out"] == true,
-            "all" => true,
-            _ => false,
-        }
-        && (v["contains"] == "" || contains.is_some_and(|re| re.is_match(text(event, "text"))))
+
+struct Matcher {
+    direction: Direction,
+    kinds: Vec<Event>,
+    contains: Option<Regex>,
 }
-async fn peer(app: &App, label: &str, v: &Value) -> Result<Option<i64>> {
-    if v.is_null() {
-        return Ok(None);
+
+impl Matcher {
+    // Stored rules can outlive the version that validated the request.
+    // Compile the entire filter once on reload or skip the rule.
+    fn compile(row: &Value) -> Result<Self> {
+        let direction = Direction::deserialize(&row["direction"])?;
+        let kinds = Vec::<Event>::deserialize(&row["kinds"])?;
+        ensure!(!kinds.is_empty(), "invalid watch kinds");
+        let filter = row["contains"].as_str().context("invalid watch filter")?;
+        let contains = (!filter.is_empty()).then(|| pattern(filter)).transpose()?;
+        Ok(Self {
+            direction,
+            kinds,
+            contains,
+        })
     }
-    let name = v.as_str().map(str::trim);
-    ensure!(name != Some(""), "INVALID_ARGUMENT: empty peer");
-    if let Some(id) = v
-        .as_i64()
-        .or_else(|| name.filter(|s| !s.starts_with('+'))?.parse().ok())
-    {
-        ensure!(
-            PeerId::from_bot_api_dialog_id(id).is_some(),
-            "INVALID_ARGUMENT: invalid peer"
-        );
+
+    fn matches(&self, row: &Value, event: &Value) -> bool {
+        let account = text(event, "account");
+        !matches!(account, "" | "*" | "all")
+            && account_matches(row, account)
+            && ["chat_id", "topic_id", "sender_id"]
+                .iter()
+                .all(|k| row[*k].is_null() || row[*k] == event[*k])
+            && self.kinds.iter().any(|kind| event["kind"] == kind.as_str())
+            && match self.direction {
+                Direction::Incoming => event["out"] == false,
+                Direction::Outgoing => event["out"] == true,
+                Direction::All => true,
+            }
+            && self
+                .contains
+                .as_ref()
+                .is_none_or(|re| event["text"].as_str().is_some_and(|s| re.is_match(s)))
+    }
+}
+
+async fn peer(app: &App, label: &str, selector: Option<&Peer>) -> Result<Option<i64>> {
+    let Some(selector) = selector else {
+        return Ok(None);
+    };
+    if let Some(id) = numeric_peer(selector)? {
         return Ok(Some(id));
     }
-    let account = app.account(if label == "*" {
+    let account = if label == "*" {
         &app.config.default_account
     } else {
         label
-    })?;
-    Ok(Some(
-        crate::session::resolve(app, &account, v)
-            .await?
-            .id
-            .bot_api_dialog_id()
-            .context("INVALID_ARGUMENT: invalid peer")?,
-    ))
+    };
+    lookup_peer(app, account, selector).await.map(Some)
 }
 fn maximum(cfg: &Config) -> usize {
     cfg.number("TG_WEBHOOK_MAX_WATCHES", 50)
 }
-async fn create(app: &App, a: &Value, label: &str) -> Result<Output> {
+
+fn action(args: &Watch) -> Result<WatchAction> {
+    let action = args.action.unwrap_or(WatchAction::List);
+    ensure!(
+        action == WatchAction::List || args.include_disabled.is_none(),
+        "INVALID_ARGUMENT: include_disabled requires list"
+    );
+    ensure!(
+        matches!(action, WatchAction::Test | WatchAction::Delete) || args.watch_id.is_none(),
+        "INVALID_ARGUMENT: watch_id requires test or delete"
+    );
+    if action != WatchAction::Create {
+        ensure!(
+            args.name.is_none()
+                && args.webhook_url.is_none()
+                && args.chat.is_none()
+                && args.topic_id.is_none()
+                && args.sender.is_none()
+                && args.direction.is_none()
+                && args.kinds.is_none()
+                && args.contains.is_none()
+                && args.settle_sec.is_none()
+                && args.one_shot.is_none()
+                && args.ttl_sec.is_none()
+                && args.secret.is_none(),
+            "INVALID_ARGUMENT: watch selectors and delivery options require create"
+        );
+    }
+    Ok(action)
+}
+
+async fn create(app: &App, args: &Watch, label: &str) -> Result<Output> {
     let cfg = &app.config;
-    let direction = a["direction"]
-        .as_str()
-        .unwrap_or("incoming")
-        .trim()
-        .to_lowercase();
-    ensure!(
-        matches!(direction.as_str(), "incoming" | "outgoing" | "all"),
-        "INVALID_ARGUMENT: invalid direction"
-    );
-    let kinds = if a["kinds"].is_null() {
-        json!(["new"])
-    } else {
-        a["kinds"].clone()
-    };
-    ensure!(
-        kinds.as_array().is_some_and(|ks| !ks.is_empty()
-            && ks
-                .iter()
-                .all(|k| matches!(k.as_str(), Some("new" | "edit" | "delete" | "reaction")))),
-        "INVALID_ARGUMENT: invalid kinds"
-    );
-    let contains = text(a, "contains").trim();
+    let direction = args.direction.unwrap_or(Direction::Incoming);
+    let kinds = event_kinds(args.kinds.as_deref())?;
+    let contains = args.contains.as_deref().unwrap_or_default().trim();
     pattern(contains)?;
-    let topic = if a["topic_id"].is_null() {
-        None
-    } else {
-        Some(
-            a["topic_id"]
-                .as_i64()
-                .and_then(|n| i32::try_from(n).ok())
-                .filter(|n| *n > 0)
-                .context("INVALID_ARGUMENT: invalid topic")?,
-        )
-    };
-    let chat = peer(app, label, &a["chat"]).await?;
+    let topic = args.topic_id;
+    ensure!(
+        topic.is_none_or(|id| id > 0),
+        "INVALID_ARGUMENT: invalid topic"
+    );
+    ensure!(args.ttl_sec != Some(0), "INVALID_ARGUMENT: invalid ttl_sec");
+    let url = args
+        .webhook_url
+        .as_deref()
+        .filter(|url| !url.is_empty())
+        .context("INVALID_WEBHOOK_URL: invalid destination")?;
+    let chat = peer(app, label, args.chat.as_ref()).await?;
     if let Some(id) = chat {
         cfg.require(id, topic)?
     }
-    let sender = peer(app, label, &a["sender"]).await?;
-    let url = text(a, "webhook_url");
+    let sender = peer(app, label, args.sender.as_ref()).await?;
     app.charge(label, "write", chat)?;
     app.audit("watch", label, chat.unwrap_or_default(), "create")?;
     endpoint::client(cfg, url).await?;
     let now = Utc::now();
-    let expires = if a["ttl_sec"].is_null() {
-        None
-    } else {
-        Some(
-            a["ttl_sec"]
-                .as_i64()
-                .filter(|n| *n > 0)
-                .and_then(chrono::TimeDelta::try_seconds)
-                .and_then(|d| now.checked_add_signed(d))
-                .context("INVALID_ARGUMENT: invalid ttl_sec")?
-                .to_rfc3339(),
-        )
-    };
+    let expires = args
+        .ttl_sec
+        .map(|ttl| (now + chrono::TimeDelta::seconds(i64::from(ttl))).to_rfc3339());
     let id = hex::encode(rand::random::<[u8; 6]>());
-    let name: String = text(a, "name")
+    let secret = args.secret.as_deref().unwrap_or_default();
+    let name: String = args
+        .name
+        .as_deref()
+        .unwrap_or_default()
         .chars()
         .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
         .take(120)
@@ -179,17 +200,17 @@ async fn create(app: &App, a: &Value, label: &str) -> Result<Output> {
     let view = json!({
         "id":id, "name":name, "account":label,
         "chat_id":chat, "topic_id":topic, "sender_id":sender,
-        "direction":direction, "kinds":kinds, "contains":contains,
-        "settle_sec":a["settle_sec"].as_f64().unwrap_or(8.).clamp(0.,120.),
-        "one_shot":a["one_shot"].as_bool().unwrap_or(true),
+        "direction":direction.as_str(), "kinds":kinds, "contains":contains,
+        "settle_sec":args.settle_sec.unwrap_or(8.).clamp(0., MAX_SETTLE_SEC),
+        "one_shot":args.one_shot.unwrap_or(true),
         "expires_at":expires, "created_at":now.to_rfc3339(),
         "enabled":true, "fired_count":0, "last_fired_at":null,"last_error":null,
-        "webhook_url_redacted":endpoint::redact(url), "has_secret":!text(a, "secret").is_empty()
+        "webhook_url_redacted":endpoint::redact(url), "has_secret":!secret.is_empty()
     });
     let r = Rule {
         view,
         url: url.into(),
-        secret: text(a, "secret").into(),
+        secret: secret.into(),
     };
     let mut db = store::open(&cfg.data_dir)?;
     store::insert(&mut db, &r, maximum(cfg))?;
@@ -201,21 +222,23 @@ async fn create(app: &App, a: &Value, label: &str) -> Result<Output> {
         json!({"watch":r.view,"coalesce_key_template":format!("tg:{id}:{user}:{cid}")}),
     ))
 }
-pub async fn run(app: &App, args: &Value) -> Result<Output> {
+pub(crate) async fn run(app: &App, args: &Watch) -> Result<Output> {
     ensure!(app.enabled("watch"), "WEBHOOKS_DISABLED: watch disabled");
     let cfg = &app.config;
-    let account = text(args, "account").trim().to_ascii_lowercase();
-    let label = match account.as_str() {
-        "" if args["account"].is_null() => "*",
-        "*" | "all" => "*",
-        s if cfg.labels.iter().any(|label| label == s) => s,
+    let account = args
+        .account
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let label = match account.as_deref() {
+        None | Some("*" | "all") => "*",
+        Some(s) if cfg.labels.iter().any(|label| label == s) => s,
         _ => bail!("UNKNOWN_ACCOUNT: unknown label"),
     };
-    match args["action"].as_str().unwrap_or("list") {
-        "list" => {
+    match action(args)? {
+        WatchAction::List => {
             let rows = store::list(
                 &store::open(&cfg.data_dir)?,
-                args["include_disabled"] == true,
+                args.include_disabled.unwrap_or(false),
                 None,
             )?;
             let views: Vec<_> = rows
@@ -223,12 +246,25 @@ pub async fn run(app: &App, args: &Value) -> Result<Output> {
                 .map(|r| r.view)
                 .filter(|v| account_matches(v, label) && allowed(cfg, v))
                 .collect();
-            Ok(Output::new(json!({"watches":views,"allowed_hosts":endpoint::hosts(cfg),"allow_http_loopback":cfg.flag("TG_WEBHOOK_ALLOW_HTTP_LOOPBACK",true),"max_watches":maximum(cfg)})).with_meta(json!({"returned":views.len(),"account":if label=="*"{"all"}else{label}})))
+            Ok(Output::new(json!({
+                "watches":views,
+                "allowed_hosts":endpoint::hosts(cfg),
+                "allow_http_loopback":cfg.flag("TG_WEBHOOK_ALLOW_HTTP_LOOPBACK",true),
+                "max_watches":maximum(cfg)
+            }))
+            .with_meta(json!({
+                "returned":views.len(),
+                "account":if label=="*"{"all"}else{label}
+            })))
         }
-        "create" => create(app, args, label).await,
-        act @ ("test" | "delete") => {
-            let id = text(args, "watch_id").trim();
-            ensure!(!id.is_empty(), "INVALID_ARGUMENT: missing watch_id");
+        WatchAction::Create => create(app, args, label).await,
+        action @ (WatchAction::Test | WatchAction::Delete) => {
+            let id = args
+                .watch_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .context("INVALID_ARGUMENT: missing watch_id")?;
             let r = store::list(&store::open(&cfg.data_dir)?, true, Some(id))?
                 .pop()
                 .filter(|r| label == "*" || r.view["account"] == label)
@@ -237,88 +273,18 @@ pub async fn run(app: &App, args: &Value) -> Result<Output> {
             let account = text(&r.view, "account");
             let chat = r.view["chat_id"].as_i64();
             app.charge(account, "write", chat)?;
-            if act == "test" {
+            if action == WatchAction::Test {
                 return delivery::send(app, &r, &[]).await.map(Output::new);
             }
             app.audit("watch", account, chat.unwrap_or_default(), "delete")?;
-            let deleted = store::open(&cfg.data_dir)
-                .and_then(|db| Ok(db.execute("DELETE FROM watches WHERE id=?", [id])?));
-            ensure!(deleted? == 1, "WATCH_NOT_FOUND: unknown watch");
+            let deleted =
+                store::open(&cfg.data_dir)?.execute("DELETE FROM watches WHERE id=?", [id])?;
+            ensure!(deleted == 1, "WATCH_NOT_FOUND: unknown watch");
             Ok(Output::new(json!({"deleted":true,"watch_id":id})))
         }
-        _ => bail!("INVALID_ARGUMENT: unsupported watch action"),
     }
 }
 pub use delivery::dispatch;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn selectors() {
-        let rule = json!({"account":"*","chat_id":3,"topic_id":5,"sender_id":8,"direction":"incoming","kinds":["edit"],"contains":"/hello [0-9]+/"});
-        let mut event = json!({"account":"a","kind":"edit","chat_id":3,"topic_id":5,"sender_id":8,"out":false,"text":"Hello 42"});
-        let compiled = pattern(text(&rule, "contains")).unwrap();
-        assert!(matches(&rule, &event, Some(&compiled)));
-        for key in [
-            "topic_id",
-            "sender_id",
-            "kind",
-            "text",
-            "chat_id",
-            "out",
-            "account",
-        ] {
-            let mut other = event.clone();
-            other[key] = Value::Null;
-            assert!(!matches(&rule, &other, Some(&compiled)));
-        }
-        event["out"] = json!(true);
-        assert!(!matches(&rule, &event, Some(&compiled)));
-        assert!(pattern(r"/^(\p{L})+$/").unwrap().is_match("привет"));
-        assert!(pattern("/(a+)+/").unwrap().is_match("aaa"));
-        assert!(pattern("/a{1000000000}/").is_err());
-        assert!(pattern("//").is_err());
-    }
-    #[tokio::test]
-    async fn lifecycle() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let cfg = Config::from_values(
-            [("TELEGRAM_EXPOSED_TOOLS".into(), "watch".into())].into(),
-            &dir.path().join(".env"),
-        )?;
-        let app = App::start(cfg, true).await?;
-        for bad in [json!(" "), json!(0), json!(i64::MAX)] {
-            assert!(peer(&app, "*", &bad).await.is_err());
-        }
-        let err = peer(&app, "*", &json!("+123")).await.unwrap_err();
-        assert!(err.to_string().starts_with("ACCOUNT_OFFLINE"));
-        assert_eq!(peer(&app, "*", &json!("-123")).await?, Some(-123));
-        assert!(
-            run(
-                &app,
-                &json!({"action":"create","account":" ","webhook_url":"http://127.0.0.1:8080/"})
-            )
-            .await
-            .is_err()
-        );
-        let input = json!({"action":"create","chat":42,"webhook_url":"http://127.0.0.1:8080/private","secret":"sensitive"});
-        let view = run(&app, &input).await?.data;
-        let id = text(&view["watch"], "id");
-        assert!(!id.is_empty());
-        assert!(!view.to_string().contains("private"));
-        assert!(!view.to_string().contains("sensitive"));
-        assert!(watched(&app, "default")?.contains(&42));
-        let list = run(&app, &json!({"account":"default"})).await?;
-        assert_eq!(list.data["watches"][0], view["watch"]);
-        let db = store::open(&app.config.data_dir)?;
-        store::fired(&db, id, Some("HTTP 500"))?;
-        assert_eq!(store::list(&db, false, None)?.len(), 1);
-        store::fired(&db, id, None)?;
-        assert!(store::list(&db, false, None)?.is_empty());
-        assert_eq!(store::list(&db, true, None)?[0].view["fired_count"], 1);
-        run(&app, &json!({"action":"delete","watch_id":id})).await?;
-        assert!(store::list(&db, true, None)?.is_empty());
-        Ok(())
-    }
-}
+mod tests;

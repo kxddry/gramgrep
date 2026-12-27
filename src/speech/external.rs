@@ -195,16 +195,20 @@ async fn extract(bytes: &[u8]) -> Result<(Vec<u8>, f64)> {
     Ok((fs::read(output).await?, offset))
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) enum Mode {
+    Explicit { timed: bool },
+    Background,
+}
+
 pub(super) async fn recognize(
     app: &App,
     a: &Account,
     r: Recording,
     bytes: &[u8],
     mime: &str,
-    timed: bool,
-    automatic: bool,
+    mode: Mode,
 ) -> Result<Option<Value>> {
+    let timed = matches!(mode, Mode::Explicit { timed: true });
     let cfg = &app.config;
     let key = cfg
         .get("TELEGRAM_TRANSCRIBE_OPENAI_API_KEY")
@@ -265,26 +269,21 @@ pub(super) async fn recognize(
         .bearer_auth(key)
         .multipart(form)
         .timeout(Duration::from_secs(120));
-    if automatic {
-        ensure!(
-            background::allowed(app, &a.label, r, false),
-            "ACCESS_DENIED"
-        );
-        r.verify(app, a, true).await?;
-        if r.cached(app, a)?.is_some() {
-            return Ok(None);
-        }
-    }
-    app.audit(
-        "media",
-        &a.label,
-        r.chat,
-        if automatic {
+    let action = match mode {
+        Mode::Explicit { .. } => "transcribe",
+        Mode::Background => {
+            ensure!(
+                background::allowed(app, &a.label, r, false),
+                "ACCESS_DENIED"
+            );
+            r.verify(app, a, true).await?;
+            if r.cached(app, a)?.is_some() {
+                return Ok(None);
+            }
             "auto_transcribe"
-        } else {
-            "transcribe"
-        },
-    )?;
+        }
+    };
+    app.audit("media", &a.label, r.chat, action)?;
     let http_error =
         |_: reqwest::Error| anyhow::anyhow!("TRANSCRIBE_HTTP_ERROR: speech endpoint unavailable");
     let mut resp = req.send().await.map_err(http_error)?;

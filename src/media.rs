@@ -1,11 +1,14 @@
-use crate::{Account, App, Output, session};
+use crate::catalog::{Media, MediaAction, MediaTarget, Peer};
+use crate::preview::INPUT_LIMIT;
+use crate::{Account, App, Output, session, speech};
 use anyhow::{Context, Result, bail, ensure};
 use grammers_client::{
-    media::{Document, Downloadable, Media},
+    media::{Document, Downloadable, Media as Attachment},
     session::types::PeerId,
     tl,
 };
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 
 mod cache;
 pub(crate) use cache::VideoCache;
@@ -17,139 +20,130 @@ const NO_MEDIA: &str = "NO_MEDIA: no downloadable media";
 const TOO_BIG: &str = "MEDIA_TOO_LARGE: preview input exceeds byte limit";
 const TEMPORARY: &str = "TEMPORARY_MEDIA: disappearing media only supports local previews";
 
-fn positive(v: &Value) -> Result<i32> {
-    v.as_i64()
-        .and_then(|i| i32::try_from(i).ok())
-        .filter(|i| *i > 0)
-        .context(INVALID)
+const SHEET_LIMIT: usize = 16;
+
+impl Media {
+    pub(crate) fn focused(&self) -> bool {
+        self.at_sec.is_some()
+            || self.start_sec.is_some()
+            || self.end_sec.is_some()
+            || self.frames.is_some()
+    }
+
+    fn selector_count(&self) -> usize {
+        [
+            self.msg_id.is_some(),
+            self.story_id.is_some(),
+            self.profile_photo_index.is_some(),
+            self.msg_ids.is_some(),
+            self.story_ids.is_some(),
+            self.targets.is_some(),
+        ]
+        .into_iter()
+        .filter(|selected| *selected)
+        .count()
+    }
 }
-fn focused(a: &Value) -> bool {
-    ["at_sec", "start_sec", "end_sec", "frames"]
-        .iter()
-        .any(|k| !a[k].is_null())
-}
-fn validate(a: &Value, act: &str) -> Result<()> {
-    ensure!(
-        matches!(
-            act,
-            "info" | "view" | "sheet" | "inspect" | "download" | "transcribe"
-        ),
-        "{INVALID}"
-    );
-    let single = !a["msg_id"].is_null() || !a["story_id"].is_null();
-    if focused(a) {
-        ensure!(act == "inspect" && single, "{INVALID}");
+
+fn validate(a: &Media) -> Result<MediaAction> {
+    let act = a.action.unwrap_or(MediaAction::Info);
+    let single = a.msg_id.is_some() || a.story_id.is_some();
+    if a.focused() {
+        ensure!(act == MediaAction::Inspect && single, INVALID);
         crate::preview::validate_video(a)?;
     }
-    if a["timestamps"] == true {
+    if a.timestamps.unwrap_or(false) {
         ensure!(
-            single && !focused(a) && matches!(act, "inspect" | "transcribe"),
-            "{INVALID}"
+            single && !a.focused() && matches!(act, MediaAction::Inspect | MediaAction::Transcribe),
+            INVALID
         )
     }
-    if a["force"] == true {
-        ensure!(matches!(act, "inspect" | "transcribe"), "{INVALID}")
+    if a.force.unwrap_or(false) {
+        ensure!(
+            matches!(act, MediaAction::Inspect | MediaAction::Transcribe),
+            INVALID
+        )
     }
-    if !a["topic_id"].is_null() {
-        positive(&a["topic_id"])?;
-    }
-    ensure!(a["subdir"].is_null() || act == "download", "{INVALID}");
-    Ok(())
+    ensure!(a.topic_id.is_none_or(|id| id > 0), INVALID);
+    ensure!(a.subdir.is_none() || act == MediaAction::Download, INVALID);
+    Ok(act)
 }
-fn targets(a: &Value, act: &str) -> Result<(Vec<Value>, bool)> {
-    let keys = [
-        "msg_id",
-        "story_id",
-        "profile_photo_index",
-        "msg_ids",
-        "story_ids",
-        "targets",
-    ];
-    let mut selected = keys.iter().filter(|k| !a[**k].is_null());
-    let key = *selected.next().context(INVALID)?;
-    ensure!(selected.next().is_none(), "{INVALID}");
-    let batch = key.ends_with('s');
-    let mut items = if batch {
+
+fn targets(a: &Media, act: MediaAction) -> Result<(Vec<MediaTarget>, bool)> {
+    ensure!(a.selector_count() == 1, INVALID);
+    let check_len = |len| -> Result<()> {
         let limit = match act {
-            "info" => 30,
-            "transcribe" => 10,
-            "sheet" => 16,
+            MediaAction::Info => 30,
+            MediaAction::Transcribe => 10,
+            MediaAction::Sheet => SHEET_LIMIT,
             _ => bail!("{INVALID}"),
         };
-        let list = a[key].as_array().context(INVALID)?;
-        ensure!((1..=limit).contains(&list.len()), "{INVALID}");
-        list.iter()
-            .map(|id| match key {
-                "targets" => id.clone(),
-                "msg_ids" => json!({"msg_id":id}),
-                _ => json!({"story_id":id}),
+        ensure!((1..=limit).contains(&len), INVALID);
+        Ok(())
+    };
+    let mut items = if let Some(targets) = &a.targets {
+        check_len(targets.len())?;
+        targets.clone()
+    } else if let Some(ids) = &a.msg_ids {
+        check_len(ids.len())?;
+        ids.iter()
+            .map(|&id| MediaTarget {
+                msg_id: Some(id),
+                ..Default::default()
+            })
+            .collect()
+    } else if let Some(ids) = &a.story_ids {
+        check_len(ids.len())?;
+        ids.iter()
+            .map(|&id| MediaTarget {
+                story_id: Some(id),
+                ..Default::default()
             })
             .collect()
     } else {
-        vec![json!({(key):a[key]})]
+        vec![MediaTarget {
+            msg_id: a.msg_id,
+            story_id: a.story_id,
+            profile_photo_index: a.profile_photo_index,
+            ..Default::default()
+        }]
     };
     for item in &mut items {
-        ensure!(
-            item.as_object().context(INVALID)?.keys().all(|k| matches!(
-                k.as_str(),
-                "chat" | "account" | "topic_id" | "msg_id" | "story_id" | "profile_photo_index"
-            )),
-            "{INVALID}"
-        );
-        if item["chat"].is_null() {
-            item["chat"] = a["chat"].clone()
+        if item.chat.is_none() {
+            item.chat.clone_from(&a.chat);
         }
+        ensure!(item.chat.is_some(), INVALID);
         ensure!(
-            item["chat"].is_i64() || item["chat"].is_string(),
-            "{INVALID}"
+            !matches!(item.account.as_deref(), Some("all" | "*" | "")),
+            INVALID
         );
-        ensure!(
-            item["account"].is_null()
-                || item["account"]
-                    .as_str()
-                    .is_some_and(|s| !matches!(s, "all" | "*" | "")),
-            "{INVALID}"
-        );
-        ensure!(
-            keys[..3].iter().filter(|k| !item[**k].is_null()).count() == 1,
-            "{INVALID}"
-        );
-        for k in ["msg_id", "story_id"] {
-            if !item[k].is_null() {
-                positive(&item[k])?;
+        if let Some(topic) = a.topic_id {
+            ensure!(item.topic_id.is_none_or(|id| id == topic), INVALID);
+            item.topic_id = Some(topic);
+        }
+        match (item.msg_id, item.story_id, item.profile_photo_index) {
+            (Some(id), None, None) => {
+                ensure!(id > 0 && item.topic_id.is_none_or(|t| t > 0), INVALID)
             }
-        }
-        if !item["profile_photo_index"].is_null() {
-            item["profile_photo_index"]
-                .as_u64()
-                .and_then(|i| i32::try_from(i).ok())
-                .context(INVALID)?;
-        }
-        if !a["topic_id"].is_null() {
-            ensure!(
-                item["topic_id"].is_null() || item["topic_id"] == a["topic_id"],
-                "{INVALID}"
-            );
-            item["topic_id"] = a["topic_id"].clone();
-        }
-        if !item["topic_id"].is_null() {
-            positive(&item["topic_id"])?;
-            ensure!(!item["msg_id"].is_null(), "{INVALID}")
+            (None, Some(id), None) => ensure!(id > 0 && item.topic_id.is_none(), INVALID),
+            (None, None, Some(index)) => ensure!(index >= 0 && item.topic_id.is_none(), INVALID),
+            _ => bail!("{INVALID}"),
         }
     }
+    let batch = a.targets.is_some() || a.msg_ids.is_some() || a.story_ids.is_some();
     Ok((items, batch))
 }
 
 struct Source {
     chat: i64,
     id: i32,
-    media: Media,
+    media: Attachment,
     info: Value,
 }
-fn document(m: &Media) -> Option<&Document> {
+fn document(m: &Attachment) -> Option<&Document> {
     match m {
-        Media::Document(d) => Some(d),
-        Media::Sticker(s) => Some(&s.document),
+        Attachment::Document(d) => Some(d),
+        Attachment::Sticker(s) => Some(&s.document),
         _ => None,
     }
 }
@@ -158,7 +152,7 @@ impl Source {
         !self.info["ttl_period"].is_null() || !self.info["ttl_seconds"].is_null()
     }
 
-    fn new(chat: i64, id: i32, media: Media, caption: &str, mut info: Value) -> Result<Self> {
+    fn new(chat: i64, id: i32, media: Attachment, caption: &str, mut info: Value) -> Result<Self> {
         let (target, index) = match id.cmp(&0) {
             std::cmp::Ordering::Less => ("story", json!(-id)),
             std::cmp::Ordering::Greater => ("message", json!(id)),
@@ -187,7 +181,7 @@ impl Source {
             } else {
                 &mime
             };
-            let mut kind = if matches!(media, Media::Sticker(_)) {
+            let mut kind = if matches!(media, Attachment::Sticker(_)) {
                 "sticker"
             } else if d.is_animated() {
                 "animation"
@@ -231,7 +225,7 @@ impl Source {
                 info["width"] = json!(w);
                 info["height"] = json!(h)
             }
-        } else if let Media::Photo(p) = &media {
+        } else if let Attachment::Photo(p) = &media {
             ensure!(
                 matches!(p.raw.photo, Some(tl::enums::Photo::Photo(_))),
                 "{NO_MEDIA}"
@@ -245,11 +239,11 @@ impl Source {
             }
         } else {
             info["type"] = json!(match &media {
-                Media::Poll(_) => "poll",
-                Media::Contact(_) => "contact",
-                Media::WebPage(_) => "webpage",
-                Media::Dice(_) => "dice",
-                Media::Venue(_) => "venue",
+                Attachment::Poll(_) => "poll",
+                Attachment::Contact(_) => "contact",
+                Attachment::WebPage(_) => "webpage",
+                Attachment::Dice(_) => "dice",
+                Attachment::Venue(_) => "venue",
                 _ => "geo",
             });
         }
@@ -292,7 +286,7 @@ async fn bytes(account: &Account, media: &impl Downloadable, cap: usize) -> Resu
 }
 
 #[cfg(any(unix, windows))]
-async fn download(app: &App, account: &Account, s: &Source, a: &Value) -> Result<Output> {
+async fn download(app: &App, account: &Account, s: &Source, a: &Media) -> Result<Output> {
     use tokio::io::AsyncWriteExt;
     ensure!(s.media.to_raw_input_location().is_some(), "{NO_MEDIA}");
     let expected = s
@@ -325,8 +319,7 @@ async fn download(app: &App, account: &Account, s: &Source, a: &Value) -> Result
         name
     );
     app.audit("media", &account.label, s.chat, "download")?;
-    let stage =
-        crate::transfer::Stage::new(&app.config, a["subdir"].as_str().unwrap_or(""), &name)?;
+    let stage = crate::transfer::Stage::new(&app.config, a.subdir.as_deref().unwrap_or(""), &name)?;
     let mut file = tokio::fs::File::from_std(stage.file.try_clone()?);
     let mut it = account.client.iter_download(&s.media);
     let mut size = 0usize;
@@ -349,11 +342,17 @@ fn merge(to: &mut Value, from: Value) {
         to.as_object_mut().unwrap().extend(fields);
     }
 }
-async fn process(app: &App, account: &Account, s: Source, a: &Value, act: &str) -> Result<Output> {
-    if act == "info" {
+async fn process(
+    app: &App,
+    account: &Account,
+    s: Source,
+    a: &Media,
+    act: MediaAction,
+) -> Result<Output> {
+    if act == MediaAction::Info {
         return Ok(Output::new(s.info));
     }
-    if act == "download" {
+    if act == MediaAction::Download {
         ensure!(!s.temporary(), TEMPORARY);
         #[cfg(any(unix, windows))]
         return download(app, account, &s, a).await;
@@ -366,13 +365,14 @@ async fn process(app: &App, account: &Account, s: Source, a: &Value, act: &str) 
         || mime == "image/gif"
         || matches!(kind, "video" | "video_note" | "animation");
     let speech = video || matches!(kind, "audio" | "voice");
-    ensure!(!focused(a) || video, "{INVALID}");
+    let timestamps = a.timestamps.unwrap_or(false);
+    ensure!(!a.focused() || video, INVALID);
     ensure!(
-        speech || !(act == "transcribe" || a["timestamps"] == true),
+        speech || !(act == MediaAction::Transcribe || timestamps),
         "{INVALID}"
     );
     let mut out = Output::new(s.info.clone());
-    if act == "view" || (!speech && mime.starts_with("image/")) {
+    if act == MediaAction::View || (!speech && mime.starts_with("image/")) {
         ensure!(
             mime.starts_with("image/"),
             "NOT_IMAGE: use inspect for video"
@@ -388,20 +388,12 @@ async fn process(app: &App, account: &Account, s: Source, a: &Value, act: &str) 
     }
     let source = document(&s.media).context(NO_MEDIA)?.id();
     ensure!(source != 0, NO_MEDIA);
-    let grid = act == "inspect" && video;
+    let grid = act == MediaAction::Inspect && video;
     let temporary = s.temporary();
-    ensure!(
-        !temporary || !speech || (grid && a["timestamps"] != true),
-        TEMPORARY
-    );
-    let cached = if speech && !temporary && a["force"] != true {
-        app.mirror
-            .transcript(&account.label, s.chat, s.id, source)?
-            .filter(|t| {
-                t["text"].as_str().is_some_and(|s| !s.trim().is_empty())
-                    && (a["timestamps"] != true
-                        || t["segments"].as_array().is_some_and(|x| !x.is_empty()))
-            })
+    ensure!(!temporary || !speech || (grid && !timestamps), TEMPORARY);
+    let recording = speech::Recording::document(s.chat, s.id, source);
+    let cached = if speech && !temporary {
+        recording.cached_media(app, account, a)?
     } else {
         None
     };
@@ -415,7 +407,7 @@ async fn process(app: &App, account: &Account, s: Source, a: &Value, act: &str) 
     }
     let buf = if grid {
         let need_audio = !temporary
-            && !focused(a)
+            && !a.focused()
             && cached.is_none()
             && app
                 .config
@@ -424,7 +416,7 @@ async fn process(app: &App, account: &Account, s: Source, a: &Value, act: &str) 
         let (preview, buf, hit) = match cache::video(app, account, &s, a, source, need_audio).await
         {
             Ok(value) => value,
-            Err(error) if !focused(a) && a["timestamps"] != true => {
+            Err(error) if !a.focused() && !timestamps => {
                 let detail = crate::failure(&error)["error"].clone();
                 if !matches!(
                     detail["code"].as_str(),
@@ -458,7 +450,7 @@ async fn process(app: &App, account: &Account, s: Source, a: &Value, act: &str) 
         out.meta = preview.meta;
         buf
     } else if cached.is_none() {
-        bytes(account, &s.media, 25 * MIB).await?
+        bytes(account, &s.media, INPUT_LIMIT).await?
     } else {
         vec![]
     };
@@ -478,21 +470,24 @@ async fn process(app: &App, account: &Account, s: Source, a: &Value, act: &str) 
         out.data["transcribe_skipped"] = json!("temporary_media");
     } else if grid && out.data["has_audio"] == false {
         out.data["transcribe_skipped"] = json!("no_audio");
-    } else if focused(a) {
+    } else if a.focused() {
         out.data["transcribe_skipped"] = json!("visual_only");
         if let Some(t) = cached
             && let Some(segments) = t["segments"].as_array()
         {
-            let at = a["at_sec"].as_f64();
-            let start = at.or_else(|| a["start_sec"].as_f64()).unwrap_or_default();
-            let end = a["end_sec"].as_f64().unwrap_or(f64::INFINITY);
+            let start = a.at_sec.or(a.start_sec).unwrap_or_default();
+            let end = a.end_sec.unwrap_or(f64::INFINITY);
             let selected: Vec<_> = segments
                 .iter()
                 .filter(|v| {
                     v["end"].as_f64().is_some_and(|e| e > start)
-                        && v["start"]
-                            .as_f64()
-                            .is_some_and(|b| if at.is_some() { b <= start } else { b < end })
+                        && v["start"].as_f64().is_some_and(|b| {
+                            if a.at_sec.is_some() {
+                                b <= start
+                            } else {
+                                b < end
+                            }
+                        })
                 })
                 .collect();
             if !selected.is_empty() {
@@ -501,27 +496,9 @@ async fn process(app: &App, account: &Account, s: Source, a: &Value, act: &str) 
             }
         }
     } else if let Some(t) = cached {
-        out.data["cached"] = json!(true);
-        let telegram = a["timestamps"] != true
-            && app.config.get("TELEGRAM_TRANSCRIBE_PRIORITY") == Some("telegram")
-            && t["telegram_text"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty());
-        out.data["transcript"] = if telegram {
-            t["telegram_text"].clone()
-        } else {
-            t["text"].clone()
-        };
-        out.data["model"] = if telegram {
-            json!("telegram")
-        } else {
-            t["model"].clone()
-        };
-        if a["timestamps"] == true {
-            out.data["segments"] = t["segments"].clone();
-        }
+        merge(&mut out.data, t);
     } else {
-        match crate::speech::transcribe(app, account, s.chat, s.id, source, &buf, &mime, a).await {
+        match speech::transcribe(app, account, recording, &buf, &mime, a).await {
             Ok(t) => merge(&mut out.data, t),
             Err(e) if grid => out.data["transcribe_error"] = crate::failure(&e)["error"].clone(),
             Err(e) => return Err(e),
@@ -541,320 +518,228 @@ fn group_failure(error: anyhow::Error, count: usize) -> Vec<Result<Source>> {
         .collect()
 }
 
-pub async fn run(app: &App, account: &Account, a: &Value) -> Result<Output> {
-    let act = a["action"].as_str().unwrap_or("info");
-    validate(a, act)?;
-    ensure!(
-        act != "download" || app.config.allow_download,
-        "DOWNLOAD_DISABLED: explicit media grant required"
-    );
-    let feed = matches!(a["chat"].as_str(), Some("feed" | "stories_feed"));
-    let dates = !a["from_date"].is_null() || !a["to_date"].is_null();
-    let mut cursor = None;
-    let mut work = Vec::new();
-    let mut batch = act == "sheet";
-    let source = if feed || dates {
-        ensure!(
-            [
-                "msg_id",
-                "story_id",
-                "profile_photo_index",
-                "msg_ids",
-                "story_ids",
-                "targets"
-            ]
-            .iter()
-            .all(|k| a[k].is_null()),
-            "{INVALID}"
-        );
-        let limit = a["limit"].as_u64().unwrap_or(16);
-        ensure!(
-            (1..=if act == "info" { 50 } else { 16 }).contains(&limit),
-            "{INVALID}"
-        );
-        let sources = if feed {
-            ensure!(
-                !dates && a["topic_id"].is_null() && matches!(act, "sheet" | "info"),
-                "{INVALID}"
-            );
-            let (items, next) = sources::feed(app, account, limit as usize, &a["cursor"]).await?;
-            cursor = next;
-            items
-        } else {
-            ensure!(act == "sheet" && !a["chat"].is_null(), "{INVALID}");
-            let (items, next) = sources::photos(app, account, a, limit as usize).await?;
-            cursor = next;
-            items
-        };
-        batch = true;
-        for s in sources {
-            work.push((s.info.clone(), Some(Ok(s))))
-        }
-        if feed { "stories_feed" } else { "chat_photos" }
-    } else {
-        ensure!(
-            a["cursor"].is_null()
-                && (a["limit"].is_null()
-                    || (act == "sheet" && !a["profile_photo_index"].is_null())),
-            "{INVALID}"
-        );
-        let (items, multiple) = targets(a, act)?;
-        batch |= multiple;
-        if act == "sheet" && !a["profile_photo_index"].is_null() {
-            let limit = a["limit"].as_u64().unwrap_or(16);
-            ensure!((1..=16).contains(&limit), "{INVALID}");
-            let peer = session::resolve(app, account, &a["chat"]).await?;
-            app.config
-                .require(peer.id.bot_api_dialog_id().context(INVALID)?, None)?;
-            for s in sources::profiles(app, account, peer, a, limit as usize).await? {
-                work.push((s.info.clone(), Some(Ok(s))));
+// A grouped read keeps its original account, even if a session is replaced
+// before the remaining items are processed.
+struct Job {
+    target: MediaTarget,
+    ready: Option<(Account, Result<Source>)>,
+}
+
+async fn fetch(
+    app: &App,
+    account: &Account,
+    default: &str,
+    t: &MediaTarget,
+    pending: &mut VecDeque<Job>,
+) -> Result<Source> {
+    let mut group = vec![t];
+    let mut slots = Vec::new();
+    if t.profile_photo_index.is_none() {
+        for Job {
+            target: other,
+            ready,
+        } in pending
+        {
+            if ready.is_none()
+                && other.account.as_deref().unwrap_or(default) == account.label
+                && other.chat == t.chat
+                && other.profile_photo_index.is_none()
+                && other.msg_id.is_some() == t.msg_id.is_some()
+            {
+                group.push(other);
+                slots.push(ready);
             }
-            "profile_photos"
-        } else {
-            for t in items {
-                work.push((t, None))
-            }
-            "targets"
         }
+    }
+    if slots.is_empty() {
+        return sources::fetch(app, account, t).await;
+    }
+    let results = match sources::group(app, account, &group).await {
+        Ok(results) => results,
+        Err(e) => group_failure(e, group.len()),
     };
-    let mut items = Vec::new();
-    let mut errors = Vec::new();
-    let mut tiles = Vec::new();
-    let mut charged = std::collections::HashSet::from([account.label.clone()]);
-    let total = work.len();
-    let mut remaining = 0;
-    for i in 0..total {
-        let (mut t, ready) = std::mem::take(&mut work[i]);
-        let label = t["account"].as_str().unwrap_or(&account.label).to_owned();
-        t["account"] = json!(label);
-        let selected = if label == account.label {
-            Ok(account.clone())
-        } else {
-            app.account(&label)
-        };
-        let result = match selected {
-            Err(error) => Err(error),
-            Ok(ref selected) => async {
-                if !charged.contains(&label) {
-                    app.charge(&label, "media", None)?;
-                    charged.insert(label.clone());
-                }
-                let s = match ready {
-                    Some(s) => s?,
-                    None => {
-                        let mut group = vec![t.clone()];
-                        let mut indices = vec![];
-                        if t["profile_photo_index"].is_null() {
-                            for (j, (other, _)) in work.iter().enumerate().skip(i + 1) {
-                                if other["account"].as_str().unwrap_or(&account.label) == label
-                                    && other["chat"] == t["chat"]
-                                    && other["profile_photo_index"].is_null()
-                                    && other["msg_id"].is_null() == t["msg_id"].is_null()
-                                {
-                                    group.push(other.clone());
-                                    indices.push(j);
-                                }
-                            }
-                        }
-                        if group.len() == 1 {
-                            sources::fetch(app, selected, &t).await?
-                        } else {
-                            let results = match sources::group(app, selected, &group).await {
-                                Ok(results) => results,
-                                Err(e) => group_failure(e, group.len()),
-                            };
-                            let mut results = results.into_iter();
-                            let first = results.next().context(NO_MEDIA)?;
-                            for (j, value) in indices.into_iter().zip(results) {
-                                work[j].1 = Some(value)
-                            }
-                            first?
-                        }
-                    }
-                };
-                if act == "sheet" {
-                    tiles.push(images::tile(app, selected, &s).await?);
-                    let mut out = Output::new(s.info);
-                    out.data["tile"] = json!(tiles.len());
-                    return Ok(out);
-                }
-                process(app, selected, s, a, act).await
-            }
-            .await
-            .inspect_err(|error| app.rpc_error(selected, error)),
-        };
-        if !batch {
-            return result;
+    let mut results = results.into_iter();
+    let first = results.next().context(NO_MEDIA)?;
+    for (slot, result) in slots.into_iter().zip(results) {
+        *slot = Some((account.clone(), result));
+    }
+    first
+}
+
+#[derive(Default)]
+struct Batch {
+    items: Vec<Value>,
+    errors: Vec<Value>,
+    tiles: Vec<image::RgbImage>,
+    limited: bool,
+}
+
+impl Batch {
+    async fn process(
+        &mut self,
+        app: &App,
+        account: &Account,
+        s: Source,
+        a: &Media,
+        act: MediaAction,
+    ) -> Result<Output> {
+        if act != MediaAction::Sheet {
+            return process(app, account, s, a, act).await;
         }
+        self.tiles.push(images::tile(app, account, &s).await?);
+        let mut out = Output::new(s.info);
+        out.data["tile"] = json!(self.tiles.len());
+        Ok(out)
+    }
+
+    fn push(
+        &mut self,
+        label: &str,
+        result: Result<Output>,
+        describe: impl FnOnce() -> Value,
+    ) -> bool {
+        let index = self.items.len() + self.errors.len();
         match result {
             Ok(mut out) => {
                 out.data["account"] = json!(label);
-                out.data["index"] = json!(i);
-                items.push(out.data);
+                out.data["index"] = json!(index);
+                self.items.push(out.data);
+                true
             }
             Err(err) => {
-                t["index"] = json!(i);
-                t["error"] = crate::failure(&err)["error"].clone();
-                let limited = matches!(err.downcast_ref::<grammers_client::InvocationError>(),
-                    Some(grammers_client::InvocationError::Rpc(rpc)) if rpc.code == 420)
-                    || t["error"]["retry_after_sec"].is_number()
-                    || matches!(
-                        t["error"]["code"].as_str(),
-                        Some("FLOOD_WAIT" | "RATE_LIMITED")
-                    );
-                errors.push(t);
-                if limited {
-                    remaining = total - i - 1;
-                    break;
-                }
+                let mut detail = describe();
+                detail["account"] = json!(label);
+                detail["index"] = json!(index);
+                detail["error"] = crate::failure(&err)["error"].take();
+                self.limited = crate::rate::is_flood_wait(&err) || err.is::<crate::rate::Limited>();
+                self.errors.push(detail);
+                !self.limited
             }
         }
     }
-    let mut out=Output::new(json!({"action":act,"source":source,"count":items.len(),"items":items,"errors":errors,"rate_limited_remaining":remaining}))
-        .with_meta(json!({"returned":items.len(),"scanned":total-remaining,"truncated":cursor.is_some()||remaining>0}));
-    if let Some(next) = cursor {
-        out.meta["next_cursor"] = json!(next)
+
+    async fn finish(
+        self,
+        app: &App,
+        label: &str,
+        act: MediaAction,
+        total: usize,
+        page: Option<sources::Page<'_>>,
+    ) -> Result<Output> {
+        let scanned = self.items.len() + self.errors.len();
+        let source = page.as_ref().map_or("targets", |page| page.name);
+        let retry_page = self.limited && page.is_some();
+        let cursor = page.and_then(|page| {
+            if retry_page {
+                page.current.map(str::to_owned)
+            } else {
+                page.next
+                    .map(|next| app.save_media_position(next.scope, next.offset))
+            }
+        });
+        let mut out = Output::new(json!({
+            "action":act, "source":source, "count":self.items.len(), "items":self.items,
+            "errors":self.errors, "rate_limited_remaining":total-scanned,
+        }))
+        .with_meta(json!({
+            "account":label, "returned":self.items.len(), "scanned":scanned,
+            "truncated":cursor.is_some() || scanned < total || retry_page,
+        }));
+        if retry_page {
+            out.meta["retry_page"] = json!(true);
+        }
+        if let Some(next) = cursor {
+            out.meta["next_cursor"] = json!(next)
+        }
+        if !self.tiles.is_empty() {
+            images::sheet(app, &mut out, self.tiles).await?
+        }
+        Ok(out)
     }
-    if !tiles.is_empty() {
-        images::sheet(app, &mut out, tiles).await?
+}
+
+pub(crate) async fn run(app: &App, default: &str, a: &Media) -> Result<Output> {
+    let act = validate(a)?;
+    ensure!(
+        act != MediaAction::Download || app.config.allow_download,
+        "DOWNLOAD_DISABLED: explicit media grant required"
+    );
+    let mut batch = Batch::default();
+    if let Some(listing) = sources::Listing::select(a, act)? {
+        let account = app.account(default)?;
+        let (items, page) = listing
+            .load(app, &account, a)
+            .await
+            .inspect_err(|error| app.rpc_error(&account, error))?;
+        let total = items.len();
+        for s in items {
+            let info = s.info.clone();
+            let result = batch
+                .process(app, &account, s, a, act)
+                .await
+                .inspect_err(|error| app.rpc_error(&account, error));
+            if !batch.push(default, result, || info) {
+                break;
+            }
+        }
+        return batch.finish(app, default, act, total, Some(page)).await;
     }
-    Ok(out)
+
+    ensure!(a.cursor.is_none() && a.limit.is_none(), INVALID);
+    let (items, multiple) = targets(a, act)?;
+    let total = items.len();
+    let mut labels = items
+        .iter()
+        .map(|t| t.account.as_deref().unwrap_or(default));
+    let first = labels.next().context(INVALID)?;
+    let result_label = if labels.all(|label| label == first) {
+        first
+    } else {
+        "multi"
+    }
+    .to_owned();
+    let mut pending = items
+        .into_iter()
+        .map(|target| Job {
+            target,
+            ready: None,
+        })
+        .collect::<VecDeque<_>>();
+    while let Some(Job { target, ready }) = pending.pop_front() {
+        let label = target.account.as_deref().unwrap_or(default);
+        let result = async {
+            let (account, source) = match ready {
+                Some(loaded) => loaded,
+                None => {
+                    let account = app.account(label)?;
+                    let result = fetch(app, &account, default, &target, &mut pending).await;
+                    (account, result)
+                }
+            };
+            match source {
+                Ok(s) => batch.process(app, &account, s, a, act).await,
+                Err(error) => Err(error),
+            }
+            .inspect_err(|error| app.rpc_error(&account, error))
+        }
+        .await;
+        if !multiple && act != MediaAction::Sheet {
+            let mut out = result?;
+            out.meta["account"] = json!(label);
+            return Ok(out);
+        }
+        if !batch.push(label, result, || {
+            let mut detail = json!(target);
+            if let Some(fields) = detail.as_object_mut() {
+                fields.retain(|_, v| !v.is_null());
+            }
+            detail
+        }) {
+            break;
+        }
+    }
+    batch.finish(app, &result_label, act, total, None).await
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn recording(ttl_seconds: Option<i32>, info: Value) -> Result<Source> {
-        use tl::types as t;
-        let doc = t::Document {
-            id: 55,
-            access_hash: 9,
-            file_reference: vec![],
-            date: 0,
-            mime_type: "Audio/OGG; codecs=opus".into(),
-            size: 512,
-            thumbs: None,
-            video_thumbs: None,
-            dc_id: 2,
-            attributes: vec![],
-        };
-        let media = t::MessageMediaDocument {
-            nopremium: false,
-            spoiler: false,
-            video: false,
-            round: false,
-            voice: true,
-            document: Some(doc.into()),
-            alt_documents: None,
-            video_cover: None,
-            video_timestamp: None,
-            ttl_seconds,
-        };
-        Source::new(
-            10,
-            42,
-            Media::Document(Document::from_raw_media(media)),
-            "",
-            info,
-        )
-    }
-
-    #[tokio::test]
-    async fn disappearing_media_stays_out_of_transfers_and_transcripts() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let cfg = crate::Config::from_values(
-            [("TELEGRAM_EXPOSED_TOOLS".into(), "all".into())].into(),
-            &root.path().join("test.env"),
-        )?;
-        let app = App::start(cfg, true).await?;
-        let account = Account::offline("default", 77);
-        let regular = recording(None, json!({}))?;
-        assert_eq!(regular.info["source_id"], 55);
-        assert_eq!(regular.info["type"], "voice");
-        assert_eq!(regular.info["mime_type"], "audio/ogg");
-        for action in ["download", "transcribe", "inspect"] {
-            for source in [
-                recording(Some(15), json!({}))?,
-                recording(None, json!({"ttl_period":60}))?,
-            ] {
-                assert!(source.info.get("source_id").is_none());
-                let err = process(&app, &account, source, &json!({}), action)
-                    .await
-                    .err()
-                    .unwrap();
-                assert_eq!(err.to_string(), TEMPORARY);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn scoped_targets() {
-        let a = json!({"topic_id":5,"chat":-7,"msg_ids":[1,2]});
-        let (items, batch) = targets(&a, "info").unwrap();
-        assert!(batch);
-        assert_eq!(items[1], json!({"chat":-7,"msg_id":2,"topic_id":5}));
-        for invalid in [
-            json!({"story_id":1}),
-            json!({"msg_id":1,"topic_id":6}),
-            json!({"msg_id":0}),
-            json!({"msg_id":2147483648i64}),
-            json!({"msg_id":1,"force":true}),
-            json!({"msg_id":1,"story_id":2}),
-        ] {
-            assert!(
-                targets(
-                    &json!({"topic_id":5,"chat":-7,"targets":[invalid]}),
-                    "sheet"
-                )
-                .is_err()
-            )
-        }
-    }
-    #[test]
-    fn batch_limits_and_focus() {
-        for (act, max) in [("info", 30), ("sheet", 16), ("transcribe", 10)] {
-            assert!(targets(&json!({"chat":42,"story_ids":vec![1;max]}), act).is_ok());
-            assert!(targets(&json!({"chat":42,"story_ids":vec![1;max+1]}), act).is_err());
-        }
-        for k in ["at_sec", "start_sec", "end_sec", "frames"] {
-            let a = json!({"msg_id":1,(k):2,"force":true});
-            assert!(focused(&a));
-            assert!(validate(&a, "inspect").is_ok());
-            assert!(validate(&a, "transcribe").is_err());
-        }
-        for args in [
-            json!({"msg_id":1,"at_sec":-1}),
-            json!({"msg_id":1,"frames":0}),
-            json!({"msg_id":1,"end_sec":0}),
-            json!({"msg_id":1,"start_sec":2,"at_sec":3}),
-            json!({"msg_id":1,"subdir":"ignored"}),
-        ] {
-            assert!(validate(&args, "inspect").is_err());
-        }
-    }
-
-    #[test]
-    fn incomplete_downloads_are_not_previewed() {
-        assert!(complete(0, None).is_err());
-        assert!(complete(7, Some(8)).is_err());
-        assert!(complete(9, Some(8)).is_err());
-        assert!(complete(8, Some(8)).is_ok());
-        assert!(complete(8, None).is_ok());
-    }
-
-    #[test]
-    fn group_rpc_errors_keep_the_flood_wait() {
-        let rpc = tl::types::RpcError {
-            error_code: 420,
-            error_message: "FLOOD_WAIT_31".into(),
-        };
-        let errors = group_failure(grammers_client::InvocationError::Rpc(rpc.into()).into(), 2);
-        assert_eq!(errors.len(), 2);
-        let error = errors[0].as_ref().err().unwrap();
-        let limits = crate::rate::Limits::default();
-        limits.observe("a", error);
-        assert!(limits.charge("a", "media", None).is_err());
-        assert_eq!(crate::failure(error)["error"]["retry_after_sec"], 31);
-    }
-}
+mod tests;

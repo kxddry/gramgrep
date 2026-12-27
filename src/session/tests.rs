@@ -4,7 +4,7 @@ use grammers_session::{
     Session,
     types::{ChannelKind, PeerAuth, UpdateState},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 
 #[test]
@@ -330,14 +330,15 @@ async fn dialog_warming_filters_by_scope_and_preserves_updates() -> Result<()> {
     warm(&app, &account, &[channel(42), channel(43)], &[]).await?;
     app.mirror
         .set_alias("default", -1000000000042, Some("team"))?;
-    let peer = resolve(&app, &account, &json!("team")).await?;
+    let peer = resolve(&app, &account, &Peer::Name("team".into())).await?;
     assert_eq!(peer.auth.hash(), 77);
-    assert_eq!(peer, resolve(&app, &account, &json!("t.me/c/42/12")).await?);
-    assert!(
-        resolve(&app, &account, &json!("t.me/c/43/12"))
-            .await
-            .is_err()
-    );
+    for chat in [Peer::Id(-1000000000042), Peer::Name("t.me/c/42/12".into())] {
+        assert_eq!(peer, resolve(&app, &account, &chat).await?);
+    }
+    for chat in [Peer::Id(-1000000000043), Peer::Name("t.me/c/43/12".into())] {
+        let err = resolve(&app, &account, &chat).await.unwrap_err();
+        assert!(err.to_string().starts_with("ACCESS_DENIED:"));
+    }
     let err = verified(&app, &account, peer, 42, Some(13))
         .await
         .err()
@@ -462,44 +463,81 @@ async fn identity_mismatch_never_publishes_new_credentials() -> Result<()> {
 fn parses_exact_peer_targets_and_alias_precedence() -> Result<()> {
     let channel = Target::Id(PeerId::channel(321).unwrap());
     let alias = |s: &str| Ok((s == "alias").then_some(-6));
+    let name = |s: &str| Peer::Name(s.into());
     for chat in [
-        json!(-1000000000321_i64),
-        json!("-1000000000321"),
-        json!("https://t.me/c/321/42/7?single"),
+        Peer::Id(-1000000000321),
+        name("-1000000000321"),
+        name("https://t.me/c/321/42/7?single"),
+        name("HTTP://WWW.TELEGRAM.ME/C/321/"),
     ] {
         assert_eq!(target(&chat, 9, alias)?, channel);
     }
     assert_eq!(
-        target(&json!(" me "), 9, alias)?,
+        target(&name(" me "), 9, alias)?,
         Target::Id(PeerId::user(9).unwrap())
     );
     assert_eq!(
-        target(&json!("alias"), 9, alias)?,
+        target(&name("alias"), 9, alias)?,
         Target::Id(PeerId::chat(6).unwrap())
     );
-    for name in ["@alias", "telegram.me/alias", "t.me/s/alias/33"] {
-        assert_eq!(target(&json!(name), 9, alias)?, Target::Username("alias"));
+    for text in [
+        "@alias",
+        "telegram.me/alias",
+        "t.me/s/alias/33",
+        "www.t.me/S/alias/?q=https://t.me/other",
+    ] {
+        assert_eq!(target(&name(text), 9, alias)?, Target::Username("alias"));
     }
     assert_eq!(
-        target(&json!("+1 (555) 1212"), 9, alias)?,
+        target(&name("+1 (555) 1212"), 9, alias)?,
         Target::Phone("15551212".into())
     );
+    for invalid in [json!(false), json!(null), json!(1.5), json!({"id": 9})] {
+        assert!(serde_json::from_value::<Peer>(invalid).is_err());
+    }
     for bad in [
-        json!(false),
-        json!(0),
-        json!(-1000000000000_i64),
-        json!(i64::MAX),
-        json!(null),
-        json!("http://t.me.evil/alias"),
-        json!("t.me/c/321/foo"),
-        json!("t.me/c/9223372036854775807/1"),
-        json!("t.me/c/1002147483648/1"),
-        json!("t.me/+invite"),
-        json!("+phone"),
+        Peer::Id(0),
+        Peer::Id(-1000000000000),
+        Peer::Id(i64::MAX),
+        Peer::Id(i64::MIN),
+        name("http://t.me.evil/alias"),
+        name("t.me/c/321/foo"),
+        name("t.me/c/9223372036854775807/1"),
+        name("t.me/c/1002147483648/1"),
+        name("t.me/+invite"),
+        name("+phone"),
     ] {
         assert!(target(&bad, 9, alias).is_err());
     }
     Ok(())
+}
+
+#[test]
+fn malformed_links_cannot_change_peers_or_fall_back_to_aliases() {
+    for text in [
+        "https://t.me@other/alias",
+        "https://other@t.me/alias",
+        "https://t.me:443/alias",
+        "ftp://t.me/alias",
+        "t.me/a%6Cias",
+        "t.me/alice/../bobbie",
+        "t.me/s//alice",
+        "t.me/c/+321",
+        "t.me/c/0321",
+        "t.me/c/321//",
+        "t.me/c/321?bad query",
+        "t.me/alice/42#anchor",
+        "t.me/alice/٤٢",
+        "t.me/алиса",
+        "t.me/1234",
+        "t.me/abc",
+    ] {
+        let err = target(&Peer::Name(text.into()), 9, |_| {
+            panic!("unexpected alias lookup")
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), INVALID_CHAT, "{text}");
+    }
 }
 
 #[test]

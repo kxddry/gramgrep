@@ -71,6 +71,38 @@ fn date(raw: &e::Message) -> Option<i32> {
     }
 }
 
+impl Sink {
+    pub(super) fn draft_snapshot(
+        &self,
+        account: &Account,
+        started: Started,
+        response: e::Updates,
+    ) -> Result<()> {
+        let (updates, chats) = match response {
+            e::Updates::Updates(u) => (u.updates, u.chats),
+            e::Updates::Combined(u) => (u.updates, u.chats),
+            _ => return Ok(()),
+        };
+        let peers = dialogs::entities(account, chats, vec![]);
+        self.mirror.snapshot(&self.label, started, |tx, changes| {
+            if changes.contains(&Change::Draft)
+                || peers.keys().any(|id| changes.contains(&Change::Chat(*id)))
+            {
+                return Ok(());
+            }
+            let mut rows = vec![];
+            for update in updates {
+                if let e::Update::DraftMessage(d) = update
+                    && let Some(row) = self.ingest_draft(tx, &d, Some(&peers), None)?
+                {
+                    rows.push(row);
+                }
+            }
+            crate::compose::cache_drafts(tx, &self.label, &rows, !self.config.restricted())
+        })
+    }
+}
+
 impl Pass<'_> {
     async fn rpc<R: RemoteCall>(&self, category: &str, request: R) -> Result<R::Return> {
         self.app.charge(&self.account.label, category, None)?;
@@ -94,28 +126,9 @@ impl Pass<'_> {
     async fn drafts(&self) -> Result<()> {
         let started = Started::now();
         let response = self.rpc("draft", rpc::GetAllDrafts {}).await?;
-        let updates = match response {
-            e::Updates::Updates(u) => u.updates,
-            e::Updates::Combined(u) => u.updates,
-            _ => return Ok(()),
-        };
-        self.store(move |sink| {
-            sink.mirror.snapshot(&sink.label, started, |tx, changes| {
-                if changes.contains(&Change::Draft) {
-                    return Ok(());
-                }
-                if !sink.config.restricted() {
-                    tx.execute("DELETE FROM drafts WHERE account=?", [&sink.label])?;
-                }
-                for update in updates {
-                    if let e::Update::DraftMessage(d) = update {
-                        sink.draft(tx, &d)?;
-                    }
-                }
-                Ok(())
-            })
-        })
-        .await
+        let account = self.account.clone();
+        self.store(move |sink| sink.draft_snapshot(&account, started, response))
+            .await
     }
 
     async fn run(&self, rotation: &mut Rotation) -> Result<()> {

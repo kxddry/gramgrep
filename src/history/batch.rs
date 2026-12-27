@@ -1,154 +1,154 @@
 use super::*;
+use crate::catalog::{ChatTarget, Either};
+use grammers_client::InvocationError;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 const MAX_CHATS: usize = 20;
-const MAX_PER_CHAT: usize = 30;
+pub(super) const MAX_PER_CHAT: usize = 30;
 const TIME_RESERVE: Duration = Duration::from_secs(2);
 
-fn lookup(map: &Value, account: &str, raw: &str) -> Option<Value> {
+fn lookup(map: &BTreeMap<String, i32>, account: &str, raw: &str) -> Option<i32> {
     let plain = raw.trim_start_matches('@');
     let at = format!("@{plain}");
     let keys = [raw, plain, &at];
     keys.iter()
-        .find_map(|key| map.get(format!("{account}:{key}")))
+        .find_map(|key| map.get(&format!("{account}:{key}")))
         .or_else(|| keys.iter().find_map(|key| map.get(*key)))
-        .cloned()
+        .copied()
 }
 
-pub(super) async fn apply_after(reader: &mut Reader<'_>, p: PeerRef, w: &mut Window) -> Result<()> {
-    let map = &reader.args["after_map"];
+pub(super) async fn apply_after(
+    reader: &mut Reader<'_>,
+    p: PeerRef,
+    w: &mut Window,
+    map: &BTreeMap<String, i32>,
+) -> Result<()> {
     let account = &reader.account.label;
     let mut bound = lookup(map, account, &cid(p).to_string());
-    if bound.is_none() && map.as_object().is_some_and(|m| !m.is_empty()) {
+    if bound.is_none() && !map.is_empty() {
         reader.charge("peer_dialogs")?;
         let peer = reader.account.client.resolve_peer(p).await?;
         ensure!(peer.id() == p.id, "PEER_NOT_FOUND: invalid chat");
-        bound = record::peer(&peer)["username"]
-            .as_str()
-            .and_then(|u| lookup(map, account, u));
         reader.remember(peer);
+        bound = reader.peers.get(&cid(p)).and_then(|card| {
+            card["username"]
+                .as_str()
+                .and_then(|u| lookup(map, account, u))
+        });
     }
-    if let Some(value) = bound {
-        w.after = id(&value, true)?;
-        if reader.args["reverse"].is_null() {
-            w.ascending = w.after.is_some() && w.before.is_none();
-        }
+    if let Some(after) = bound {
+        w.after = Some(after);
+        w.ascending = reader.args.ascending(w.after);
+        w.check_ids()?;
     }
     Ok(())
 }
 
-fn target(
-    entry: &Value,
-    default: &str,
+struct Target<'a> {
+    raw: &'a PeerArg,
+    account: &'a str,
+    chat: PeerArg,
+    window: Window,
+}
+
+fn target<'a>(
+    entry: &'a Either<PeerArg, ChatTarget>,
+    default: &'a str,
     known: &[String],
-    args: &Value,
-) -> Result<(Value, String, Value)> {
-    let mut account = default.to_owned();
-    let mut input = args.clone();
-    let mut chat = entry.clone();
-    if let Some(obj) = entry.as_object() {
-        ensure!(
-            obj.keys().all(|k| matches!(
-                k.as_str(),
-                "chat" | "chat_id" | "id" | "topic_id" | "after_id" | "account"
-            )),
-            "INVALID_ARGUMENT: invalid chats entry field"
-        );
-        chat = entry
-            .get("chat")
-            .or_else(|| entry.get("chat_id"))
-            .or_else(|| entry.get("id"))
-            .cloned()
-            .unwrap_or_default();
-        if let Some(label) = obj.get("account") {
-            account = label
-                .as_str()
-                .context("INVALID_ARGUMENT: invalid account")?
-                .to_owned();
+    args: &Messages,
+    mut window: Window,
+) -> Result<Target<'a>> {
+    let (raw, label) = match entry {
+        Either::First(chat) => (chat, None),
+        Either::Second(t) => {
+            window.topic = t.topic_id.unwrap_or(window.topic);
+            window.after = t.after_id.unwrap_or(window.after);
+            (&t.chat, t.account.as_deref())
         }
-        for key in ["topic_id", "after_id"] {
-            if let Some(v) = obj.get(key) {
-                id(v, key == "after_id")?;
-                input[key] = v.clone();
-            }
-        }
-    }
-    let raw = chat.clone();
-    if let Some(s) = chat.as_str() {
-        let mut s = s.trim();
+    };
+    let mut account = label.unwrap_or(default);
+    let chat = if let PeerArg::Name(key) = raw {
+        let mut s = key.trim();
         if let Some((prefix, tail)) = s.split_once(':')
             && known.iter().any(|label| label == prefix)
         {
             ensure!(
-                entry.get("account").is_none() || account == prefix,
+                label.is_none() || account == prefix,
                 "INVALID_ARGUMENT: conflicting accounts for chat target"
             );
-            account = prefix.to_owned();
+            account = prefix;
             s = tail.trim();
         }
         ensure!(!s.is_empty(), "INVALID_ARGUMENT: empty chat target");
-        if input["after_id"].is_null()
-            && let Some(n) = lookup(&args["after_map"], &account, s)
-        {
-            input["after_id"] = n;
+        if let Some(map) = &args.after_map {
+            if args.chats.is_none() {
+                // In map-only mode each key is its own target, even when both
+                // plain and account-qualified forms name the same chat.
+                window.after = map.get(key).copied();
+            } else if window.after.is_none() {
+                window.after = lookup(map, account, s);
+            }
         }
-        chat = json!(s);
-    }
-    ensure!(
-        chat.is_string() || chat.is_i64(),
-        "INVALID_ARGUMENT: each chats entry needs a chat"
-    );
+        PeerArg::Name(s.to_owned())
+    } else {
+        raw.clone()
+    };
     ensure!(
         account != "all",
         "INVALID_ARGUMENT: choose an account for each batch entry"
     );
-    input["chat"] = chat;
-    input["account"] = json!(account);
-    input["limit"] = json!(
-        args["limit"]
-            .as_u64()
-            .unwrap_or(DEFAULT_LIMIT as u64)
-            .min(MAX_PER_CHAT as u64)
-    );
-    Ok((raw, account, input))
+    window.check_ids()?;
+    window.ascending = args.ascending(window.after);
+    window.limit = window.limit.min(MAX_PER_CHAT);
+    Ok(Target {
+        raw,
+        account,
+        chat,
+        window,
+    })
 }
 
-pub(super) async fn run(app: &App, default: &str, args: &Value) -> Result<Output> {
+pub(super) async fn run(app: &App, default: &str, args: &Messages) -> Result<Output> {
     let start = Instant::now();
     let budget = Duration::from_secs(app.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as u64);
-    let entries = if let Some(chats) = args["chats"].as_array() {
-        chats.clone()
+    let window = Window::new(args)?;
+    let from_map;
+    let (entries, size) = if let Some(chats) = &args.chats {
+        (&chats[..chats.len().min(MAX_CHATS)], chats.len())
     } else {
-        args["after_map"]
-            .as_object()
-            .context("INVALID_ARGUMENT: invalid after_map")?
+        let map = args
+            .after_map
+            .as_ref()
+            .context("INVALID_ARGUMENT: invalid after_map")?;
+        from_map = map
             .keys()
-            .map(|k| json!(k))
-            .collect()
+            .take(MAX_CHATS)
+            .map(|k| Either::First(PeerArg::Name(k.clone())))
+            .collect::<Vec<_>>();
+        (from_map.as_slice(), map.len())
     };
     let mut meta = json!({"account":default});
-    let mut truncated = entries.len() > MAX_CHATS;
+    let mut truncated = size > MAX_CHATS;
     if truncated {
-        meta["capped_from"] = json!(entries.len());
+        meta["capped_from"] = json!(size);
     }
     let mut chats = Vec::new();
     let mut errors = Vec::new();
     let mut scanned = 0;
     let mut total = 0;
-    for (index, entry) in entries.iter().take(MAX_CHATS).enumerate() {
+    for (index, entry) in entries.iter().enumerate() {
         if !chats.is_empty() && budget.saturating_sub(start.elapsed()) < TIME_RESERVE {
             truncated = true;
             meta["stopped_reason"] = json!("timeout_budget");
-            meta["skipped_timeout"] = json!(&entries[index..entries.len().min(MAX_CHATS)]);
+            meta["skipped_timeout"] = json!(&entries[index..]);
             break;
         }
-        let (raw, label, mut input) = target(entry, default, &app.config.labels, args)?;
-        if args["chats"].is_null() {
-            input["after_id"] = args["after_map"][entry.as_str().unwrap()].clone();
-        }
+        let target = target(entry, default, &app.config.labels, args, window)?;
+        let label = target.account;
         let result = async {
-            let ac = app.account(&label)?;
-            single(app, &ac, &input)
+            let ac = app.account(label)?;
+            single(app, &ac, args, Some(&target.chat), target.window)
                 .await
                 .inspect_err(|e| app.rpc_error(&ac, e))
         }
@@ -158,8 +158,8 @@ pub(super) async fn run(app: &App, default: &str, args: &Value) -> Result<Output
                 let count = out.meta["returned"].as_u64().unwrap_or_default();
                 let mut c = json!({"account":label,"chat_id":out.data["chat_id"],"chat_title":title,"count":count});
                 c["messages"] = out.data["messages"].take();
-                if !input["topic_id"].is_null() {
-                    c["topic_id"] = input["topic_id"].clone();
+                if let Some(topic) = target.window.topic {
+                    c["topic_id"] = json!(topic);
                 }
                 for key in [
                     "read_inbox_max_id",
@@ -181,17 +181,16 @@ pub(super) async fn run(app: &App, default: &str, args: &Value) -> Result<Output
             }
             Err(err) => {
                 let mut detail = crate::failure(&err)["error"].take();
-                if !detail["retry_after_sec"].is_null()
-                    || matches!(detail["code"].as_str(), Some("RATE_LIMITED" | "FLOOD_WAIT"))
+                if err.is::<crate::rate::Limited>()
+                    || matches!(err.downcast_ref::<InvocationError>(), Some(InvocationError::Rpc(rpc)) if rpc.code == 420)
                 {
                     truncated = true;
-                    meta["skipped_rate_limited"] =
-                        json!(&entries[index..entries.len().min(MAX_CHATS)]);
+                    meta["skipped_rate_limited"] = json!(&entries[index..]);
                     meta["retry_after_sec"] = detail["retry_after_sec"].clone();
                     break;
                 }
                 detail["account"] = json!(label);
-                detail["chat"] = raw;
+                detail["chat"] = json!(target.raw);
                 errors.push(detail);
             }
         }
@@ -206,32 +205,105 @@ pub(super) async fn run(app: &App, default: &str, args: &Value) -> Result<Output
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(args: &Messages, index: usize) -> Result<Target<'_>> {
+        target(
+            &args.chats.as_ref().unwrap()[index],
+            "default",
+            &["work".into()],
+            args,
+            Window::new(args)?,
+        )
+    }
+
     #[test]
-    fn scoped_after_and_per_entry_overrides() {
-        let args = json!({"after_map":{"work:@alice":10},"topic_id":3,"limit":100});
-        let known = vec!["work".into()];
-        let (_, label, input) = target(&json!("work:alice"), "default", &known, &args).unwrap();
-        assert_eq!(label, "work");
-        assert_eq!(input["after_id"], 10);
-        assert_eq!(input["topic_id"], 3);
-        assert_eq!(input["limit"], MAX_PER_CHAT);
-        let entry = json!({"chat":"@alice","account":"work","after_id":20,"topic_id":5});
-        let (_, _, input) = target(&entry, "default", &known, &args).unwrap();
-        assert_eq!(input["after_id"], 20);
-        assert_eq!(input["topic_id"], 5);
-        assert!(target(&json!({"chat":1,"topic":2}), "default", &known, &args).is_err());
+    fn scoped_after_and_per_entry_overrides() -> Result<()> {
+        let args = serde_json::from_value(json!({
+            "chats":[
+                "work:alice",
+                {"chat":"@alice","account":"work","after_id":20,"topic_id":5},
+                {"chat":"work:alice","account":"personal"},
+                "@alice"
+            ],
+            "after_map":{"alice":1,"work:@alice":10},"topic_id":3,"limit":100
+        }))?;
+        let first = entry(&args, 0)?;
+        assert_eq!(first.account, "work");
+        assert_eq!(first.chat, PeerArg::Name("alice".into()));
+        assert_eq!(first.window.after, Some(10));
+        assert_eq!(first.window.topic, Some(3));
+        assert_eq!(first.window.limit, MAX_PER_CHAT);
+        assert!(first.window.ascending);
+        let second = entry(&args, 1)?;
+        assert_eq!(second.window.after, Some(20));
+        assert_eq!(second.window.topic, Some(5));
+        assert!(entry(&args, 2).is_err());
+        let last = entry(&args, 3)?;
+        assert_eq!(last.account, "default");
+        assert_eq!(last.window.after, Some(1));
+        assert_eq!(last.window.topic, Some(3));
         assert!(
-            target(
-                &json!({"chat":"work:alice","account":"personal"}),
-                "default",
-                &known,
-                &args
-            )
-            .is_err()
+            serde_json::from_value::<Messages>(json!({"chats":[{"chat":1,"topic":2}]})).is_err()
         );
-        assert_eq!(
-            lookup(&json!({"alice":1,"work:@alice":2}), "work", "alice"),
-            Some(json!(2))
-        );
+        Ok(())
+    }
+
+    #[test]
+    fn null_overrides_clear_inherited_bounds_without_affecting_siblings() -> Result<()> {
+        let args = serde_json::from_value(json!({
+            "chats":[
+                {"chat_id":12, "after_id":null, "topic_id":null},
+                {"id":13},
+                {"chat":"alice","after_id":null},
+                {"chat":14,"after_id":0}
+            ],
+            "after_map":{"alice":8}, "after_id":9, "topic_id":7
+        }))?;
+        let first = entry(&args, 0)?;
+        assert_eq!(first.chat, PeerArg::Id(12));
+        assert_eq!(first.window.after, None);
+        assert_eq!(first.window.topic, None);
+        assert!(!first.window.ascending);
+        let second = entry(&args, 1)?;
+        assert_eq!(second.chat, PeerArg::Id(13));
+        assert_eq!(second.window.after, Some(9));
+        assert_eq!(second.window.topic, Some(7));
+        assert!(second.window.ascending);
+        assert_eq!(entry(&args, 2)?.window.after, Some(8));
+        let last = entry(&args, 3)?;
+        assert_eq!(last.window.after, Some(0));
+        assert!(last.window.ascending);
+        Ok(())
+    }
+
+    #[test]
+    fn each_map_only_key_uses_its_own_offset() -> Result<()> {
+        let args: Messages = serde_json::from_value(json!({
+            "after_map":{"alice":8, "work:alice":19},
+            "after_id":5, "before_id":25
+        }))?;
+        for (key, after) in [("alice", 8), ("work:alice", 19)] {
+            let raw = Either::First(PeerArg::Name(key.into()));
+            let t = target(&raw, "work", &["work".into()], &args, Window::new(&args)?)?;
+            assert_eq!(t.account, "work");
+            assert_eq!(t.chat, PeerArg::Name("alice".into()));
+            assert_eq!(t.window.after, Some(after));
+            assert!(!t.window.ascending);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_targets_are_rejected_before_chat_access() -> Result<()> {
+        for target in [
+            json!({"chat":"work:   "}),
+            json!({"chat":1,"account":"all"}),
+            json!({"chat":1,"topic_id":0}),
+            json!({"chat":1,"after_id":-1}),
+        ] {
+            let args = serde_json::from_value(json!({"chats":[target]}))?;
+            assert!(entry(&args, 0).is_err());
+        }
+        Ok(())
     }
 }

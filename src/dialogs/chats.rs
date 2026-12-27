@@ -1,7 +1,30 @@
 use super::*;
 mod saved;
+use grammers_client::InvocationError;
 use rusqlite::params;
 use saved::{saved, tags};
+
+impl ChatInfo {
+    fn requires_whole_chat(self) -> bool {
+        match self {
+            Self::Participants
+            | Self::Admins
+            | Self::Banned
+            | Self::Full
+            | Self::Stats
+            | Self::SavedTags
+            | Self::SavedDialogs => true,
+            // Topic and draft lists check each returned item's topic separately.
+            Self::Folders | Self::Topics | Self::Drafts | Self::Migrated => false,
+        }
+    }
+}
+
+impl Chats {
+    fn folder_id(&self) -> Option<i32> {
+        self.archived.map(i32::from)
+    }
+}
 
 fn cached(
     mirror: &crate::mirror::Mirror,
@@ -26,6 +49,17 @@ fn unavailable(c: &mut Value) {
     c["unread_mentions_count"] = Value::Null;
     c["unread_unverified"] = json!(true);
 }
+
+fn forum_error(c: &mut Value, err: anyhow::Error) -> Result<()> {
+    if crate::rate::is_flood_wait(&err)
+        || matches!(err.downcast_ref::<InvocationError>(), Some(InvocationError::Rpc(rpc)) if rpc.code == 401)
+    {
+        return Err(err);
+    }
+    unavailable(c);
+    Ok(())
+}
+
 pub(super) async fn forum(
     app: &App,
     ac: &Account,
@@ -173,7 +207,7 @@ fn topic_top(messages: &[e::Message], cid: i64, topic: i32, mid: i32) -> Option<
 async fn decorate(
     app: &App,
     ac: &Account,
-    a: &Value,
+    a: &Chats,
     p: PeerRef,
     c: &mut Value,
     d: &t::Dialog,
@@ -198,7 +232,7 @@ async fn decorate(
         c["last_msg_id"] = json!(d.top_message);
         c["last_msg_at"] = row["date_utc"].clone();
         c["last_msg_out"] = row["out"].clone();
-        if a["include_last_message"] == true {
+        if a.include_last_message == Some(true) {
             c["last_message"] = row;
         }
     }
@@ -207,53 +241,38 @@ async fn decorate(
     }
     if c["is_forum"] == true
         && (!whole || d.unread_count > 0)
-        && (!has(a, "topics") || a["chat"].is_null())
-        && let Err(err) = forum(app, ac, p, c, None, a["sync_to_db"] != false).await
+        && (!a.includes(ChatInfo::Topics) || a.chat.is_none())
+        && let Err(err) = forum(app, ac, p, c, None, a.sync_to_db.unwrap_or(true)).await
     {
-        if matches!(err.downcast_ref::<grammers_client::InvocationError>(),Some(grammers_client::InvocationError::Rpc(rpc)) if rpc.code==420)
-            || err.to_string().starts_with("FLOOD_WAIT")
-        {
-            return Err(err);
-        }
-        unavailable(c);
+        forum_error(c, err)?;
     }
     Ok(())
 }
 
-pub async fn chats(app: &App, ac: &Account, a: &Value, replayed: usize) -> Result<Output> {
+pub(crate) async fn chats(app: &App, ac: &Account, a: &Chats, replayed: usize) -> Result<Output> {
     let started = Instant::now();
-    let max = crate::accounts::page_size(limit(a, 30, 200), replayed);
-    let key = scope("chats", &ac.label, ac.user_id, a);
-    let mut pos = app.dialog_cursors.load(&key, a)?;
-    if !a["chat"].is_null() {
+    let max = crate::accounts::page_size(a.limit(), replayed);
+    let key = a.cursor_scope(&ac.label, ac.user_id);
+    let mut pos = app.dialog_cursors.load(&key, a.cursor.as_deref())?;
+    let sync = a.sync_to_db.unwrap_or(true);
+    if let Some(chat) = &a.chat {
         ensure!(
-            a["account"] != "all",
+            a.account.as_deref() != Some("all"),
             "INVALID_ARGUMENT: choose one account"
         );
         ensure!(
-            a["cursor"].is_null() || has(a, "saved_dialogs"),
+            a.cursor.is_none() || a.includes(ChatInfo::SavedDialogs),
             "INVALID_CURSOR: expected saved_dialogs"
         );
-        let p = session::resolve(app, ac, &a["chat"]).await?;
+        let p = session::resolve(app, ac, chat).await?;
         app.charge(&ac.label, "peer_dialogs", Some(id(p)))?;
-        if [
-            "participants",
-            "admins",
-            "banned",
-            "full",
-            "stats",
-            "saved_tags",
-            "saved_dialogs",
-        ]
-        .iter()
-        .any(|k| has(a, k))
-        {
+        if a.include.iter().flatten().any(|k| k.requires_whole_chat()) {
             app.config.require(id(p), None)?;
         }
-        if has(a, "saved_tags") || has(a, "saved_dialogs") {
+        if a.includes(ChatInfo::SavedTags) || a.includes(ChatInfo::SavedDialogs) {
             ensure!(id(p) == ac.user_id, "INVALID_ARGUMENT: use Saved Messages");
         }
-        let filters = Filters::new(app, ac, a, true).await?;
+        let filters = Filters::new(app, ac, FilterSource::Chats(a)).await?;
         let mut c = card(ac, &ac.client.resolve_peer(p).await?);
         ensure!(c["id"] == id(p), "PEER_MISMATCH: unexpected chat");
         let page = dialogs(ac, std::iter::once(p)).await?;
@@ -267,53 +286,52 @@ pub async fn chats(app: &App, ac: &Account, a: &Value, replayed: usize) -> Resul
                 break;
             }
         }
-        if has(a, "folders") {
+        if a.includes(ChatInfo::Folders) {
             c["folders"] = Value::Array(filters.folders)
         }
         let mut truncated = vec![];
         let mut cursor = None;
-        if has(a, "topics") {
+        if a.includes(ChatInfo::Topics) {
             ensure!(
                 c["is_forum"] == true,
                 "INVALID_ARGUMENT: topics require a forum"
             );
-            if forum(app, ac, p, &mut c, Some(max), a["sync_to_db"] != false).await? {
-                truncated.push("topics");
+            if forum(app, ac, p, &mut c, Some(max), sync).await? {
+                truncated.push(ChatInfo::Topics);
             }
         }
-        if has(a, "drafts") {
-            drafts(app, ac, p, &mut c).await?;
+        if a.includes(ChatInfo::Drafts) {
+            c["drafts"] =
+                Value::Array(crate::compose::list_drafts(app, ac, Some(p), None, sync).await?);
         }
-        if has(a, "full") {
+        if a.includes(ChatInfo::Full) {
             people::full(app, ac, p, &mut c).await?;
         }
-        if has(a, "stats") {
+        if a.includes(ChatInfo::Stats) {
             stats(ac, p, &mut c).await?;
         }
-        for k in ["participants", "admins", "banned"] {
-            if has(a, k) && members(app, ac, p, &mut c, k, max.min(100)).await? {
+        for k in [ChatInfo::Participants, ChatInfo::Admins, ChatInfo::Banned] {
+            if a.includes(k) && members(app, ac, p, &mut c, k, max.min(100)).await? {
                 truncated.push(k);
             }
         }
-        if has(a, "saved_tags") {
+        if a.includes(ChatInfo::SavedTags) {
             app.charge(&ac.label, "peer_dialogs", None)?;
             tags(ac, &mut c).await?;
         }
-        if has(a, "saved_dialogs") && saved(app, ac, &mut c, &mut pos, max.min(100)).await? {
+        if a.includes(ChatInfo::SavedDialogs)
+            && saved(app, ac, &mut c, &mut pos, max.min(100)).await?
+        {
             cursor = Some(app.dialog_cursors.save(key, pos));
-            truncated.push("saved_dialogs");
+            truncated.push(ChatInfo::SavedDialogs);
         }
-        if a["sync_to_db"] != false {
+        if sync {
             save_card(app, ac, &c, started)?;
         }
         return Ok(Output::new(c).with_meta(json!({"truncated":!truncated.is_empty(),"truncated_sections":truncated,"next_cursor":cursor})));
     }
-    let filters = Filters::new(app, ac, a, true).await?;
-    let folder_id = match a.get("archived") {
-        Some(Value::Null) => None,
-        Some(Value::Bool(true)) => Some(1),
-        _ => Some(0),
-    };
+    let filters = Filters::new(app, ac, FilterSource::Chats(a)).await?;
+    let folder_id = a.folder_id();
     let mut rows = vec![];
     let mut scanned = 0;
     let mut more = false;
@@ -414,8 +432,8 @@ pub async fn chats(app: &App, ac: &Account, a: &Value, replayed: usize) -> Resul
             }
             if !app.config.visible(cid)
                 || folder_id.is_some_and(|v| v != d.folder_id.unwrap_or(0))
-                || !kind_matches(base["type"].as_str().unwrap_or(""), a)
-                || (!has(a, "migrated")
+                || !kind_matches(base["type"].as_str().unwrap_or(""), a.chat_type, false)
+                || (!a.includes(ChatInfo::Migrated)
                     && (!base["migrated_to"].is_null() || base["deactivated"] == true))
                 || base["left"] == true
             {
@@ -423,14 +441,14 @@ pub async fn chats(app: &App, ac: &Account, a: &Value, replayed: usize) -> Resul
             }
             let mut c = base.clone();
             filters.apply(&mut c, &d);
-            if !filters.accepts(&c, a, false) {
+            if !filters.accepts(&c, false) {
                 continue;
             }
             decorate(app, ac, a, *p, &mut c, &d, (&msgs, &entities)).await?;
             if c["unread_unverified"] == true && c["is_forum"] == true {
                 unverified.push(cid);
             }
-            if !filters.accepts(&c, a, true) || (a["unread_only"] == true && !unread(&c)) {
+            if !filters.accepts(&c, true) || (a.unread_only == Some(true) && !unread(&c)) {
                 continue;
             }
             if rows.len() == max {
@@ -440,7 +458,7 @@ pub async fn chats(app: &App, ac: &Account, a: &Value, replayed: usize) -> Resul
             if !pos.extras {
                 c["in_dialogs"] = json!(c["deactivated"] != true && c["migrated_to"].is_null());
             }
-            if has(a, "folders") {
+            if a.includes(ChatInfo::Folders) {
                 c["folder_ids"] = json!(
                     filters
                         .folders
@@ -450,7 +468,7 @@ pub async fn chats(app: &App, ac: &Account, a: &Value, replayed: usize) -> Resul
                         .collect::<Vec<_>>()
                 );
             }
-            if a["sync_to_db"] != false {
+            if sync {
                 save_card(app, ac, &c, started)?;
             }
             rows.push(c);
@@ -497,7 +515,7 @@ pub async fn chats(app: &App, ac: &Account, a: &Value, replayed: usize) -> Resul
         meta["truncated"] = json!(true);
     }
     let mut data = json!({"chats":rows});
-    if has(a, "folders") {
+    if a.includes(ChatInfo::Folders) {
         data["folders"] = Value::Array(filters.folders);
     }
     Ok(Output::new(data).with_meta(meta))
@@ -537,21 +555,17 @@ fn advance(pos: &mut Position, p: PeerRef, mid: i32, date: i32, pinned: bool) {
         pos.after = None;
     }
 }
-async fn drafts(app: &App, ac: &Account, p: PeerRef, c: &mut Value) -> Result<()> {
-    let out = crate::compose::draft(app, ac, &json!({"action":"list","chat":id(p)})).await?;
-    c["drafts"] = out.data["drafts"].clone();
-    Ok(())
-}
+
 // The high-level iterator assumes each participant is a user. A ban can
 // target a channel, whose peer is returned in chats instead of users.
-fn participant_id(p: e::ChannelParticipant, key: &str) -> Option<i64> {
+fn participant_id(p: e::ChannelParticipant, section: ChatInfo) -> Option<i64> {
     use e::ChannelParticipant as P;
     match p {
-        P::Banned(p) if key == "banned" => Some(pid(&p.peer)),
-        P::Admin(p) if key != "banned" => Some(p.user_id),
-        P::Creator(p) if key != "banned" => Some(p.user_id),
-        P::Participant(p) if key == "participants" => Some(p.user_id),
-        P::ParticipantSelf(p) if key == "participants" => Some(p.user_id),
+        P::Banned(p) if section == ChatInfo::Banned => Some(pid(&p.peer)),
+        P::Admin(p) if section != ChatInfo::Banned => Some(p.user_id),
+        P::Creator(p) if section != ChatInfo::Banned => Some(p.user_id),
+        P::Participant(p) if section == ChatInfo::Participants => Some(p.user_id),
+        P::ParticipantSelf(p) if section == ChatInfo::Participants => Some(p.user_id),
         _ => None,
     }
 }
@@ -561,14 +575,14 @@ async fn members(
     ac: &Account,
     p: PeerRef,
     c: &mut Value,
-    key: &str,
+    section: ChatInfo,
     max: usize,
 ) -> Result<bool> {
     let (ids, peers, partial): (Vec<_>, _, _) = match p.id.kind() {
         PeerKind::User => bail!("INVALID_ARGUMENT: participants require a group or channel"),
         PeerKind::Chat => {
             ensure!(
-                key != "banned",
+                section != ChatInfo::Banned,
                 "INVALID_ARGUMENT: banned list requires a supergroup or channel"
             );
             let chat_id = p.id.bare_id_unchecked();
@@ -591,7 +605,7 @@ async fn members(
                 .participants
                 .into_iter()
                 .filter(|x| {
-                    key != "admins"
+                    section != ChatInfo::Admins
                         || matches!(
                             x,
                             e::ChatParticipant::Creator(_) | e::ChatParticipant::Admin(_)
@@ -606,9 +620,9 @@ async fn members(
             )
         }
         PeerKind::Channel => {
-            let filter = match key {
-                "admins" => e::ChannelParticipantsFilter::ChannelParticipantsAdmins,
-                "banned" => t::ChannelParticipantsKicked { q: String::new() }.into(),
+            let filter = match section {
+                ChatInfo::Admins => e::ChannelParticipantsFilter::ChannelParticipantsAdmins,
+                ChatInfo::Banned => t::ChannelParticipantsKicked { q: String::new() }.into(),
                 _ => e::ChannelParticipantsFilter::ChannelParticipantsRecent,
             };
             let result = ac
@@ -628,7 +642,7 @@ async fn members(
                     let ids = page
                         .participants
                         .into_iter()
-                        .filter_map(|x| participant_id(x, key))
+                        .filter_map(|x| participant_id(x, section))
                         .collect();
                     (
                         ids,
@@ -649,7 +663,7 @@ async fn members(
         row["name"] = row["title"].clone();
         rows.push(row);
     }
-    c[key] = Value::Array(rows);
+    c[section.as_str()] = Value::Array(rows);
     Ok(more)
 }
 fn metric(e::StatsAbsValueAndPrev::Prev(x): e::StatsAbsValueAndPrev) -> Value {
@@ -685,6 +699,170 @@ async fn stats(ac: &Account, p: PeerRef, c: &mut Value) -> Result<()> {
 mod tests {
     use super::*;
     use grammers_client::tl::{Deserializable, Serializable};
+
+    #[test]
+    fn archived_selects_the_telegram_folder_and_binds_the_cursor() -> Result<()> {
+        let cursors = Cursors::default();
+        let first: Chats = serde_json::from_value(json!({"limit":1,"include_last_message":true}))?;
+        assert_eq!(first.folder_id(), Some(0));
+        let token = cursors.save(
+            first.cursor_scope("a", 123),
+            Position {
+                id: 8,
+                ..Default::default()
+            },
+        );
+        for (request, expected) in [
+            (json!({"limit":2,"sync_to_db":false}), Some(0)),
+            (json!({"archived":false}), Some(0)),
+            (json!({"archived":true}), Some(1)),
+            (json!({"archived":null}), None),
+        ] {
+            let args: Chats = serde_json::from_value(request)?;
+            assert_eq!(args.folder_id(), expected);
+            let resume = cursors.load(&args.cursor_scope("a", 123), Some(&token));
+            if expected == Some(0) {
+                assert_eq!(resume?.id, 8);
+            } else {
+                assert!(resume.is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whole_chat_sections_cannot_be_requested_through_a_topic_grant() -> Result<()> {
+        let (_dir, app, ac) = crate::dialogs::tests::offline("-1000000000081:7,-19").await?;
+        ac.session
+            .cache_peer(PeerInfo::Channel {
+                id: 81,
+                auth: Some(grammers_client::session::types::PeerAuth::from_hash(123)),
+                kind: None,
+            })
+            .await
+            .map_err(anyhow::Error::from_boxed)?;
+        for section in [
+            ChatInfo::Participants,
+            ChatInfo::Admins,
+            ChatInfo::Banned,
+            ChatInfo::Full,
+            ChatInfo::Stats,
+            ChatInfo::SavedTags,
+            ChatInfo::SavedDialogs,
+        ] {
+            let args = Chats {
+                chat: Some(PeerArg::Id(-1000000000081)),
+                include: Some(vec![ChatInfo::Topics, section]),
+                ..Default::default()
+            };
+            let error = chats(&app, &ac, &args, 0)
+                .await
+                .err()
+                .context("unexpected access")?;
+            assert!(
+                error.to_string().starts_with("ACCESS_DENIED:"),
+                "{section:?}: {error}"
+            );
+        }
+        for section in [ChatInfo::SavedTags, ChatInfo::SavedDialogs] {
+            let args = Chats {
+                chat: Some(PeerArg::Id(-19)),
+                include: Some(vec![section]),
+                ..Default::default()
+            };
+            let error = chats(&app, &ac, &args, 0)
+                .await
+                .err()
+                .context("unexpected access")?;
+            assert_eq!(error.to_string(), "INVALID_ARGUMENT: use Saved Messages");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_topics_defer_the_lookup_but_listing_preserves_flood_wait() -> Result<()> {
+        let (_dir, app, ac) = crate::dialogs::tests::offline("").await?;
+        let peer = PeerId::channel(81).unwrap().to_ambient_ref();
+        let dialog = t::Dialog {
+            peer: t::PeerChannel { channel_id: 81 }.into(),
+            top_message: 42,
+            unread_count: 1,
+            pinned: false,
+            unread_mark: false,
+            view_forum_as_messages: false,
+            read_inbox_max_id: 0,
+            read_outbox_max_id: 0,
+            unread_mentions_count: 0,
+            unread_reactions_count: 0,
+            unread_poll_votes_count: 0,
+            notify_settings: t::PeerNotifySettings::from_bytes(&0u32.to_bytes())
+                .unwrap()
+                .into(),
+            pts: None,
+            draft: None,
+            folder_id: None,
+            ttl_period: None,
+        };
+        let messages =
+            [crate::record::tests::fixture(dialog.peer.clone(), dialog.top_message).into()];
+        let peers = Entities::new();
+        let page = (messages.as_slice(), &peers);
+        let wait = grammers_client::InvocationError::Rpc(
+            t::RpcError {
+                error_code: 420,
+                error_message: "FLOOD_WAIT_60".into(),
+            }
+            .into(),
+        );
+        app.limits.observe(&ac.label, &wait.into());
+        let mut args = Chats {
+            chat: Some(PeerArg::Id(id(peer))),
+            include: Some(vec![ChatInfo::Topics]),
+            include_last_message: Some(true),
+            ..Default::default()
+        };
+        let mut card = json!({"id":id(peer),"is_forum":true});
+        decorate(&app, &ac, &args, peer, &mut card, &dialog, page).await?;
+        assert_eq!(card["last_message"]["id"], 42);
+        args.chat = None;
+        let error = decorate(&app, &ac, &args, peer, &mut card, &dialog, page)
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::rate::Limited>());
+        assert_eq!(crate::failure(&error)["error"]["code"], "FLOOD_WAIT");
+        Ok(())
+    }
+
+    #[test]
+    fn forum_lookup_propagates_account_errors_and_marks_unavailable_counts() -> Result<()> {
+        let rpc = |error_code, name: &str| {
+            anyhow::Error::new(InvocationError::Rpc(
+                t::RpcError {
+                    error_code,
+                    error_message: name.into(),
+                }
+                .into(),
+            ))
+            .context("forum topics")
+        };
+        let mut card = json!({"unread_count":7,"unread_mentions_count":2});
+        for (code, name) in [(401, "SESSION_REVOKED"), (420, "FLOOD_WAIT_14")] {
+            let err = forum_error(&mut card, rpc(code, name)).unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<InvocationError>(),
+                Some(InvocationError::Rpc(rpc)) if rpc.code == code
+            ));
+            if code == 420 {
+                assert_eq!(crate::rate::flood_seconds(&err), Some(14));
+            }
+        }
+        forum_error(&mut card, rpc(400, "CHAT_ADMIN_REQUIRED"))?;
+        assert_eq!(card["unread_unverified"], true);
+        assert!(card["unread_count"].is_null());
+        assert!(card["unread_mentions_count"].is_null());
+        Ok(())
+    }
+
     #[test]
     fn forum_activity_must_match_chat_and_topic() {
         let mut m = crate::record::tests::fixture(t::PeerChannel { channel_id: 81 }.into(), 12);
@@ -712,10 +890,10 @@ mod tests {
                 .into(),
         };
         assert_eq!(
-            participant_id(p.clone().into(), "banned"),
+            participant_id(p.clone().into(), ChatInfo::Banned),
             Some(-1000000000081)
         );
-        assert_eq!(participant_id(p.into(), "admins"), None);
+        assert_eq!(participant_id(p.into(), ChatInfo::Admins), None);
     }
     #[test]
     fn pinned_prefix_does_not_set_regular_offset() {

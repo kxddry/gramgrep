@@ -77,6 +77,190 @@ fn reaction(peer: e::Peer, top: Option<i32>, count: i32, out: bool) -> e::Update
     .into()
 }
 
+fn draft(channel_id: i64, top: Option<i32>, text: Option<&str>) -> e::Update {
+    let draft = match text {
+        Some(text) => t::DraftMessage {
+            no_webpage: false,
+            invert_media: false,
+            reply_to: crate::compose::header(top, None).map(Into::into),
+            message: text.into(),
+            entities: None,
+            media: None,
+            date: 123,
+            effect: None,
+            suggested_post: None,
+            rich_message: None,
+        }
+        .into(),
+        None => t::DraftMessageEmpty { date: None }.into(),
+    };
+    t::UpdateDraftMessage {
+        peer: t::PeerChannel { channel_id }.into(),
+        top_msg_id: top,
+        saved_peer_id: None,
+        draft,
+    }
+    .into()
+}
+
+fn drafts(sink: &Sink) -> Result<Value> {
+    Ok(sink.mirror.lock()?.query_row(
+        "SELECT json_group_array(json_array(account,chat_id,topic_id,text,reply_to_id)
+            ORDER BY account,chat_id,topic_id) FROM drafts",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+#[test]
+fn live_general_draft_replaces_and_clears_both_keys_only_in_scope() -> Result<()> {
+    let cid = channel(888);
+    let (_dir, sink) = fixture(&format!("{cid}:1"))?;
+    sink.mirror
+        .upsert_chat("a", &json!({"id":cid,"is_forum":true}))?;
+    sink.mirror.lock()?.execute(
+        "INSERT INTO drafts(account,chat_id,topic_id,text) VALUES
+            ('a',?1,0,'legacy'),('a',?1,5,'neighbor'),('a',101,0,'other chat'),('b',?1,1,'other account')",
+        [cid],
+    )?;
+    for top in [None, Some(1)] {
+        sink.receive(&draft(888, top, Some("general")), None)?;
+        for invalid in [0, -1, 5] {
+            sink.receive(&draft(888, Some(invalid), Some("invalid")), None)?;
+            sink.receive(&draft(888, Some(invalid), None), None)?;
+        }
+        let mut saved = draft(888, top, None);
+        if let e::Update::DraftMessage(d) = &mut saved {
+            d.saved_peer_id = Some(t::PeerUser { user_id: 7 }.into());
+        }
+        sink.receive(&saved, None)?;
+        assert_eq!(
+            drafts(&sink)?,
+            json!([
+                ["a", cid, 1, "general", null],
+                ["a", cid, 5, "neighbor", null],
+                ["a", 101, 0, "other chat", null],
+                ["b", cid, 1, "other account", null]
+            ])
+        );
+        sink.mirror.lock()?.execute(
+            "INSERT INTO drafts(account,chat_id,topic_id,text) VALUES('a',?,0,'legacy')",
+            [cid],
+        )?;
+        sink.receive(&draft(888, top, None), None)?;
+        assert_eq!(
+            drafts(&sink)?,
+            json!([
+                ["a", cid, 5, "neighbor", null],
+                ["a", 101, 0, "other chat", null],
+                ["b", cid, 1, "other account", null]
+            ])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn live_draft_needs_matching_forum_evidence_before_a_topic_grant_applies() -> Result<()> {
+    let cid = channel(888);
+    let (_dir, sink) = fixture(&format!("{cid}:5"))?;
+    let peer = PeerId::channel(888).unwrap().to_ambient_ref();
+    let peers = |id, forum| PeerMap::from([(cid, (peer, json!({"id":id,"is_forum":forum})))]);
+    let update = draft(888, Some(5), Some("thread"));
+    sink.mirror
+        .upsert_chat("b", &json!({"id":cid,"is_forum":true}))?;
+    sink.receive(&update, None)?;
+    sink.receive(&update, Some(&peers(channel(889), true)))?;
+    sink.receive(&update, Some(&peers(cid, false)))?;
+    assert_eq!(drafts(&sink)?, json!([]));
+    sink.receive(&update, Some(&peers(cid, true)))?;
+    assert_eq!(drafts(&sink)?, json!([["a", cid, 5, "thread", null]]));
+    sink.receive(&draft(888, Some(5), None), None)?;
+    // A current non-forum entity supersedes cached forum status.
+    sink.receive(&update, Some(&peers(cid, false)))?;
+    sink.receive(&update, None)?;
+    assert_eq!(drafts(&sink)?, json!([]));
+    Ok(())
+}
+
+#[test]
+fn unverified_draft_threads_are_unscoped_for_whole_chat_access() -> Result<()> {
+    let cid = channel(888);
+    let (_dir, sink) = fixture("")?;
+    sink.receive(&draft(888, Some(5), Some("unknown")), None)?;
+    assert_eq!(drafts(&sink)?, json!([["a", cid, 0, "unknown", 5]]));
+    sink.mirror
+        .upsert_chat("a", &json!({"id":cid,"is_forum":false}))?;
+    sink.receive(&draft(888, Some(1), Some("ordinary")), None)?;
+    assert_eq!(drafts(&sink)?, json!([["a", cid, 0, "ordinary", null]]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn draft_refresh_uses_response_entities_and_respects_live_clears() -> Result<()> {
+    let cid = channel(888);
+    let (_dir, sink) = fixture(&format!("{cid}:1,{}:1,{}:1", channel(889), channel(890)))?;
+    let account = Account::offline("a", 42);
+    let channel_entity = |id: i64, forum| {
+        let raw = [
+            0u32.to_bytes(),
+            0u32.to_bytes(),
+            id.to_bytes(),
+            String::new().to_bytes(),
+            e::ChatPhoto::Empty.to_bytes(),
+            123i32.to_bytes(),
+        ]
+        .concat();
+        let mut c = t::Channel::from_bytes(&raw).unwrap();
+        c.megagroup = true;
+        c.forum = forum;
+        e::Chat::Channel(c)
+    };
+    let response: e::Updates = t::Updates {
+        chats: vec![channel_entity(888, true), channel_entity(889, false)],
+        users: vec![],
+        updates: vec![
+            draft(888, None, Some("general")),
+            draft(888, Some(2), Some("denied")),
+            draft(889, Some(1), Some("ordinary")),
+            draft(890, Some(1), Some("unknown")),
+        ],
+        date: 123,
+        seq: 1,
+    }
+    .into();
+    let started = std::time::Instant::now();
+    sink.mirror
+        .upsert_chat("a", &json!({"id":cid,"is_forum":false,"in_dialogs":true}))?;
+    sink.draft_snapshot(&account, started, response.clone())?;
+    assert_eq!(drafts(&sink)?, json!([]));
+
+    sink.draft_snapshot(&account, std::time::Instant::now(), response.clone())?;
+    assert_eq!(drafts(&sink)?, json!([["a", cid, 1, "general", null]]));
+    let started = std::time::Instant::now();
+    sink.receive(&draft(888, None, None), None)?;
+    sink.draft_snapshot(&account, started, response)?;
+    assert_eq!(drafts(&sink)?, json!([]));
+
+    // Both old mirror keys can predate the first full forum entity.
+    let (_dir, fresh) = fixture(&format!("{cid}:1"))?;
+    fresh.mirror.lock()?.execute(
+        "INSERT INTO drafts(account,chat_id,topic_id,text) VALUES ('a',?1,0,'legacy'),('a',?1,1,'general')",
+        [cid],
+    )?;
+    let clear = t::UpdatesCombined {
+        chats: vec![channel_entity(888, true)],
+        users: vec![],
+        updates: vec![draft(888, None, None)],
+        date: 123,
+        seq_start: 1,
+        seq: 1,
+    };
+    fresh.draft_snapshot(&account, std::time::Instant::now(), clear.into())?;
+    assert_eq!(drafts(&fresh)?, json!([]));
+    Ok(())
+}
+
 #[test]
 fn live_edit_and_reaction_patches_are_distinct() -> Result<()> {
     let (_dir, sink) = fixture("101")?;

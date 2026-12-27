@@ -1,4 +1,10 @@
-use crate::{Account, App, events::Events, session};
+use crate::{
+    Account, App,
+    catalog::{Include, Media, Messages, Peer},
+    events::Events,
+    mirror::TranscriptScope,
+    session,
+};
 use anyhow::{Context, Result, bail, ensure};
 use grammers_client::{
     message::Message,
@@ -33,7 +39,7 @@ enum Note {
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-struct Recording {
+pub(crate) struct Recording {
     chat: i64,
     id: i32,
     source: i64,
@@ -53,6 +59,18 @@ pub(crate) fn temporary(row: &Value) -> bool {
         .any(|key| !row[*key].is_null() || !row["media"][*key].is_null())
 }
 impl Recording {
+    /// Media verifies the live chat and topic and excludes temporary sources
+    /// before requesting speech. A negative message ID identifies a story.
+    pub(crate) fn document(chat: i64, id: i32, source: i64) -> Self {
+        Self {
+            chat,
+            id,
+            source,
+            topic: None,
+            note: None,
+        }
+    }
+
     fn from_row(row: &Value) -> Option<Self> {
         let source = row["media"]["source_id"].as_i64()?;
         let id = i32::try_from(row["id"].as_i64().or_else(|| row["msg_id"].as_i64())?).ok()?;
@@ -108,7 +126,7 @@ impl Recording {
         Recording::from_row(row) == Some(self) && (!incoming || row["out"] == false)
     }
     async fn verify(self, app: &App, a: &Account, incoming: bool) -> Result<(PeerRef, Message)> {
-        let peer = session::resolve(app, a, &json!(self.chat)).await?;
+        let peer = session::resolve(app, a, &Peer::Id(self.chat)).await?;
         let msg = session::verified(app, a, peer, self.id, self.topic).await?;
         ensure!(
             self.note.is_some() && self.matches(&crate::record::message(&msg), incoming),
@@ -124,7 +142,32 @@ impl Recording {
     fn for_read(self, app: &App, a: &Account, timed: bool) -> Result<Option<Value>> {
         Ok(self
             .cached(app, a)?
-            .and_then(|data| select(&data, prefer(app), timed)))
+            .and_then(|data| select(data, prefer(app), timed)))
+    }
+    pub(crate) fn cached_media(
+        self,
+        app: &App,
+        account: &Account,
+        args: &Media,
+    ) -> Result<Option<Value>> {
+        ensure!(app.enabled("media"), "TOOL_DISABLED: media");
+        ensure!(self.source != 0, "INVALID_MEDIA: missing document identity");
+        if args.force == Some(true) {
+            return Ok(None);
+        }
+        let focused = args.focused();
+        let timed = focused || args.timestamps.unwrap_or_default();
+        let Some(mut data) = self.for_read(app, account, timed)? else {
+            return Ok(None);
+        };
+        // The visual preview filters segments to its requested time window.
+        // Do not expose the full transcript as part of that response.
+        if focused {
+            let mut preview = json!({});
+            preview["segments"] = data["segments"].take();
+            return Ok(Some(preview));
+        }
+        Ok(Some(media_fields(data, true, timed)))
     }
     fn save_auto(self, app: &App, label: &str, data: &Value, incoming: bool) -> Result<()> {
         app.config.require(self.chat, self.topic)?;
@@ -133,8 +176,10 @@ impl Recording {
             self.chat,
             self.id,
             self.source,
-            self.topic,
-            incoming,
+            TranscriptScope {
+                topic_id: self.topic,
+                incoming_only: incoming,
+            },
             data,
         )
     }
@@ -143,7 +188,7 @@ fn clean(s: &str) -> String {
     s.chars().filter(|c| matches!(c,'\n'|'\t') || !(c.is_control() || matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}'))).collect::<String>().trim().to_owned()
 }
 
-fn select(data: &Value, prefer_telegram: bool, timed: bool) -> Option<Value> {
+fn select(data: Value, prefer_telegram: bool, timed: bool) -> Option<Value> {
     let primary = data["text"].as_str().unwrap_or("").trim();
     let alternate = data["telegram_text"].as_str().unwrap_or("").trim();
     if !timed && (prefer_telegram || primary.is_empty()) && !alternate.is_empty() {
@@ -153,68 +198,48 @@ fn select(data: &Value, prefer_telegram: bool, timed: bool) -> Option<Value> {
     {
         return None;
     }
-    Some(data.clone())
+    Some(data)
 }
 fn prefer(app: &App) -> bool {
     app.config.get("TELEGRAM_TRANSCRIBE_PRIORITY") == Some("telegram")
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn transcribe(
+fn media_fields(mut data: Value, cached: bool, timed: bool) -> Value {
+    let model = data
+        .get("model")
+        .filter(|v| !v.is_null())
+        .unwrap_or(&data["origin"]);
+    let mut out = json!({"cached": cached, "model": model});
+    out["transcript"] = data["text"].take();
+    if timed {
+        out["segments"] = data["segments"].take();
+    }
+    out
+}
+
+pub(crate) async fn transcribe(
     app: &App,
     account: &Account,
-    chat_id: i64,
-    msg_id: i32,
-    source_id: i64,
+    r: Recording,
     bytes: &[u8],
     mime: &str,
-    args: &Value,
+    args: &Media,
 ) -> Result<Value> {
-    ensure!(app.enabled("media"), "TOOL_DISABLED: media");
-    let r = Recording {
-        chat: chat_id,
-        id: msg_id,
-        source: source_id,
-        topic: None,
-        note: None,
-    };
-    let timed = args["timestamps"] == true;
-    let focused = ["at_sec", "start_sec", "end_sec", "frames"]
-        .iter()
-        .any(|key| !args[*key].is_null());
-    ensure!(!focused, "NO_AUDIO: visual_only");
-    ensure!(source_id != 0, "INVALID_MEDIA: missing document identity");
+    ensure!(!args.focused(), "NO_AUDIO: visual_only");
     let _upload = external::reserve(&app.events, &account.label, r).await;
-    let cached = if args["force"] == true {
-        None
-    } else {
-        r.for_read(app, account, timed)?
-    };
-    let hit = cached.is_some();
-    let data = if let Some(v) = cached {
-        v
-    } else {
-        let v = app
-            .audited(external::recognize(
-                app, account, r, bytes, mime, timed, false,
-            ))
-            .await?
-            .context("TRANSCRIBE_FAILED")?;
-        app.mirror
-            .save_transcript(&account.label, r.chat, r.id, r.source, &v)?;
-        v
-    };
-    let mut out = json!({"cached":hit,"model":data.get("model").filter(|v|!v.is_null()).unwrap_or(&data["origin"]),"chat_id":chat_id});
-    if msg_id < 0 {
-        out["story_id"] = json!(-i64::from(msg_id))
-    } else {
-        out["msg_id"] = json!(msg_id)
+    // Another upload may have filled the cache while we waited.
+    if let Some(hit) = r.cached_media(app, account, args)? {
+        return Ok(hit);
     }
-    out["transcript"] = data["text"].clone();
-    if timed {
-        out["segments"] = data["segments"].clone()
-    }
-    Ok(out)
+    let timed = args.timestamps.unwrap_or_default();
+    let mode = external::Mode::Explicit { timed };
+    let data = app
+        .audited(external::recognize(app, account, r, bytes, mime, mode))
+        .await?
+        .context("TRANSCRIBE_FAILED")?;
+    app.mirror
+        .save_transcript(&account.label, r.chat, r.id, r.source, &data)?;
+    Ok(media_fields(data, false, timed))
 }
 
 const READ_REQUESTS: usize = 5;
@@ -281,7 +306,17 @@ async fn recognize_on_read(
     })
 }
 
-pub async fn enrich(app: &App, account: &Account, row: &mut Value, args: &Value) {
+fn read_error(error: &Value) -> Option<&str> {
+    match error["code"].as_str() {
+        Some("PREMIUM_REQUIRED" | "PREMIUM_ACCOUNT_REQUIRED") => None,
+        Some(code) if code == "STALE_RECORDING" || error["retry_after_sec"].is_number() => {
+            Some(code)
+        }
+        _ => Some("TRANSCRIBE_FAILED"),
+    }
+}
+
+pub(crate) async fn enrich(app: &App, account: &Account, row: &mut Value, args: &Messages) {
     if !app.config.flag("TELEGRAM_INCLUDE_TRANSCRIPTS", true)
         || !matches!(
             kind(row),
@@ -296,9 +331,9 @@ pub async fn enrich(app: &App, account: &Account, row: &mut Value, args: &Value)
     if !app.config.allows(r.chat, r.topic) {
         return;
     }
-    let sync = args["sync_to_db"] != false;
+    let sync = args.sync_to_db.unwrap_or(true);
     let current = || r.current(app, &account.label, sync, false);
-    let data = if let Ok(Some(v)) = r.for_read(app, account, false) {
+    let mut data = if let Ok(Some(v)) = r.for_read(app, account, false) {
         v
     } else {
         if r.note != Some(Note::Voice)
@@ -324,13 +359,10 @@ pub async fn enrich(app: &App, account: &Account, row: &mut Value, args: &Value)
         };
         match timeout(left, recognize_on_read(app, account, r, sync)).await {
             Ok(Ok(data)) => data,
-            Ok(Err(e)) if e["message"] == "PREMIUM_REQUIRED" => return,
-            Ok(Err(e)) if e["retry_after_sec"].is_number() || e["code"] == "STALE_RECORDING" => {
-                row["transcript_error"] = e["code"].clone();
-                return;
-            }
-            Ok(Err(_)) => {
-                row["transcript_error"] = json!("TRANSCRIBE_FAILED");
+            Ok(Err(error)) => {
+                if let Some(code) = read_error(&error) {
+                    row["transcript_error"] = json!(code);
+                }
                 return;
             }
             Err(_) => {
@@ -343,12 +375,9 @@ pub async fn enrich(app: &App, account: &Account, row: &mut Value, args: &Value)
         row["transcript_error"] = json!("STALE_RECORDING");
         return;
     }
-    row["transcript"] = data["text"].clone();
-    if args["include"]
-        .as_array()
-        .is_some_and(|list| list.iter().any(|s| s == "transcript_source"))
-    {
-        row["transcript_source"] = data["origin"].clone()
+    row["transcript"] = data["text"].take();
+    if args.includes(Include::TranscriptSource) {
+        row["transcript_source"] = data["origin"].take();
     }
 }
 

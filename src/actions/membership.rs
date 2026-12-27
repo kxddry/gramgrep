@@ -1,41 +1,61 @@
 use super::*;
+use crate::catalog::Peer as Chat;
 use grammers_client::peer::Peer;
-use regex::Regex;
-use std::sync::LazyLock;
 
-pub(super) fn invite(chat: &Value) -> Result<Option<&str>> {
-    static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r"(?i)^(?:(?:https?://)?(?:www\.)?(?:t\.me|telegram\.(?:me|dog))/(?:\+|(?:joinchat|addlist)(?:/|$|[?#]))|tg://join(?:[?#]|$))"
-    ).unwrap()
-    });
-    static WEB: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r"(?i)^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.(?:me|dog))/(?:\+|joinchat/)([a-zA-Z0-9_-]+)/?(?:[?#].*)?$"
-    ).unwrap()
-    });
+pub(super) fn invite(chat: Option<&Chat>) -> Result<Option<&str>> {
     const INVALID: &str = "INVALID_ARGUMENT: invalid Telegram invite link";
-    let raw = chat.as_str().unwrap_or_default().trim();
-    if !PREFIX.is_match(raw) {
+    let Some(Chat::Name(name)) = chat else {
         return Ok(None);
-    }
-    if let Some(web) = WEB.captures(raw) {
-        let hash = web.get(1).context(INVALID)?.as_str();
-        ensure!(hash.is_ascii(), "{INVALID}");
-        return Ok(Some(hash));
-    }
-    let (scheme, query) = raw.split_once('?').context(INVALID)?;
-    ensure!(scheme.eq_ignore_ascii_case("tg://join"), "{INVALID}");
-    let query = query.split('#').next().unwrap_or_default();
-    let mut hashes = query
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .filter(|(k, _)| k.eq_ignore_ascii_case("invite"))
-        .map(|(_, v)| v);
-    let hash = hashes.next().context(INVALID)?;
+    };
+    // Keep the hash byte-exact. URL normalization could change a path or
+    // decode an otherwise invalid token before a membership change.
+    let raw = name.trim();
+    let link = raw.split('#').next().unwrap_or_default();
+    let (address, query) = link.split_once('?').unwrap_or((link, ""));
+    let hash = if address.eq_ignore_ascii_case("tg://join") {
+        let mut hashes = query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .filter(|(k, _)| k.eq_ignore_ascii_case("invite"))
+            .map(|(_, v)| v);
+        let hash = hashes.next().context(INVALID)?;
+        ensure!(hashes.next().is_none(), "{INVALID}");
+        hash
+    } else {
+        let web = match address.split_once("://") {
+            Some((scheme, rest))
+                if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+            {
+                rest
+            }
+            _ => address,
+        };
+        let Some((host, path)) = web.split_once('/') else {
+            return Ok(None);
+        };
+        let host = host.to_ascii_lowercase();
+        if !matches!(
+            host.strip_prefix("www.").unwrap_or(&host),
+            "t.me" | "telegram.me" | "telegram.dog"
+        ) {
+            return Ok(None);
+        }
+        let path = path.strip_suffix('/').unwrap_or(path);
+        let hash = if let Some(hash) = path.strip_prefix('+') {
+            hash
+        } else {
+            let (kind, hash) = path.split_once('/').unwrap_or((path, ""));
+            ensure!(!kind.eq_ignore_ascii_case("addlist"), "{INVALID}");
+            if !kind.eq_ignore_ascii_case("joinchat") {
+                return Ok(None);
+            }
+            hash
+        };
+        ensure!(!raw.contains('\n'), "{INVALID}");
+        hash
+    };
     ensure!(
-        hashes.next().is_none()
-            && !hash.is_empty()
+        !hash.is_empty()
             && hash
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
@@ -68,17 +88,28 @@ fn joined_peer(response: e::Updates, expected: Option<PeerId>) -> Option<e::Chat
 
 async fn check_invite(op: &Mutation<'_>, hash: &str) -> Option<e::Chat> {
     op.app.charge(&op.account.label, "dialogs", None).ok()?;
-    match op
+    let response = op
         .account
         .client
         .invoke(&rpc::CheckChatInvite {
             hash: hash.to_owned(),
         })
-        .await
-        .ok()?
-    {
-        e::ChatInvite::Already(v) => Some(v.chat),
-        _ => None,
+        .await;
+    invite_chat(op, response)
+}
+
+fn invite_chat(
+    op: &Mutation<'_>,
+    response: Result<e::ChatInvite, InvocationError>,
+) -> Option<e::Chat> {
+    match response {
+        Ok(e::ChatInvite::Already(v)) => Some(v.chat),
+        Ok(_) => None,
+        Err(error) => {
+            // The join already succeeded. Only the follow-up lookup failed.
+            op.app.rpc_error(op.account, &error.into());
+            None
+        }
     }
 }
 
@@ -178,14 +209,14 @@ pub(super) async fn join(
 
 pub(super) async fn change(op: &Mutation<'_>, chat: Target, data: &mut Value) -> Result<()> {
     let peer = chat.peer;
-    if op.action != "leave" {
+    if op.operation != Operation::Triage(TriageAction::Leave) {
         ensure!(
             peer.id.kind() == PeerKind::User
                 && chat.cid != op.account.user_id
                 && peer.id.bare_id().is_some(),
             "INVALID_ARGUMENT: choose a user or bot other than the current account"
         );
-        let blocked = op.action == "block";
+        let blocked = op.operation == Operation::Triage(TriageAction::Block);
         if blocked {
             op.toggle(&grammers_client::tl::functions::contacts::Block {
                 id: peer.into(),
@@ -239,6 +270,29 @@ pub(super) async fn change(op: &Mutation<'_>, chat: Target, data: &mut Value) ->
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn optional_invite_lookup_still_enforces_account_flood_wait() -> Result<()> {
+        let (_dir, app, account) = offline("").await?;
+        let op = Mutation {
+            app: &app,
+            account: &account,
+            operation: Operation::Triage(TriageAction::Join),
+            cid: None,
+        };
+        let wait = InvocationError::Rpc(
+            t::RpcError {
+                error_code: 420,
+                error_message: "FLOOD_WAIT_42".into(),
+            }
+            .into(),
+        );
+        assert!(invite_chat(&op, Err(wait)).is_none());
+        let err = app.charge(&account.label, "write", None).unwrap_err();
+        assert_eq!(crate::failure(&err)["error"]["code"], "FLOOD_WAIT");
+        app.charge("another", "write", None)?;
+        Ok(())
+    }
+
     #[test]
     fn invite_links_have_one_exact_hash_and_errors_are_redacted() -> Result<()> {
         for url in [
@@ -246,8 +300,10 @@ mod tests {
             "t.me/joinchat/Private_1-2/",
             "tg://join?invite=Private_1-2",
             "https://telegram.me/+Private_1-2",
+            "HTTP://WWW.Telegram.DOG/JoinChat/Private_1-2/#anchor",
+            "TG://JOIN?other=1&Invite=Private_1-2#anchor",
         ] {
-            assert_eq!(invite(&json!(url))?, Some("Private_1-2"));
+            assert_eq!(invite(Some(&Chat::Name(url.into())))?, Some("Private_1-2"));
         }
         for bad in [
             "https://t.me/+",
@@ -256,15 +312,21 @@ mod tests {
             "tg://join?invite=Private&invite=second",
             "tg://join",
             "t.me/joinchat/",
+            "https://t.me/+Private%20",
+            "https://t.me/joinchat/Private/../other",
+            "tg://join?invite=Private&Invite=second",
+            "tg://join?invite=Private%2d",
         ] {
             assert!(
-                !invite(&json!(bad))
+                !invite(Some(&Chat::Name(bad.into())))
                     .unwrap_err()
                     .to_string()
                     .contains("Private")
             );
         }
-        assert!(invite(&json!("t.me/channel"))?.is_none());
+        assert!(invite(Some(&Chat::Name("t.me/channel".into())))?.is_none());
+        assert!(invite(Some(&Chat::Id(7)))?.is_none());
+        assert!(invite(None)?.is_none());
         Ok(())
     }
 }

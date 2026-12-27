@@ -16,6 +16,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const MAX_ACTIVE: usize = 8;
+const MAX_ALBUM_SIZE: usize = 10;
 const IDLE: Duration = Duration::from_secs(300);
 const INVALID: &str = "INVALID_UPLOAD: expired, in use, consumed or changed upload";
 
@@ -30,44 +31,35 @@ fn upload_error(err: std::io::Error) -> anyhow::Error {
     }
     anyhow::anyhow!("UPLOAD_FAILED: file transfer failed")
 }
-pub(super) fn paths(a: &Value) -> Result<Vec<&str>> {
-    let paths = match (&a["file_path"], &a["file_paths"]) {
-        (Value::Null, Value::Null) => vec![],
-        (Value::String(p), Value::Null) => vec![p.as_str()],
-        (Value::Null, Value::Array(v)) if (2..=10).contains(&v.len()) => v
-            .iter()
-            .map(|p| p.as_str().context("INVALID_ARGUMENT: invalid album path"))
-            .collect::<Result<Vec<_>>>()?,
-        _ => bail!("INVALID_ARGUMENT: use file_path or 2-10 file_paths"),
+pub(super) fn paths(a: &Send) -> Result<&[String]> {
+    let paths: &[String] = match (a.file_path.as_ref(), a.file_paths.as_deref()) {
+        (None, None) => &[],
+        (Some(path), None) => std::slice::from_ref(path),
+        (None, Some(paths)) if (2..=MAX_ALBUM_SIZE).contains(&paths.len()) => paths,
+        _ => bail!("INVALID_ARGUMENT: use file_path or 2-{MAX_ALBUM_SIZE} file_paths"),
     };
     ensure!(
         paths.iter().all(|p| !p.trim().is_empty()),
         "INVALID_ARGUMENT: empty path"
     );
-    let mode = a["file_mode"].as_str().unwrap_or("auto");
+    let auto = matches!(a.file_mode, None | Some(FileMode::Auto));
     ensure!(
-        matches!(mode, "auto" | "video" | "document"),
-        "INVALID_ARGUMENT: unknown file_mode"
-    );
-    ensure!(
-        !paths.is_empty() || mode == "auto" && a["upload_id"].is_null(),
+        !paths.is_empty() || auto && a.upload_id.is_none(),
         "INVALID_ARGUMENT: attachment required"
     );
-    ensure!(
-        a["voice_note"] != true
-            || paths.len() == 1
-                && mode == "auto"
-                && matches!(
-                    Path::new(paths[0])
-                        .extension()
-                        .and_then(|v| v.to_str())
-                        .unwrap_or_default()
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "ogg" | "opus" | "oga"
-                ),
-        "INVALID_ARGUMENT: voice_note requires one OGG/Opus file"
-    );
+    if a.voice_note == Some(true) {
+        let extension = a
+            .file_path
+            .as_deref()
+            .and_then(|path| Path::new(path).extension())
+            .and_then(|ext| ext.to_str());
+        ensure!(
+            auto && extension.is_some_and(|ext| ["ogg", "opus", "oga"]
+                .iter()
+                .any(|e| ext.eq_ignore_ascii_case(e))),
+            "INVALID_ARGUMENT: voice_note requires one OGG/Opus file"
+        );
+    }
     Ok(paths)
 }
 
@@ -258,28 +250,36 @@ struct Source {
     size: usize,
     video: Option<probe::Video>,
 }
+fn request_digest(account: &Account, target: Target, args: &Send) -> Result<Sha256> {
+    // Bind every argument except the continuation itself, including future options.
+    let mut request = args.clone();
+    request.upload_id = None;
+    let mut digest = Sha256::new();
+    serde_json::to_writer(
+        &mut digest,
+        &(
+            &account.label,
+            account.user_id,
+            target.cid,
+            target.topic,
+            request,
+        ),
+    )?;
+    Ok(digest)
+}
 pub(super) async fn prepare(
     app: &App,
     account: &Account,
-    a: &Value,
+    a: &Send,
     target: Target,
-    paths: Vec<&str>,
+    paths: &[String],
     started: std::time::Instant,
 ) -> Result<Preparation> {
     ensure!(
         app.config.allow_upload,
         "FILE_SEND_DISABLED: explicit send capability required"
     );
-    let mut args = a.clone();
-    args.as_object_mut().context(INVALID)?.remove("upload_id");
-    let mut digest = Sha256::new();
-    digest.update(serde_json::to_vec(&(
-        &account.label,
-        account.user_id,
-        target.cid,
-        target.topic,
-        args,
-    ))?);
+    let mut digest = request_digest(account, target, a)?;
     let mut files = vec![];
     for path in paths {
         let file = crate::transfer::upload(&app.config, path)?;
@@ -300,26 +300,21 @@ pub(super) async fn prepare(
         });
     }
     let scope = digest.finalize().into();
-    let mode = a["file_mode"].as_str().unwrap_or("auto").to_owned();
-    let voice = a["voice_note"] == true;
-    let lease = app.uploads.acquire(a["upload_id"].as_str(), scope, || {
+    let lease = app.uploads.acquire(a.upload_id.as_deref(), scope, || {
         let progress = Arc::new(Mutex::new(Progress {
             index: 1,
             bytes: 0,
             total: files[0].size,
         }));
-        let task = tokio::spawn(stage(
-            Worker {
-                decoder: app.decoder.clone(),
-                limits: app.limits.clone(),
-            },
-            account.clone(),
-            target.peer,
-            files,
-            mode,
-            voice,
-            progress.clone(),
-        ));
+        let worker = Worker::new(app, account);
+        let mode = a.file_mode.unwrap_or(FileMode::Auto);
+        let voice = a.voice_note.unwrap_or_default();
+        let shared = progress.clone();
+        let task = tokio::spawn(async move {
+            stage(&worker, target.peer, files, mode, voice, shared)
+                .await
+                .map_err(|error| worker.observe(error))
+        });
         Ticket { task, progress }
     })?;
     let secs = app.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as f64;
@@ -331,23 +326,59 @@ pub(super) async fn prepare(
 // An idle ticket owns its worker. Capturing App here would keep that
 // same ticket and its open files alive after the last server handle drops.
 struct Worker {
+    account: Account,
+    accounts: Arc<crate::runtime::Pool>,
     decoder: Arc<tokio::sync::Semaphore>,
     limits: Arc<crate::rate::Limits>,
 }
+
+#[derive(Debug)]
+pub(crate) struct ObservedUploadRpc;
+
+impl std::fmt::Display for ObservedUploadRpc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UPLOAD_FAILED: Telegram RPC failed")
+    }
+}
+
+impl Worker {
+    fn new(app: &App, account: &Account) -> Self {
+        Self {
+            account: account.clone(),
+            accounts: app.accounts.clone(),
+            decoder: app.decoder.clone(),
+            limits: app.limits.clone(),
+        }
+    }
+
+    // The ticket may never be resumed, or may be resumed by another session.
+    fn observe(&self, error: anyhow::Error) -> anyhow::Error {
+        if matches!(
+            error.downcast_ref::<grammers_client::InvocationError>(),
+            Some(grammers_client::InvocationError::Rpc(_))
+        ) {
+            self.accounts.rpc_error(&self.limits, &self.account, &error);
+            error.context(ObservedUploadRpc)
+        } else {
+            error
+        }
+    }
+}
+
 async fn stage(
-    worker: Worker,
-    account: Account,
+    worker: &Worker,
     p: PeerRef,
     mut files: Vec<Source>,
-    mode: String,
+    mode: FileMode,
     voice: bool,
     progress: Shared,
 ) -> Result<Staged> {
+    let account = &worker.account;
     let mut staged = Staged::default();
     let album = files.len() > 1;
     for (i, src) in files.iter_mut().enumerate() {
         let mime = mime_guess::from_path(&src.name).first_or_octet_stream();
-        if mode == "video" || mode == "auto" && mime.type_() == "video" {
+        if mode == FileMode::Video || mode == FileMode::Auto && mime.type_() == "video" {
             *progress.lock().unwrap() = Progress {
                 index: i + 1,
                 bytes: 0,
@@ -407,7 +438,7 @@ async fn stage(
             .map_err(upload_error)?
             .raw;
         let mut media =
-            if mode == "auto" && matches!(mime_type.as_str(), "image/jpeg" | "image/png") {
+            if mode == FileMode::Auto && matches!(mime_type.as_str(), "image/jpeg" | "image/png") {
                 t::InputMediaUploadedPhoto {
                     file,
                     spoiler: false,
@@ -430,7 +461,7 @@ async fn stage(
                     mime_type,
                     attributes,
                     nosound_video: src.video.is_some(),
-                    force_file: mode == "document",
+                    force_file: mode == FileMode::Document,
                     spoiler: false,
                     stickers: None,
                     video_cover: None,
@@ -509,33 +540,181 @@ fn reference(m: e::MessageMedia) -> Result<e::InputMedia> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn wrapped_upload_flood_wait_retains_retry_after() {
+    #[tokio::test]
+    async fn wrapped_upload_flood_wait_retains_retry_after() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = crate::Config::from_values(Default::default(), &dir.path().join("offline.env"))?;
+        let app = App::start(cfg, true).await?;
+        let worker = Worker::new(&app, &Account::offline("default", 7));
         let rpc = grammers_client::InvocationError::Rpc(grammers_client::sender::RpcError {
             code: 420,
             name: "FLOOD_WAIT".into(),
             value: Some(37),
             caused_by: None,
         });
-        let err = upload_error(std::io::Error::other(rpc));
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let scope = [7; 32];
+        let lease = app.uploads.acquire(None, scope, || Ticket {
+            progress: Default::default(),
+            task: tokio::spawn(async move {
+                let err = worker.observe(upload_error(std::io::Error::other(rpc)));
+                let _ = done.send(());
+                Err(err)
+            }),
+        })?;
+        let progress = lease.pause(app.stop.clone());
+        finished.await?;
+        assert!(app.limits.cooling_down("default"));
+        let resumed =
+            app.uploads
+                .acquire(progress["upload_id"].as_str(), scope, || unreachable!())?;
+        let err = resumed
+            .wait(Duration::from_secs(1), &app.stop)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.is::<ObservedUploadRpc>());
         let failure = crate::failure(&err);
         assert_eq!(failure["error"]["code"], "FLOOD_WAIT");
         assert_eq!(failure["error"]["retry_after_sec"], 37);
+        assert_eq!(failure["error"]["detail"]["sent"], false);
+        Ok(())
     }
     #[test]
-    fn validate_album_and_voice() {
+    fn validate_album_and_voice() -> Result<()> {
         for a in [
-            json!({"file_paths":["a"]}),
-            json!({"file_paths":["a","b"],"file_path":"x"}),
-            json!({"voice_note":true,"file_path":"clip.mp4"}),
-            json!({"upload_id":"x"}),
-            json!({"file_mode":"video"}),
+            json!({"chat":7,"file_paths":["a"]}),
+            json!({"chat":7,"file_paths":["a","b"],"file_path":"x"}),
+            json!({"chat":7,"file_paths":["a"," "]}),
+            json!({"chat":7,"file_paths":vec!["a"; MAX_ALBUM_SIZE + 1]}),
+            json!({"chat":7,"voice_note":true,"file_path":"clip.mp4"}),
+            json!({"chat":7,"voice_note":true,"file_paths":["a.ogg","b.ogg"]}),
+            json!({"chat":7,"voice_note":true,"file_path":"note.ogg","file_mode":"document"}),
+            json!({"chat":7,"upload_id":"x"}),
+            json!({"chat":7,"file_mode":"video"}),
         ] {
-            assert!(paths(&a).is_err())
+            assert!(paths(&serde_json::from_value(a)?).is_err())
         }
-        assert!(paths(&json!({"voice_note":true,"file_path":"note.ogg"})).is_ok());
-        assert_eq!(paths(&json!({"file_paths":["a","b"]})).unwrap(), ["a", "b"]);
+        for path in ["note.ogg", "note.OPUS", "note.Oga"] {
+            let args =
+                serde_json::from_value(json!({"chat":7,"voice_note":true,"file_path":path}))?;
+            assert_eq!(paths(&args)?, [path]);
+        }
+        let album = serde_json::from_value(json!({"chat":7,"file_paths":["a","b"]}))?;
+        assert_eq!(paths(&album)?, ["a", "b"]);
+        Ok(())
     }
+
+    #[tokio::test]
+    async fn resume_binds_request_and_resolved_destination_except_for_token() -> Result<()> {
+        let account = Account::offline("default", 7);
+        let target = Target::offline(PeerId::channel(10).unwrap(), Some(20));
+        let args: Send = serde_json::from_value(json!({
+            "chat":"alias", "file_paths":["a","b"], "text":"caption", "reply_to":3,
+            "quote":"exact", "quote_offset":2, "schedule_at":"2030-01-01T04:05Z"
+        }))?;
+        let key = |ac: &Account, dest: Target, req: &Send| {
+            request_digest(ac, dest, req).unwrap().finalize()
+        };
+        let original = key(&account, target, &args);
+        let resumed = Send {
+            upload_id: Some("resume".into()),
+            ..args
+        };
+        assert_eq!(original, key(&account, target, &resumed));
+        for changed in [
+            Send {
+                text: Some("edit".into()),
+                ..resumed.clone()
+            },
+            Send {
+                file_paths: Some(vec!["b".into(), "a".into()]),
+                ..resumed.clone()
+            },
+            Send {
+                file_mode: Some(FileMode::Document),
+                ..resumed.clone()
+            },
+            Send {
+                quote_offset: Some(0),
+                ..resumed.clone()
+            },
+            Send {
+                schedule_at: None,
+                ..resumed.clone()
+            },
+            Send {
+                clear_draft: Some(true),
+                ..resumed.clone()
+            },
+        ] {
+            assert_ne!(original, key(&account, target, &changed));
+        }
+        for other in [Account::offline("work", 7), Account::offline("default", 8)] {
+            assert_ne!(original, key(&other, target, &resumed));
+        }
+        for dest in [
+            Target::offline(PeerId::channel(11).unwrap(), Some(20)),
+            Target::offline(PeerId::channel(10).unwrap(), Some(25)),
+        ] {
+            assert_ne!(original, key(&account, dest, &resumed));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn resume_rechecks_the_file_even_when_staging_has_finished() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = crate::Config::from_values(
+            [
+                ("TELEGRAM_EXPOSED_TOOLS".into(), "send".into()),
+                (
+                    "TELEGRAM_ALLOWED_ROOTS".into(),
+                    dir.path().display().to_string(),
+                ),
+            ]
+            .into(),
+            &dir.path().join("offline.env"),
+        )?;
+        let app = App::start(cfg, true).await?;
+        let account = Account::offline("default", 7);
+        let target = Target::offline(PeerId::user(7).unwrap(), None);
+        let file = dir.path().join("test.txt");
+        let mut args: Send = serde_json::from_value(json!({"chat":7,"file_path":file}))?;
+        for changed in [false, true] {
+            std::fs::write(&file, b"initial")?;
+            let mut digest = request_digest(&account, target, &args)?;
+            digest.update(identity(&File::open(&file)?)?);
+            let ticket = app
+                .uploads
+                .acquire(None, digest.finalize().into(), || Ticket {
+                    progress: Default::default(),
+                    task: tokio::spawn(async { Ok(Staged::default()) }),
+                })?;
+            args.upload_id = Some(
+                ticket.pause(app.stop.clone())["upload_id"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+            );
+            if changed {
+                std::fs::write(&file, b"changed contents")?;
+            }
+            let result =
+                prepare(&app, &account, &args, target, paths(&args)?, Instant::now()).await;
+            if changed {
+                assert_eq!(
+                    crate::failure(&result.err().unwrap())["error"]["code"],
+                    "INVALID_UPLOAD"
+                );
+            } else {
+                assert!(matches!(result?, Preparation::Ready(_, _)));
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn idle_upload_is_private_to_its_server_and_does_not_keep_it_alive() {
         let scope = [11; 32];

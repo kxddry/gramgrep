@@ -47,6 +47,65 @@ async fn mirror_batch() -> Result<()> {
 }
 
 #[tokio::test]
+async fn sql_preserves_scalar_values_and_prefers_exact_parameter_names() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = App::start(profile(dir.path(), &[])?, true).await?;
+    let named = app
+        .call(
+            "sql",
+            json!({
+                "sql":"SELECT :id, @id, :id, $text",
+                "params":{"id":42, "@id":null, "text":"'; SELECT 2"}
+            }),
+        )
+        .await?;
+    assert_eq!(named.data["rows"], json!([[42, null, 42, "'; SELECT 2"]]));
+
+    let positional = app
+        .call(
+            "sql",
+            json!({
+                "sql":"SELECT ?2, ?1, ?3, ?4 FROM (SELECT 1 UNION ALL SELECT 2)",
+                "params":[true, false, i64::MIN, 1.5],
+                "max_rows":1
+            }),
+        )
+        .await?;
+    assert_eq!(positional.data["rows"], json!([[0, 1, i64::MIN, 1.5]]));
+    assert_eq!(positional.meta["returned"], 1);
+    assert_eq!(positional.meta["truncated"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sql_rejects_missing_mismatched_and_non_scalar_parameters() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = App::start(profile(dir.path(), &[])?, true).await?;
+    for (args, code) in [
+        (json!({"sql":"SELECT ?"}), "SQL_INVALID"),
+        (json!({"sql":"SELECT ?", "params":[1,2]}), "SQL_INVALID"),
+        (json!({"sql":"SELECT ?", "params":{"id":1}}), "SQL_INVALID"),
+        (
+            json!({"sql":"SELECT :id", "params":{"other":1}}),
+            "SQL_INVALID",
+        ),
+        (json!({"sql":"SELECT ?", "params":[[]]}), "INVALID_ARGUMENT"),
+        (
+            json!({"sql":"SELECT :id", "params":{"id":{}}}),
+            "INVALID_ARGUMENT",
+        ),
+        (
+            json!({"sql":"SELECT ?", "params":[u64::MAX]}),
+            "INVALID_ARGUMENT",
+        ),
+    ] {
+        let err = app.call("sql", args).await.err().unwrap();
+        assert_eq!(failure(&err)["error"]["code"], code, "{err}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn restricted_discovery_and_dispatch_agree() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let cfg = profile(
@@ -120,6 +179,8 @@ async fn tool_contracts_are_closed_and_compact() -> Result<()> {
     }
     for (name, args) in [
         ("health", json!({"check_updates":"false"})),
+        ("sql", json!({"sql":"SELECT ?", "params":42})),
+        ("sql", json!({"sql":"SELECT 1", "max_rows":-1})),
         ("send", json!({"chat":"me","silent":1})),
         ("forward", json!({"chat":true,"to_chat":42})),
         ("triage", json!({"action":"other"})),
@@ -154,23 +215,31 @@ fn rejects_ambiguous_permissions_and_session_paths() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(12))]
     #[test]
-    fn deleted_rows_stay_deleted_after_stale_backfill(ops in prop::collection::vec((1..6i32,any::<bool>()),1..32)){
-        let dir=tempfile::tempdir().unwrap();
-        let db=tdotme::mirror::Mirror::open(dir.path()).unwrap();
-        let cfg=profile(dir.path(),&[]).unwrap();
-        let mut state=BTreeMap::new();
-        for (id,delete) in ops {
+    fn deleted_rows_stay_deleted_after_stale_backfill(
+        ops in prop::collection::vec((1..6i32, any::<bool>()), 1..32)
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = profile(dir.path(), &[]).unwrap();
+        let app = runtime.block_on(App::start(cfg, true)).unwrap();
+        let mut state = BTreeMap::new();
+        for (id, delete) in ops {
             if delete {
-                db.delete("a",101,&[id]).unwrap();
-                state.insert(id,true);
+                app.mirror.delete("a", 101, &[id]).unwrap();
+                state.insert(id, true);
             } else {
-                db.upsert_messages("a",&[json!({"chat_id":101,"id":id,"text":"needle","date_utc":"2026-01-01T00:00:00Z"})]).unwrap();
+                app.mirror.upsert_messages("a", &[json!({
+                    "chat_id":101, "id":id, "text":"needle", "date_utc":"2026-01-01T00:00:00Z"
+                })]).unwrap();
                 state.entry(id).or_insert(false);
             }
         }
-        let expected:Vec<_>=state.into_iter().filter(|(_,dead)|!*dead).map(|(id,_)|json!([id])).collect();
-        let out=db.query(&json!({"sql":"SELECT msg_id FROM messages m JOIN messages_fts f ON m.rowid=f.rowid WHERE messages_fts MATCH 'needle' AND NOT is_deleted ORDER BY msg_id"}),&cfg).unwrap();
-        prop_assert_eq!(&out.data["rows"],&Value::Array(expected));
+        let expected = state.into_iter().filter(|(_, dead)| !*dead).map(|(id, _)| json!([id])).collect();
+        let out = runtime.block_on(app.call("sql", json!({
+            "sql":"SELECT msg_id FROM messages m JOIN messages_fts f ON m.rowid=f.rowid
+                   WHERE messages_fts MATCH 'needle' AND NOT is_deleted ORDER BY msg_id"
+        }))).unwrap();
+        prop_assert_eq!(&out.data["rows"], &Value::Array(expected));
     }
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use TriageAction::*;
 use chrono::{DateTime, Utc};
 use grammers_client::tl::functions::{account, folders as dialog_folders};
 use rusqlite::params;
@@ -6,29 +7,23 @@ use rusqlite::params;
 const MAX_FOLDER_TITLE: usize = 12;
 const MAX_TOPIC_TITLE: usize = 128;
 
-fn allowed(action: &str) -> Result<&'static [&'static str]> {
-    Ok(match action {
-        "mark_read" => &["topic_id", "max_id", "what"],
-        "mute" => &["topic_id", "enabled", "until"],
-        "unread_mark" | "archive" | "pin_dialog" => &["enabled"],
-        "join" | "leave" | "block" | "unblock" | "clear_alias" => &[],
-        "create_topic" | "create_folder" => &["title"],
-        "rename_topic" => &["topic_id", "title"],
-        "close_topic" | "pin_topic" => &["topic_id", "enabled"],
-        "folder_add" | "folder_remove" | "delete_folder" => &["folder_id"],
-        "rename_folder" => &["folder_id", "title"],
-        "set_alias" => &["alias"],
-        _ => bail!("INVALID_ARGUMENT: unsupported triage action"),
-    })
+fn validate_fields(args: &Triage) -> Result<()> {
+    check_fields!(args, Triage {
+        chat, account;
+        topic_id => MarkRead | Mute | RenameTopic | CloseTopic | PinTopic,
+        max_id => MarkRead,
+        what => MarkRead,
+        enabled => Mute | UnreadMark | Archive | PinDialog | CloseTopic | PinTopic,
+        until => Mute,
+        title => CreateTopic | CreateFolder | RenameTopic | RenameFolder,
+        folder_id => FolderAdd | FolderRemove | DeleteFolder | RenameFolder,
+        alias => SetAlias,
+    });
+    Ok(())
 }
 
-fn title(args: &Value, action: &str) -> Result<String> {
-    let title = args["title"].as_str().unwrap_or_default();
-    let limit = if action.ends_with("_folder") {
-        MAX_FOLDER_TITLE
-    } else {
-        MAX_TOPIC_TITLE
-    };
+fn title(value: Option<&str>, limit: usize) -> Result<String> {
+    let title = value.unwrap_or_default();
     ensure!(
         !title.is_empty() && title == record::name(title) && title.chars().count() <= limit,
         "INVALID_ARGUMENT: supply a nonempty title of up to {limit} characters"
@@ -36,8 +31,8 @@ fn title(args: &Value, action: &str) -> Result<String> {
     Ok(title.to_owned())
 }
 
-fn alias(value: &Value) -> Result<&str> {
-    let name = value.as_str().unwrap_or_default();
+fn alias(value: Option<&str>) -> Result<&str> {
+    let name = value.unwrap_or_default();
     ensure!(
         !name.is_empty()
             && record::name(name) == name
@@ -53,11 +48,11 @@ fn alias(value: &Value) -> Result<&str> {
     Ok(name)
 }
 
-fn change_alias(op: &Mutation<'_>, chat: Target, args: &Value, data: &mut Value) -> Result<()> {
+fn change_alias(op: &Mutation<'_>, chat: Target, args: &Triage, data: &mut Value) -> Result<()> {
     let mirror = &op.app.mirror;
     let label = &op.account.label;
-    if op.action == "set_alias" {
-        let name = alias(&args["alias"])?;
+    if args.action == SetAlias {
+        let name = alias(args.alias.as_deref())?;
         op.begin()?;
         mirror.set_alias(label, chat.cid, Some(name))?;
         data["alias"] = json!(name);
@@ -72,13 +67,12 @@ fn change_alias(op: &Mutation<'_>, chat: Target, args: &Value, data: &mut Value)
     Ok(())
 }
 
-fn mute_until(enabled: bool, until: &Value) -> Result<i32> {
-    if until.is_null() {
+fn mute_until(enabled: bool, until: Option<&str>) -> Result<i32> {
+    let Some(input) = until else {
         return Ok(if enabled { i32::MAX } else { 0 });
-    }
+    };
     const INVALID: &str =
         "INVALID_ARGUMENT: mute until requires a future ISO timestamp with timezone through 2038";
-    let input = until.as_str().context(INVALID)?;
     let dt = DateTime::parse_from_rfc3339(input)
         .or_else(|_| DateTime::parse_from_str(input, "%Y-%m-%dT%H:%M%#z"))
         .ok()
@@ -167,7 +161,7 @@ async fn topic(
     data: &mut Value,
 ) -> Result<()> {
     let peer = chat.peer.into();
-    if op.action == "create_topic" {
+    if op.operation == Operation::Triage(CreateTopic) {
         op.app
             .charge(&op.account.label, "dialogs", Some(chat.cid))?;
         let info = op.account.client.resolve_peer(chat.peer).await?;
@@ -190,7 +184,7 @@ async fn topic(
         return Ok(());
     }
     let topic_id = chat.topic.context("INVALID_ARGUMENT: topic_id required")?;
-    let patch = if op.action == "pin_topic" {
+    let patch = if op.operation == Operation::Triage(PinTopic) {
         op.apply(&rpc::UpdatePinnedForumTopic {
             peer,
             topic_id,
@@ -208,7 +202,7 @@ async fn topic(
             peer,
             topic_id,
             title,
-            closed: (op.action == "close_topic").then_some(enabled),
+            closed: (op.operation == Operation::Triage(CloseTopic)).then_some(enabled),
             hidden: None,
             icon_emoji_id: None,
         })
@@ -223,13 +217,13 @@ async fn toggle(
     op: &Mutation<'_>,
     chat: Target,
     enabled: bool,
-    args: &Value,
+    args: &Triage,
     data: &mut Value,
 ) -> Result<()> {
     let peer = chat.peer.into();
-    let patch = match op.action {
-        "mute" => {
-            let mute = mute_until(enabled, &args["until"])?;
+    let patch = match args.action {
+        Mute => {
+            let mute = mute_until(enabled, args.until.as_deref())?;
             let peer = match chat.topic {
                 Some(top_msg_id) => t::InputNotifyForumTopic { peer, top_msg_id }.into(),
                 None => t::InputNotifyPeer { peer }.into(),
@@ -249,7 +243,7 @@ async fn toggle(
             data["until"] = json!(enabled.then(|| record::iso(mute)));
             json!({"is_muted":enabled})
         }
-        "archive" => {
+        Archive => {
             let folder_peers = vec![
                 t::InputFolderPeer {
                     peer,
@@ -261,7 +255,7 @@ async fn toggle(
                 .await?;
             json!({"is_archived":enabled})
         }
-        "pin_dialog" => {
+        PinDialog => {
             op.toggle(&rpc::ToggleDialogPin {
                 peer: t::InputDialogPeer { peer }.into(),
                 pinned: enabled,
@@ -269,7 +263,7 @@ async fn toggle(
             .await?;
             json!({"is_pinned":enabled})
         }
-        "unread_mark" => {
+        UnreadMark => {
             op.toggle(&rpc::MarkDialogUnread {
                 peer: t::InputDialogPeer { peer }.into(),
                 parent_peer: None,
@@ -288,29 +282,33 @@ async fn toggle(
     Ok(())
 }
 
-pub async fn triage(app: &App, account: &Account, args: &Value) -> Result<Output> {
-    grant(app, "triage")?;
-    let action = action(args)?;
-    let keys = allowed(action)?;
-    fields(args, keys)?;
-    let title = keys
-        .contains(&"title")
-        .then(|| title(args, action))
-        .transpose()?;
-    let folder_id = keys
-        .contains(&"folder_id")
-        .then(|| id(&args["folder_id"]))
-        .transpose()?;
-    let enabled = args["enabled"].as_bool().unwrap_or(true);
-    let tid = optional_id(&args["topic_id"])?;
-    let invite = if action == "join" {
-        membership::invite(&args["chat"])?
+pub(crate) async fn triage(app: &App, account: &Account, args: &Triage) -> Result<Output> {
+    let action = args.action;
+    let operation = Operation::Triage(action);
+    grant(app, operation.tool())?;
+    validate_fields(args)?;
+    let title = match action {
+        CreateFolder | RenameFolder => Some(title(args.title.as_deref(), MAX_FOLDER_TITLE)?),
+        CreateTopic | RenameTopic => Some(title(args.title.as_deref(), MAX_TOPIC_TITLE)?),
+        _ => None,
+    };
+    let folder_id = optional_id(args.folder_id)?;
+    if matches!(
+        action,
+        FolderAdd | FolderRemove | DeleteFolder | RenameFolder
+    ) {
+        ensure!(folder_id.is_some(), "{INVALID_ID}");
+    }
+    let enabled = args.enabled.unwrap_or(true);
+    let tid = optional_id(args.topic_id)?;
+    let invite = if action == Join {
+        membership::invite(args.chat.as_ref())?
     } else {
         None
     };
-    let target = if matches!(action, "rename_folder" | "delete_folder") {
+    let target = if matches!(action, RenameFolder | DeleteFolder) {
         ensure!(
-            args["chat"].is_null(),
+            args.chat.is_none(),
             "INVALID_ARGUMENT: use folder_id without chat"
         );
         None
@@ -321,14 +319,17 @@ pub async fn triage(app: &App, account: &Account, args: &Value) -> Result<Output
         );
         None
     } else {
-        Some(Target::resolve(app, account, &args["chat"], tid).await?)
+        let chat = args
+            .chat
+            .as_ref()
+            .context("INVALID_ARGUMENT: chat required")?;
+        Some(Target::resolve(app, account, chat, tid).await?)
     };
     let cid = target.map(|t| t.cid);
     let op = Mutation {
         app,
         account,
-        tool: "triage",
-        action,
+        operation,
         cid,
     };
     let mut data = json!({"action":action});
@@ -338,23 +339,26 @@ pub async fn triage(app: &App, account: &Account, args: &Value) -> Result<Output
     if let Some(tid) = tid {
         data["topic_id"] = json!(tid);
     }
-    if keys.contains(&"enabled") {
+    if matches!(
+        action,
+        Mute | Archive | PinDialog | UnreadMark | PinTopic | CloseTopic
+    ) {
         data["enabled"] = json!(enabled);
     }
-    if action == "join" {
-        membership::join(&op, target, invite, &mut data).await?;
-    } else if action.contains("folder") {
-        data["folder_id"] = json!(folders::change(&op, target, folder_id, title).await?);
-    } else {
-        let chat = target.context("INVALID_ARGUMENT: chat required")?;
-        match action {
-            "mark_read" => receipts::mark_read(&op, chat, args, &mut data).await?,
-            "leave" | "block" | "unblock" => membership::change(&op, chat, &mut data).await?,
-            "set_alias" | "clear_alias" => change_alias(&op, chat, args, &mut data)?,
-            "create_topic" | "rename_topic" | "pin_topic" | "close_topic" => {
-                topic(&op, chat, enabled, title, &mut data).await?
-            }
-            _ => toggle(&op, chat, enabled, args, &mut data).await?,
+    let chat = || target.context("INVALID_ARGUMENT: chat required");
+    match action {
+        Join => membership::join(&op, target, invite, &mut data).await?,
+        CreateFolder | RenameFolder | DeleteFolder | FolderAdd | FolderRemove => {
+            data["folder_id"] = json!(folders::change(&op, target, folder_id, title).await?);
+        }
+        MarkRead => receipts::mark_read(&op, chat()?, args, &mut data).await?,
+        Leave | Block | Unblock => membership::change(&op, chat()?, &mut data).await?,
+        SetAlias | ClearAlias => change_alias(&op, chat()?, args, &mut data)?,
+        CreateTopic | RenameTopic | PinTopic | CloseTopic => {
+            topic(&op, chat()?, enabled, title, &mut data).await?
+        }
+        Mute | Archive | PinDialog | UnreadMark => {
+            toggle(&op, chat()?, enabled, args, &mut data).await?
         }
     }
     Ok(Output::new(data))
@@ -445,7 +449,8 @@ mod tests {
             "folder_add",
             "set_alias",
         ] {
-            assert!(fields(&json!({"topic_id":7}), allowed(action)?).is_err());
+            let args = serde_json::from_value(json!({"action":action,"topic_id":7}))?;
+            assert!(validate_fields(&args).is_err());
         }
         for action in [
             "rename_topic",
@@ -454,9 +459,24 @@ mod tests {
             "mute",
             "mark_read",
         ] {
-            fields(&json!({"topic_id":7}), allowed(action)?)?;
+            let args = serde_json::from_value(json!({"action":action,"topic_id":7}))?;
+            validate_fields(&args)?;
         }
-        assert!(fields(&json!({"enabled":false}), allowed("leave")?).is_err());
+        for bad in [
+            json!({"action":"leave","enabled":false}),
+            json!({"action":"mute","what":[]}),
+            json!({"action":"block","alias":""}),
+            json!({"action":"clear_alias","alias":"Friends"}),
+            json!({"action":"mark_read","until":""}),
+            json!({"action":"rename_topic","folder_id":2}),
+            json!({"action":"delete_folder","title":"Friends"}),
+            json!({"action":"pin_topic","max_id":0}),
+        ] {
+            assert!(validate_fields(&serde_json::from_value(bad)?).is_err());
+        }
+        validate_fields(&serde_json::from_value(json!({
+            "action":"leave","enabled":null,"topic_id":null
+        }))?)?;
         Ok(())
     }
 
@@ -473,46 +493,59 @@ mod tests {
             "a\nb",
             " bad",
         ] {
-            assert!(alias(&json!(bad)).is_err());
+            assert!(alias(Some(bad)).is_err());
         }
-        assert_eq!(alias(&json!("Друзья"))?, "Друзья");
-        assert!(
-            title(
-                &json!({"title":"a".repeat(MAX_FOLDER_TITLE+1)}),
-                "create_folder"
-            )
-            .is_err()
-        );
-        assert_eq!(mute_until(false, &Value::Null)?, 0);
-        assert_eq!(mute_until(true, &Value::Null)?, i32::MAX);
+        assert_eq!(alias(Some("Друзья"))?, "Друзья");
+        assert!(title(Some(&"a".repeat(MAX_FOLDER_TITLE + 1)), MAX_FOLDER_TITLE).is_err());
+        assert_eq!(mute_until(false, None)?, 0);
+        assert_eq!(mute_until(true, None)?, i32::MAX);
         for bad in [
             "bad",
             "2024-01-01",
             "2100-01-01T12:00Z",
             "2037-01-01T12:00:00",
         ] {
-            assert!(mute_until(true, &json!(bad)).is_err());
+            assert!(mute_until(true, Some(bad)).is_err());
         }
         let future = Utc::now() + chrono::Duration::days(1);
         assert_eq!(
-            mute_until(true, &json!(future.to_rfc3339()))?,
+            mute_until(true, Some(&future.to_rfc3339()))?,
             future.timestamp() as i32
         );
-        assert!(mute_until(false, &json!(future.to_rfc3339())).is_err());
+        assert!(mute_until(false, Some(&future.to_rfc3339())).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn folder_edits_require_the_correct_scope_before_any_rpc() -> Result<()> {
+        let (_dir, app, account) = offline("TELEGRAM_EXPOSED_TOOLS=triage").await?;
+        for bad in [
+            json!({"action":"create_folder","title":"Team"}),
+            json!({"action":"create_folder","chat":7,"title":"a".repeat(MAX_FOLDER_TITLE+1)}),
+            json!({"action":"folder_add","chat":7}),
+            json!({"action":"folder_remove","folder_id":2}),
+            json!({"action":"folder_remove","chat":7,"folder_id":-2}),
+            json!({"action":"rename_folder","folder_id":2,"title":"Team","chat":7}),
+            json!({"action":"rename_folder","folder_id":2}),
+            json!({"action":"delete_folder","folder_id":2,"chat":7}),
+            json!({"action":"delete_folder","folder_id":0}),
+        ] {
+            let args = serde_json::from_value(bad)?;
+            let err = triage(&app, &account, &args).await.err().unwrap();
+            assert_eq!(crate::failure(&err)["error"]["code"], "INVALID_ARGUMENT");
+        }
+        assert_eq!(app.limits.snapshot(), json!({}));
+        assert!(!app.config.data_dir.join("audit.jsonl").exists());
         Ok(())
     }
 
     #[tokio::test]
     async fn confirmed_inbox_changes_notify_subscribers_and_fence_old_snapshots() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let cfg = crate::Config::from_values(Default::default(), &dir.path().join("offline.env"))?;
-        let app = App::start(cfg, true).await?;
-        let account = Account::offline("default", 7);
+        let (_dir, app, account) = offline("").await?;
         let op = Mutation {
             app: &app,
             account: &account,
-            tool: "triage",
-            action: "unread_mark",
+            operation: Operation::Triage(UnreadMark),
             cid: Some(7),
         };
         let mut inbox = app.inbox_updates();
@@ -531,53 +564,51 @@ mod tests {
 
     #[tokio::test]
     async fn audit_precedes_local_changes_and_grants_are_independent() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let cfg = crate::Config::from_values(
-            [
-                ("TELEGRAM_EXPOSED_TOOLS".into(), "triage,forward".into()),
-                ("TELEGRAM_ALLOWED_CHAT_IDS".into(), "7".into()),
-            ]
-            .into(),
-            &dir.path().join("offline.env"),
-        )?;
-        let app = App::start(cfg, true).await?;
-        let account = Account::offline("default", 7);
+        let (_dir, app, account) =
+            offline("TELEGRAM_EXPOSED_TOOLS=triage,forward\nTELEGRAM_ALLOWED_CHAT_IDS=7").await?;
         assert!(grant(&app, "forward").is_ok());
         assert!(grant(&app, "send").is_err());
-        let err = message_action(&app, &account, &json!({"action":"forward"}))
-            .await
-            .err()
-            .unwrap();
+        let err = message_action(
+            &app,
+            &account,
+            &serde_json::from_value(json!({"action":"forward","chat":7}))?,
+        )
+        .await
+        .err()
+        .unwrap();
         assert_eq!(crate::failure(&err)["error"]["code"], "TOOL_DISABLED");
         let err = triage(
             &app,
             &account,
-            &json!({"action":"join","chat":"https://t.me/+Private"}),
+            &serde_json::from_value(json!({"action":"join","chat":"https://t.me/+Private"}))?,
         )
         .await
         .err()
         .unwrap();
         assert_eq!(crate::failure(&err)["error"]["code"], "CHAT_ACCESS_DENIED");
 
-        let op = Mutation {
-            app: &app,
-            account: &account,
-            tool: "triage",
-            action: "set_alias",
-            cid: Some(7),
-        };
-        let chat = Target::offline(PeerId::user(7).unwrap(), None);
-        let args = json!({"alias":"Friends"});
-        let mut data = json!({});
+        let args =
+            serde_json::from_value(json!({"action":"set_alias","chat":7,"alias":"Friends"}))?;
         let file = app.config.data_dir.join("audit.jsonl");
         fs::create_dir(&file)?;
-        assert!(change_alias(&op, chat, &args, &mut data).is_err());
+        assert!(triage(&app, &account, &args).await.is_err());
         assert_eq!(app.mirror.alias(&account.label, "Friends")?, None);
         fs::remove_dir(&file)?;
-        change_alias(&op, chat, &args, &mut data)?;
+        let out = app.audited(triage(&app, &account, &args)).await?;
+        assert_eq!(
+            out.data,
+            json!({"action":"set_alias","chat_id":7,"alias":"Friends"})
+        );
         assert_eq!(app.mirror.alias(&account.label, "Friends")?, Some(7));
+        let clear = serde_json::from_value(json!({"action":"clear_alias","chat":"me"}))?;
+        let out = app.audited(triage(&app, &account, &clear)).await?;
+        assert_eq!(
+            out.data,
+            json!({"action":"clear_alias","chat_id":7,"cleared":true})
+        );
+        assert_eq!(app.mirror.alias(&account.label, "Friends")?, None);
         let log = fs::read_to_string(&file)?;
-        assert!(log.contains("set_alias"));
+        assert!(log.contains("set_alias") && log.contains("clear_alias"));
         assert!(!log.contains("Friends") && !log.contains("Private"));
         Ok(())
     }

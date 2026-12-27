@@ -78,7 +78,7 @@ pub(super) async fn tile(app: &App, account: &Account, s: &Source) -> Result<Rgb
     .await?
 }
 fn grid(tiles: Vec<RgbImage>) -> Result<(Vec<u8>, u32, u32)> {
-    ensure!((1..=16).contains(&tiles.len()), "{NO_MEDIA}");
+    ensure!((1..=SHEET_LIMIT).contains(&tiles.len()), "{NO_MEDIA}");
     let count = tiles.len() as u32;
     let cols = (count as f64).sqrt().ceil() as u32;
     let rows = count.div_ceil(cols);

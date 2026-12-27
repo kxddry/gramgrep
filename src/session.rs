@@ -1,11 +1,11 @@
 //! Native Telegram sessions and the access checks shared by live tools.
-use crate::{Account, App, Config, record};
+use crate::{Account, App, Config, catalog::Peer, record};
 use anyhow::{Context, Result, ensure};
 use grammers_client::{
     Client, SenderPool,
     client::ClientConfiguration,
     message::Message,
-    peer::{Peer, User},
+    peer::{Peer as TelegramPeer, User},
     sender::{ConnectionParams, NoRetries, SenderPoolFatHandle, UpdatesConfiguration},
     tl::{enums as e, functions as f},
 };
@@ -13,9 +13,7 @@ use grammers_session::{
     types::{PeerId, PeerInfo, PeerKind, PeerRef},
     updates::UpdatesLike,
 };
-use regex::Regex;
-use serde_json::Value;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use tokio::{sync::mpsc::Receiver, task::JoinSet};
 
 mod auth;
@@ -103,7 +101,10 @@ async fn identity(cfg: &Config, label: &str, session: &NativeSession, user: User
     Ok(me.id)
 }
 
-pub(crate) async fn connect(cfg: &Config, label: &str) -> Result<(Account, Updates, User)> {
+pub(crate) async fn connect(
+    cfg: &Config,
+    label: &str,
+) -> Result<(Account, Updates, User, JoinSet<()>)> {
     check_label(cfg, label)?;
     let session = NativeSession::open(cfg.session_path(label), false).await?;
     ensure!(
@@ -132,7 +133,7 @@ pub(crate) async fn connect(cfg: &Config, label: &str) -> Result<(Account, Updat
     )
     .await
     .map_err(anyhow::Error::from_boxed)?;
-    tasks.detach_all();
+    // The runtime owns the runner until it retires this specific account.
     Ok((
         Account {
             label: label.to_owned(),
@@ -142,6 +143,7 @@ pub(crate) async fn connect(cfg: &Config, label: &str) -> Result<(Account, Updat
         },
         updates,
         user,
+        tasks,
     ))
 }
 
@@ -167,34 +169,76 @@ fn channel_id(bare: i64) -> Option<PeerId> {
     PeerId::from_bot_api_dialog_id(CHANNEL_BASE.checked_sub(bare)?)
 }
 
+fn username(name: &str) -> Result<Target<'_>> {
+    const USERNAME_LENGTH: std::ops::RangeInclusive<usize> = 4..=32;
+    let mut bytes = name.bytes();
+    ensure!(
+        USERNAME_LENGTH.contains(&name.len())
+            && bytes.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+        "{INVALID_CHAT}"
+    );
+    Ok(Target::Username(name))
+}
+
+fn link_target(text: &str) -> Result<Target<'_>> {
+    // Keep path components literal. URL normalization could turn a malformed
+    // link such as t.me/alice/../jane into a different, valid target.
+    let (link, query) = text.split_once('?').unwrap_or((text, ""));
+    ensure!(!query.contains(char::is_whitespace), "{INVALID_CHAT}");
+    let link = match link.split_once("://") {
+        Some((scheme, rest)) => {
+            ensure!(
+                scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"),
+                "{INVALID_CHAT}"
+            );
+            rest
+        }
+        None => link,
+    };
+    let (host, path) = link.split_once('/').context(INVALID_CHAT)?;
+    ensure!(
+        ["t.me", "telegram.me", "www.t.me", "www.telegram.me"]
+            .iter()
+            .any(|expected| host.eq_ignore_ascii_case(expected)),
+        "{INVALID_CHAT}"
+    );
+    let mut parts = path.strip_suffix('/').unwrap_or(path).split('/');
+    let first = parts.next().context(INVALID_CHAT)?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    let peer = if first.eq_ignore_ascii_case("c") {
+        let bare = parts.next().context(INVALID_CHAT)?;
+        ensure!(digits(bare) && !bare.starts_with('0'), "{INVALID_CHAT}");
+        let id = bare
+            .parse()
+            .ok()
+            .and_then(channel_id)
+            .context(INVALID_CHAT)?;
+        Target::Id(id)
+    } else if first.eq_ignore_ascii_case("s") {
+        username(parts.next().context(INVALID_CHAT)?)?
+    } else {
+        username(first)?
+    };
+    ensure!(parts.all(digits), "{INVALID_CHAT}");
+    Ok(peer)
+}
+
 fn target<'a>(
-    chat: &'a Value,
+    chat: &'a Peer,
     user_id: i64,
     alias: impl FnOnce(&str) -> Result<Option<i64>>,
 ) -> Result<Target<'a>> {
-    static USERNAME: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_]{3,31}$").unwrap());
-    static LINK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"^(?i-u:(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/",
-            r"(?:c/([1-9][0-9]*)|(?:s/)?([a-z][a-z0-9_]{3,31})))",
-            r"(?:/[0-9]+)*/?(?:\?\S*)?$",
-        ))
-        .unwrap()
-    });
     let by_id = |id| {
         PeerId::from_bot_api_dialog_id(id)
             .map(Target::Id)
             .context(INVALID_CHAT)
     };
-    if let Some(id) = chat.as_i64() {
-        return by_id(id);
-    }
-    let text = chat
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .context(INVALID_CHAT)?;
+    let text = match chat {
+        Peer::Id(id) => return by_id(*id),
+        Peer::Name(text) => text.trim(),
+    };
+    ensure!(!text.is_empty(), "{INVALID_CHAT}");
     if text.eq_ignore_ascii_case("me") || text.eq_ignore_ascii_case("self") {
         return by_id(user_id);
     }
@@ -212,29 +256,15 @@ fn target<'a>(
     if let Ok(id) = text.parse::<i64>() {
         return by_id(id);
     }
-    if let Some(link) = LINK.captures(text) {
-        if let Some(channel) = link.get(1) {
-            return channel
-                .as_str()
-                .parse()
-                .ok()
-                .and_then(channel_id)
-                .map(Target::Id)
-                .context(INVALID_CHAT);
-        }
-        return Ok(Target::Username(
-            link.get(2).context(INVALID_CHAT)?.as_str(),
-        ));
+    if text.contains('/') {
+        return link_target(text);
     }
     if !text.starts_with('@')
-        && !text.contains('/')
         && let Some(id) = alias(text)?
     {
         return by_id(id);
     }
-    let name = text.strip_prefix('@').unwrap_or(text);
-    ensure!(USERNAME.is_match(name), "{INVALID_CHAT}");
-    Ok(Target::Username(name))
+    username(text.strip_prefix('@').unwrap_or(text))
 }
 
 pub(crate) async fn warm(
@@ -315,7 +345,7 @@ async fn numeric(app: &App, account: &Account, id: PeerId) -> Result<PeerRef> {
 
 /// Resolves only the peer. The caller must authorize the actual topic or
 /// require whole-chat access before exposing content or dispatching a write.
-pub async fn resolve(app: &App, account: &Account, chat: &Value) -> Result<PeerRef> {
+pub(crate) async fn resolve(app: &App, account: &Account, chat: &Peer) -> Result<PeerRef> {
     let target = target(chat, account.user_id, |name| {
         app.mirror.alias(&account.label, name)
     })?;
@@ -344,7 +374,7 @@ pub async fn resolve(app: &App, account: &Account, chat: &Value) -> Result<PeerR
                 .into_iter()
                 .find(|u| matches!(u, e::User::User(user) if !user.deleted && PeerId::user(user.id) == Some(id)))
                 .context(NOT_FOUND)?;
-            Peer::User(User::from_raw(&account.client, user))
+            TelegramPeer::User(User::from_raw(&account.client, user))
         }
     };
     ensure!(
@@ -416,8 +446,8 @@ pub async fn verified(
         .flatten()
         .context("MESSAGE_NOT_FOUND: message unavailable")?;
     let forum = match message.peer() {
-        Some(Peer::Group(g)) => matches!(&g.raw, e::Chat::Channel(c) if c.forum),
-        Some(Peer::Channel(c)) => c.raw.forum,
+        Some(TelegramPeer::Group(g)) => matches!(&g.raw, e::Chat::Channel(c) if c.forum),
+        Some(TelegramPeer::Channel(c)) => c.raw.forum,
         _ => false,
     };
     let actual = verify_target(&message.raw, cid, id, topic, forum)?;

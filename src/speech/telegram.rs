@@ -5,6 +5,9 @@ use futures::{
 };
 use tokio::sync::mpsc;
 
+const PREMIUM_REQUIRED: &str =
+    "PREMIUM_REQUIRED: Telegram Premium is required for voice recognition";
+
 type Request = BoxFuture<'static, Result<Option<String>, Value>>;
 pub(super) type Flights = HashMap<(String, Recording), Flight>;
 pub(super) struct Flight {
@@ -42,7 +45,7 @@ async fn telegram(
     }
     ensure!(
         matches!(a.client.get_me().await?.raw,tl::enums::User::User(u) if u.premium),
-        "PREMIUM_REQUIRED"
+        PREMIUM_REQUIRED
     );
     let (peer, _) = r.verify(app, a, background).await?;
     if r.cached(app, a)?.is_some() {
@@ -94,6 +97,27 @@ pub(super) fn request(app: &App, a: &Account, r: Recording, background: bool) ->
         },
     );
     future
+}
+
+#[test]
+fn premium_checks_and_rpc_errors_use_codes_for_optional_recognition() {
+    let local = crate::failure(&anyhow::anyhow!(PREMIUM_REQUIRED));
+    assert_eq!(local["error"]["code"], "PREMIUM_REQUIRED");
+    assert!(read_error(&local["error"]).is_none());
+    let rpc = tl::types::RpcError {
+        error_code: 403,
+        error_message: "PREMIUM_ACCOUNT_REQUIRED".into(),
+    };
+    let remote = crate::failure(&grammers_client::InvocationError::Rpc(rpc.into()).into());
+    assert!(read_error(&remote["error"]).is_none());
+    assert_eq!(
+        read_error(&json!({"code":"REQUEST_FAILED","message":"PREMIUM_REQUIRED"})),
+        Some("TRANSCRIBE_FAILED")
+    );
+    assert_eq!(
+        read_error(&json!({"code":"FLOOD_WAIT","retry_after_sec":5})),
+        Some("FLOOD_WAIT")
+    );
 }
 
 #[test]

@@ -286,6 +286,23 @@ mod tests {
     }
 
     #[test]
+    fn account_errors_survive_delivery_and_write_classification() {
+        for classify in [send_error, write_error] {
+            for (error_code, error_message) in [(401, "SESSION_REVOKED"), (420, "FLOOD_WAIT_42")] {
+                let error = classify(InvocationError::Rpc(
+                    t::RpcError {
+                        error_code,
+                        error_message: error_message.into(),
+                    }
+                    .into(),
+                ));
+                assert!(matches!(error.downcast_ref::<InvocationError>(),
+                    Some(InvocationError::Rpc(rpc)) if rpc.code == error_code));
+            }
+        }
+    }
+
+    #[test]
     fn disconnected_and_duplicate_random_id_are_not_retried() {
         for (code, name, expected) in [
             (400, "RANDOM_ID_DUPLICATE", "SEND_UNCONFIRMED"),

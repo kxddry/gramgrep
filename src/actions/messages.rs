@@ -1,53 +1,47 @@
 use super::*;
+use crate::catalog::Forward;
 use delivery::RESTRICTED;
 use grammers_client::{message::Message, peer::Peer};
 use std::{collections::HashSet, time::Instant};
 
 const MAX_TARGETS: usize = 100;
-fn targets(args: &Value, action: &str) -> Result<Vec<i32>> {
-    let extra: &[&str] = match action {
-        "forward" => &[
-            "msg_ids",
-            "to_chat",
-            "to_topic_id",
-            "silent",
-            "hide_author",
-            "hide_caption",
-        ],
-        "delete" => &["msg_ids", "revoke"],
-        "edit" => &["text", "parse_mode", "link_preview"],
-        "pin" => &["silent"],
-        "unpin" => &[],
-        "vote_poll" => &["options"],
-        "click_button" => &["button", "callback_data", "callback_hex"],
-        _ => bail!("INVALID_ARGUMENT: unsupported message action"),
-    };
-    fields(args, &[&["topic_id", "msg_id"][..], extra].concat())?;
-    if action == "forward" {
+
+fn validate_fields(args: &MessageAction) -> Result<()> {
+    use Action::*;
+    check_fields!(args, MessageAction {
+        chat, account, topic_id, msg_id;
+        msg_ids => Forward | Delete,
+        to_chat => Forward,
+        to_topic_id => Forward,
+        hide_author => Forward,
+        hide_caption => Forward,
+        silent => Forward | Pin,
+        revoke => Delete,
+        text => Edit,
+        parse_mode => Edit,
+        link_preview => Edit,
+        options => VotePoll,
+        button => ClickButton,
+        callback_data => ClickButton,
+        callback_hex => ClickButton,
+    });
+    Ok(())
+}
+
+fn targets(msg_id: Option<i32>, msg_ids: Option<&[i32]>) -> Result<Vec<i32>> {
+    if let Some(mid) = msg_id {
         ensure!(
-            !args["to_chat"].is_null(),
-            "INVALID_ARGUMENT: forward requires to_chat"
-        );
-        ensure!(
-            args["hide_caption"] != true || args["hide_author"] == true,
-            "INVALID_ARGUMENT: hide_caption requires hide_author"
-        );
-    }
-    if !args["msg_id"].is_null() {
-        ensure!(
-            args["msg_ids"].is_null(),
+            msg_ids.is_none(),
             "INVALID_ARGUMENT: choose msg_id or msg_ids"
         );
-        return Ok(vec![id(&args["msg_id"])?]);
+        return Ok(vec![id(mid)?]);
     }
-    let list = args["msg_ids"]
-        .as_array()
-        .context("INVALID_ARGUMENT: message ID required")?;
+    let list = msg_ids.context("INVALID_ARGUMENT: message ID required")?;
     ensure!(
         (1..=MAX_TARGETS).contains(&list.len()),
-        "INVALID_ARGUMENT: supply 1-100 message IDs"
+        "INVALID_ARGUMENT: supply 1-{MAX_TARGETS} message IDs"
     );
-    let ids = list.iter().map(id).collect::<Result<Vec<_>>>()?;
+    let ids = list.iter().copied().map(id).collect::<Result<Vec<_>>>()?;
     ensure!(
         ids.iter().collect::<HashSet<_>>().len() == ids.len(),
         "INVALID_ARGUMENT: duplicate message IDs"
@@ -109,20 +103,35 @@ fn forwardable(msg: &Message) -> Result<()> {
     Ok(())
 }
 
+fn forward_targets(args: &Forward) -> Result<Vec<i32>> {
+    ensure!(
+        args.hide_caption != Some(true) || args.hide_author == Some(true),
+        "INVALID_ARGUMENT: hide_caption requires hide_author"
+    );
+    targets(args.msg_id, args.msg_ids.as_deref())
+}
+
+pub(crate) async fn forward(app: &App, account: &Account, args: &Forward) -> Result<Output> {
+    grant(app, Operation::Forward.tool())?;
+    dispatch_forward(app, account, args, Operation::Forward).await
+}
+
 async fn dispatch_forward(
-    op: &Mutation<'_>,
-    src: Target,
-    args: &Value,
-    ids: Vec<i32>,
+    app: &App,
+    account: &Account,
+    args: &Forward,
+    operation: Operation,
 ) -> Result<Output> {
-    let dest = Target::resolve(
-        op.app,
-        op.account,
-        &args["to_chat"],
-        optional_id(&args["to_topic_id"])?,
-    )
-    .await?;
-    for msg in fetch(op, src, &ids).await? {
+    let ids = forward_targets(args)?;
+    let src = Target::resolve(app, account, &args.chat, optional_id(args.topic_id)?).await?;
+    let op = Mutation {
+        app,
+        account,
+        operation,
+        cid: Some(src.cid),
+    };
+    let dest = Target::resolve(app, account, &args.to_chat, optional_id(args.to_topic_id)?).await?;
+    for msg in fetch(&op, src, &ids).await? {
         forwardable(&msg)?;
     }
     // Private chats carry their forwarding policy on userFull, not User.
@@ -148,9 +157,9 @@ async fn dispatch_forward(
         top_msg_id: dest.topic.filter(|t| *t != 1),
         random_id: ids.iter().map(|_| rand::random()).collect(),
         id: ids,
-        silent: args["silent"] == true,
-        drop_author: args["hide_author"] == true,
-        drop_media_captions: args["hide_caption"] == true,
+        silent: args.silent.unwrap_or(false),
+        drop_author: args.hide_author.unwrap_or(false),
+        drop_media_captions: args.hide_caption.unwrap_or(false),
         background: false,
         with_my_score: false,
         noforwards: false,
@@ -179,8 +188,8 @@ async fn dispatch_forward(
     })))
 }
 
-fn edit_body(args: &Value) -> Result<(String, Vec<e::MessageEntity>)> {
-    let (text, entities) = crate::compose::format_body(args)?;
+fn edit_body(args: &MessageAction) -> Result<(String, Vec<e::MessageEntity>)> {
+    let (text, entities) = crate::compose::format_body(args.text.as_deref(), args.parse_mode);
     ensure!(
         !text.is_empty(),
         "INVALID_ARGUMENT: edit requires non-empty text"
@@ -188,7 +197,7 @@ fn edit_body(args: &Value) -> Result<(String, Vec<e::MessageEntity>)> {
     Ok((text, entities.unwrap_or_default()))
 }
 
-async fn edit(op: &Mutation<'_>, src: Target, mid: i32, args: &Value) -> Result<()> {
+async fn edit(op: &Mutation<'_>, src: Target, mid: i32, args: &MessageAction) -> Result<()> {
     let (text, entities) = edit_body(args)?;
     let started = Instant::now();
     let result = op
@@ -197,7 +206,7 @@ async fn edit(op: &Mutation<'_>, src: Target, mid: i32, args: &Value) -> Result<
             id: mid,
             message: Some(text),
             entities: Some(entities),
-            no_webpage: args["link_preview"] == false,
+            no_webpage: args.link_preview == Some(false),
             invert_media: false,
             media: None,
             reply_markup: None,
@@ -237,45 +246,65 @@ async fn edit(op: &Mutation<'_>, src: Target, mid: i32, args: &Value) -> Result<
     Ok(())
 }
 
-fn revoke(kind: PeerKind, value: &Value) -> Result<bool> {
+fn revoke(kind: PeerKind, value: Option<bool>) -> Result<bool> {
     if kind == PeerKind::Channel {
         ensure!(
-            *value != false,
+            value != Some(false),
             "INVALID_ARGUMENT: channel and supergroup deletion affects everyone"
         );
         Ok(true)
     } else {
-        Ok(*value == true)
+        Ok(value.unwrap_or(false))
     }
 }
 
-pub(super) async fn run(
+fn as_forward(args: &MessageAction) -> Result<Forward> {
+    Ok(Forward {
+        chat: args.chat.clone(),
+        to_chat: args
+            .to_chat
+            .clone()
+            .context("INVALID_ARGUMENT: forward requires to_chat")?,
+        account: args.account.clone(),
+        msg_id: args.msg_id,
+        msg_ids: args.msg_ids.clone(),
+        topic_id: args.topic_id,
+        to_topic_id: args.to_topic_id,
+        silent: args.silent,
+        hide_author: args.hide_author,
+        hide_caption: args.hide_caption,
+    })
+}
+
+pub(crate) async fn message_action(
     app: &App,
     account: &Account,
-    args: &Value,
-    tool: &'static str,
-    action: &str,
+    args: &MessageAction,
 ) -> Result<Output> {
-    grant(app, tool)?;
-    let ids = targets(args, action)?;
-    let src = Target::resolve(app, account, &args["chat"], optional_id(&args["topic_id"])?).await?;
+    let action = args.action;
+    let operation = Operation::Message(action);
+    grant(app, operation.tool())?;
+    validate_fields(args)?;
+    if action == Action::Forward {
+        return dispatch_forward(app, account, &as_forward(args)?, operation).await;
+    }
+    let ids = targets(args.msg_id, args.msg_ids.as_deref())?;
+    let src = Target::resolve(app, account, &args.chat, optional_id(args.topic_id)?).await?;
     let op = Mutation {
         app,
         account,
-        tool,
-        action,
+        operation,
         cid: Some(src.cid),
     };
-    if action == "forward" {
-        return dispatch_forward(&op, src, args, ids).await;
-    }
     let started = Instant::now();
     let mut messages = fetch(&op, src, &ids).await?;
-    let msg = &mut messages[0];
+    let msg = messages
+        .first_mut()
+        .context("MESSAGE_NOT_FOUND: missing message")?;
     let mut data = json!({"action":action,"chat_id":src.cid,"msg_ids":ids});
     match action {
-        "delete" => {
-            let revoke = revoke(src.peer.id.kind(), &args["revoke"])?;
+        Action::Delete => {
+            let revoke = revoke(src.peer.id.kind(), args.revoke)?;
             if src.peer.id.kind() == PeerKind::Channel {
                 op.apply(&channels::DeleteMessages {
                     channel: src.peer.into(),
@@ -292,23 +321,25 @@ pub(super) async fn run(
             data["revoked"] = json!(revoke);
             cache(app.mirror.delete(&account.label, src.cid, &ids));
         }
-        "edit" => edit(&op, src, msg.id(), args).await?,
-        "pin" | "unpin" => {
-            let pinned = action == "pin";
+        Action::Edit => edit(&op, src, msg.id(), args).await?,
+        Action::Pin | Action::Unpin => {
+            let pinned = action == Action::Pin;
             op.apply(&rpc::UpdatePinnedMessage {
                 peer: src.peer.into(),
                 id: msg.id(),
                 unpin: !pinned,
                 pm_oneside: false,
-                silent: args["silent"] != false,
+                silent: args.silent.unwrap_or(true),
             })
             .await?;
             data["pinned"] = json!(pinned);
             cache(app.mirror.set_pinned(&account.label, src.cid, &ids, pinned));
         }
-        "click_button" => buttons::click(&op, src, msg, args, &mut data).await?,
-        "vote_poll" => buttons::vote(&op, src, msg, &args["options"], &mut data, started).await?,
-        _ => bail!("INVALID_ARGUMENT: unsupported message action"),
+        Action::ClickButton => buttons::click(&op, src, msg, args, &mut data).await?,
+        Action::VotePoll => {
+            buttons::vote(&op, src, msg, args.options.as_deref(), &mut data, started).await?
+        }
+        Action::Forward => unreachable!("forward handled before fetching the messages"),
     }
     Ok(Output::new(data))
 }
@@ -318,53 +349,112 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exact_unique_positive_ids_only() {
-        for args in [
-            json!({}),
-            json!({"msg_ids":[]}),
-            json!({"msg_id":1,"msg_ids":[2]}),
-            json!({"msg_ids":[1,1]}),
-            json!({"msg_ids":[1,0]}),
-            json!({"msg_id":-2}),
-            json!({"msg_id":true}),
-            json!({"msg_id":2147483648_i64}),
-            json!({"msg_ids":(1..=101).collect::<Vec<_>>()}),
-        ] {
-            assert!(targets(&args, "delete").is_err());
+    fn exact_unique_positive_ids_only() -> Result<()> {
+        assert!(targets(None, None).is_err());
+        assert!(targets(None, Some(&[])).is_err());
+        assert!(targets(Some(1), Some(&[2])).is_err());
+        assert!(targets(None, Some(&[1, 1])).is_err());
+        assert!(targets(None, Some(&[1, 0])).is_err());
+        assert!(targets(Some(-2), None).is_err());
+        for mid in [json!(true), json!(2147483648_i64)] {
+            assert!(
+                serde_json::from_value::<MessageAction>(json!({
+                    "action":"delete","chat":7,"msg_id":mid
+                }))
+                .is_err()
+            );
         }
-        assert_eq!(
-            targets(&json!({"msg_ids":[3,1,2]}), "delete").unwrap(),
-            [3, 1, 2]
-        );
-        assert!(targets(&json!({"msg_ids":[3]}), "edit").is_err());
-        assert!(targets(&json!({"msg_id":3,"hide_author":false}), "pin").is_err());
-        assert!(
-            targets(
-                &json!({"msg_id":3,"to_chat":10,"hide_caption":true}),
-                "forward"
-            )
-            .is_err()
-        );
-        assert!(
-            targets(
-                &json!({"msg_id":3,"to_chat":10,"hide_caption":true,"hide_author":true}),
-                "forward"
-            )
-            .is_ok()
-        );
+        let mut ids = (1..=MAX_TARGETS as i32).collect::<Vec<_>>();
+        assert_eq!(targets(None, Some(&ids))?, ids);
+        ids.push(i32::MAX);
+        assert!(targets(None, Some(&ids)).is_err());
+        assert_eq!(targets(None, Some(&[3, 1, 2]))?, [3, 1, 2]);
+        Ok(())
     }
 
     #[test]
-    fn edit_parsing_and_delete_defaults() {
-        assert_eq!(
-            edit_body(&json!({"text":"**word**","parse_mode":"md"}))
-                .unwrap()
-                .0,
-            "word"
-        );
-        assert!(edit_body(&json!({"text":"","parse_mode":"plain"})).is_err());
-        assert!(!revoke(PeerKind::User, &Value::Null).unwrap());
-        assert!(revoke(PeerKind::Channel, &Value::Null).unwrap());
-        assert!(revoke(PeerKind::Channel, &json!(false)).is_err());
+    fn forbidden_arguments_include_false_and_empty_values() -> Result<()> {
+        for bad in [
+            json!({"action":"edit","chat":7,"msg_ids":[3]}),
+            json!({"action":"pin","chat":7,"msg_id":3,"hide_author":false}),
+            json!({"action":"unpin","chat":7,"msg_id":3,"silent":false}),
+            json!({"action":"forward","chat":7,"to_chat":9,"msg_id":3,"revoke":false}),
+            json!({"action":"delete","chat":7,"msg_id":3,"options":[]}),
+            json!({"action":"vote_poll","chat":7,"msg_id":3,"button":""}),
+            json!({"action":"click_button","chat":7,"msg_id":3,"link_preview":false}),
+        ] {
+            assert!(validate_fields(&serde_json::from_value(bad)?).is_err());
+        }
+        validate_fields(&serde_json::from_value(json!({
+            "action":"pin","chat":7,"msg_id":3,"silent":false,"hide_author":null
+        }))?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn forwarding_preserves_options_and_requires_attribution_policy() -> Result<()> {
+        let mut args: MessageAction = serde_json::from_value(json!({
+            "action":"forward","chat":7,"account":"a","topic_id":3,"msg_ids":[3,1],
+            "to_topic_id":4,"silent":true,"hide_caption":true
+        }))?;
+        assert!(as_forward(&args).is_err());
+        args.to_chat = Some(crate::catalog::Peer::Name("dest".into()));
+        assert!(forward_targets(&as_forward(&args)?).is_err());
+        args.hide_author = Some(true);
+        validate_fields(&args)?;
+        let direct: Forward = serde_json::from_value(json!({
+            "chat":7,"account":"a","topic_id":3,"msg_ids":[3,1],"to_chat":"dest",
+            "to_topic_id":4,"silent":true,"hide_caption":true,"hide_author":true
+        }))?;
+        assert_eq!(as_forward(&args)?, direct);
+        assert_eq!(forward_targets(&direct)?, [3, 1]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn message_action_grant_checks_both_peers_without_forward_grant() -> Result<()> {
+        let (_dir, app, account) =
+            offline("TELEGRAM_EXPOSED_TOOLS=message_action\nTELEGRAM_ALLOWED_CHAT_IDS=7").await?;
+        for (chat, to_chat) in [(7, 8), (8, 7)] {
+            let args = serde_json::from_value(json!({
+                "action":"forward","chat":chat,"to_chat":to_chat,"msg_id":1
+            }))?;
+            let err = forward(&app, &account, &as_forward(&args)?)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(crate::failure(&err)["error"]["code"], "TOOL_DISABLED");
+            let err = message_action(&app, &account, &args).await.err().unwrap();
+            assert_eq!(crate::failure(&err)["error"]["code"], "ACCESS_DENIED");
+        }
+        for bad in [
+            json!({"action":"forward","chat":7,"to_chat":7,"topic_id":0,"msg_id":1}),
+            json!({"action":"forward","chat":"me","to_chat":7,"to_topic_id":-2,"msg_id":1}),
+            json!({"action":"forward","chat":8,"to_chat":7,"hide_caption":true,"msg_id":1}),
+            json!({"action":"edit","chat":8,"msg_ids":[1],"text":"test"}),
+        ] {
+            let args = serde_json::from_value(bad)?;
+            let err = message_action(&app, &account, &args).await.err().unwrap();
+            assert_eq!(crate::failure(&err)["error"]["code"], "INVALID_ARGUMENT");
+        }
+        assert_eq!(app.limits.snapshot(), json!({}));
+        assert!(!app.config.data_dir.join("audit.jsonl").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn edit_parsing_and_delete_defaults() -> Result<()> {
+        let args = serde_json::from_value(json!({
+            "action":"edit","chat":7,"text":"**word**","parse_mode":"md"
+        }))?;
+        assert_eq!(edit_body(&args)?.0, "word");
+        let empty = serde_json::from_value(json!({
+            "action":"edit","chat":7,"text":"","parse_mode":"plain"
+        }))?;
+        assert!(edit_body(&empty).is_err());
+        assert!(!revoke(PeerKind::User, None)?);
+        assert!(revoke(PeerKind::Channel, None)?);
+        assert!(revoke(PeerKind::Channel, Some(false)).is_err());
+        Ok(())
     }
 }

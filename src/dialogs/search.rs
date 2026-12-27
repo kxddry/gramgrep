@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog::Scope;
 use crate::history::date as bound;
 fn start(keys: &[Option<(i64, i32, i32)>], after: Option<(i64, i32)>) -> Result<usize> {
     match after {
@@ -13,12 +14,11 @@ fn start(keys: &[Option<(i64, i32, i32)>], after: Option<(i64, i32)>) -> Result<
 async fn eligible(
     app: &App,
     ac: &Account,
-    a: &Value,
     filters: &Filters,
     peers: &Entities,
     matches: &HashSet<i64>,
 ) -> Result<HashSet<i64>> {
-    if matches.is_empty() || (a["unmuted_only"] != true && filters.selected.is_none()) {
+    if matches.is_empty() || !filters.needs_dialog() {
         return Ok(matches.clone());
     }
     let candidates: Vec<_> = matches.iter().map(|n| peers[n].0).collect();
@@ -33,7 +33,7 @@ async fn eligible(
             {
                 let mut c = c.clone();
                 filters.apply(&mut c, &d);
-                if !filters.accepts(&c, a, false) {
+                if !filters.accepts(&c, false) {
                     continue;
                 }
                 if filters
@@ -44,7 +44,7 @@ async fn eligible(
                 {
                     chats::forum(app, ac, peers[&cid].0, &mut c, None, false).await?;
                 }
-                if filters.accepts(&c, a, true) {
+                if filters.accepts(&c, true) {
                     allowed.insert(cid);
                 }
             }
@@ -52,33 +52,33 @@ async fn eligible(
     }
     Ok(allowed)
 }
-pub async fn search(app: &App, ac: &Account, a: &Value, replayed: usize) -> Result<Output> {
-    let q = a["query"].as_str().unwrap_or("").trim();
+pub(crate) async fn search(app: &App, ac: &Account, a: &Search, replayed: usize) -> Result<Output> {
+    let q = a.query.trim();
     ensure!(!q.is_empty(), "INVALID_ARGUMENT: empty query");
-    let name = a["scope"].as_str().unwrap_or("my_chats");
-    let max = crate::accounts::page_size(limit(a, 20, 100), replayed);
-    let key = scope("search", &ac.label, ac.user_id, a);
-    let mut pos = app.dialog_cursors.load(&key, a)?;
-    let public = name == "public_posts";
-    if name != "my_chats" {
+    let scope = a.scope.unwrap_or(Scope::MyChats);
+    let max = crate::accounts::page_size(a.limit(), replayed);
+    let key = a.cursor_scope(&ac.label, ac.user_id);
+    let mut pos = app.dialog_cursors.load(&key, a.cursor.as_deref())?;
+    let public = scope == Scope::PublicPosts;
+    if scope != Scope::MyChats {
         ensure!(
-            a["account"] != "all"
-                && a["folder"].is_null()
-                && a["chat_type"].is_null()
-                && a["from_date"].is_null()
-                && a["to_date"].is_null()
-                && a["unmuted_only"] != true
-                && a["exclude_channels"] != true,
+            a.account.as_deref() != Some("all")
+                && a.folder.is_none()
+                && a.chat_type.is_none()
+                && a.from_date.is_none()
+                && a.to_date.is_none()
+                && a.unmuted_only != Some(true)
+                && a.exclude_channels != Some(true),
             "INVALID_ARGUMENT: these filters require my_chats"
         );
     }
     ensure!(
-        public || a["check_only"] != true,
+        public || a.check_only != Some(true),
         "INVALID_ARGUMENT: check_only requires public_posts"
     );
-    if name == "public_chats" {
+    if scope == Scope::PublicChats {
         ensure!(
-            a["cursor"].is_null(),
+            a.cursor.is_none(),
             "INVALID_CURSOR: public_chats does not support cursors"
         );
         let e::contacts::Found::Found(r) = ac
@@ -113,10 +113,10 @@ pub async fn search(app: &App, ac: &Account, a: &Value, replayed: usize) -> Resu
             scanned
         };
         out.truncate(max);
-        return Ok(Output::new(json!({"scope":name,"results":out}))
+        return Ok(Output::new(json!({"scope":scope,"results":out}))
             .with_meta(json!({"scanned":scanned,"returned":out.len(),"truncated":more})));
     }
-    let mut data = json!({"scope":name,"results":[]});
+    let mut data = json!({"scope":scope,"results":[]});
     if public {
         let flood = ac
             .client
@@ -133,7 +133,7 @@ pub async fn search(app: &App, ac: &Account, a: &Value, replayed: usize) -> Resu
             Err(err) => return Err(err.into()),
         };
         data["quota"] = json!({"query_is_free":s.query_is_free,"remains":s.remains,"total_daily":s.total_daily,"stars_amount":s.stars_amount,"wait_till":s.wait_till.map(iso)});
-        if a["check_only"] == true {
+        if a.check_only == Some(true) {
             return Ok(Output::new(data));
         }
         if !s.query_is_free && s.remains <= 0 {
@@ -141,13 +141,13 @@ pub async fn search(app: &App, ac: &Account, a: &Value, replayed: usize) -> Resu
             return Ok(Output::new(data));
         }
     }
-    let from = bound(&a["from_date"], false)?;
-    let to = bound(&a["to_date"], true)?;
+    let from = bound(a.from_date.as_deref(), false)?;
+    let to = bound(a.to_date.as_deref(), true)?;
     ensure!(
         from.zip(to).is_none_or(|(start, end)| start <= end),
         "INVALID_DATE: from_date must precede to_date"
     );
-    let filters = Filters::new(app, ac, a, false).await?;
+    let filters = Filters::new(app, ac, FilterSource::Search(a)).await?;
     let mut out = vec![];
     let mut scanned = 0;
     let mut more = false;
@@ -223,7 +223,11 @@ pub async fn search(app: &App, ac: &Account, a: &Value, replayed: usize) -> Resu
             if from.is_some_and(|t| date < t)
                 || to.is_some_and(|t| date > t)
                 || !allowed_message(&app.config, c, m)
-                || !kind_matches(c["type"].as_str().unwrap_or(""), a)
+                || !kind_matches(
+                    c["type"].as_str().unwrap_or(""),
+                    a.chat_type,
+                    a.exclude_channels.unwrap_or(false),
+                )
                 || (!public && c["left"] == true)
                 || c["deactivated"] == true
                 || !c["migrated_to"].is_null()
@@ -233,7 +237,7 @@ pub async fn search(app: &App, ac: &Account, a: &Value, replayed: usize) -> Resu
             candidates.insert(cid);
             hits.push((i, m, c, cid, mid));
         }
-        let allowed = eligible(app, ac, a, &filters, &peers, &candidates).await?;
+        let allowed = eligible(app, ac, &filters, &peers, &candidates).await?;
         for (i, m, c, cid, mid) in hits {
             if !allowed.contains(&cid) {
                 continue;
@@ -302,6 +306,76 @@ pub async fn search(app: &App, ac: &Account, a: &Value, replayed: usize) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn incompatible_search_options_fail_before_any_rpc() -> Result<()> {
+        let (_dir, app, ac) = crate::dialogs::tests::offline("").await?;
+        for (request, expected) in [
+            (json!({"query":"  "}), "INVALID_ARGUMENT: empty query"),
+            (
+                json!({"query":"x","scope":"public_chats","folder":"work"}),
+                "INVALID_ARGUMENT: these filters require my_chats",
+            ),
+            (
+                json!({"query":"x","scope":"public_posts","exclude_channels":true}),
+                "INVALID_ARGUMENT: these filters require my_chats",
+            ),
+            (
+                json!({"query":"x","check_only":true}),
+                "INVALID_ARGUMENT: check_only requires public_posts",
+            ),
+            (
+                json!({"query":"x","from_date":"2026-03-01","to_date":"2026-02-28"}),
+                "INVALID_DATE: from_date must precede to_date",
+            ),
+        ] {
+            let args = serde_json::from_value(request)?;
+            let error = search(&app, &ac, &args, 0)
+                .await
+                .err()
+                .context("unexpected search")?;
+            assert_eq!(error.to_string(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restricted_replay_resumes_after_the_last_visible_hit() -> Result<()> {
+        let cursors = Cursors::default();
+        let mut args = Search {
+            query: "x".into(),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let last = Position {
+            after: Some((21, 42)),
+            ..Default::default()
+        };
+        let hidden = Position {
+            after: Some((22, 42)),
+            ..Default::default()
+        };
+        let meta = cursors.page_meta(
+            args.cursor_scope("a", 10),
+            1,
+            100,
+            Some(hidden),
+            Some(Some(last)),
+        );
+        args.cursor = meta["next_cursor"].as_str().map(str::to_owned);
+        args.limit = Some(2);
+        let pos = cursors.load(&args.cursor_scope("a", 10), args.cursor.as_deref())?;
+        let keys = [Some((21, 42, 3)), Some((22, 42, 2)), Some((23, 42, 1))];
+        assert_eq!(start(&keys, pos.after)?, 1);
+        assert!(start(&keys[1..], pos.after).is_err());
+        args.unmuted_only = Some(true);
+        assert!(
+            cursors
+                .load(&args.cursor_scope("a", 10), args.cursor.as_deref())
+                .is_err()
+        );
+        Ok(())
+    }
     #[test]
     fn replay_uses_chat_and_message() {
         let k = [Some((1, 2, 3)), Some((4, 2, 3))];
@@ -310,16 +384,16 @@ mod tests {
     }
     #[test]
     fn inclusive_day() {
-        let d = json!("2026-04-04");
+        let d = Some("2026-04-04");
         assert_eq!(
-            bound(&d, true).unwrap().unwrap() - bound(&d, false).unwrap().unwrap(),
+            bound(d, true).unwrap().unwrap() - bound(d, false).unwrap().unwrap(),
             86399
         );
-        let fraction = json!("2026-04-04T01:02:03.123Z");
+        let fraction = Some("2026-04-04T01:02:03.123Z");
         assert_eq!(
-            bound(&fraction, false).unwrap().unwrap() - bound(&fraction, true).unwrap().unwrap(),
+            bound(fraction, false).unwrap().unwrap() - bound(fraction, true).unwrap().unwrap(),
             1
         );
-        assert!(bound(&json!("2026-02-31"), true).is_err());
+        assert!(bound(Some("2026-02-31"), true).is_err());
     }
 }

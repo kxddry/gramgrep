@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog::Media;
 use std::io::{Cursor, Write};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -294,7 +295,7 @@ async fn vfr_held_frame_and_manifest_round_trip() -> Result<()> {
         false,
     )
     .await?;
-    let overview = video(&bytes, &json!({})).await?;
+    let overview = video(&bytes, &Media::default()).await?;
     assert_eq!(overview.data["selection"], "adaptive");
     assert_eq!(overview.data["frames"], 2);
     assert_eq!(overview.data["frame_manifest"][1]["time_sec"], 7.983333);
@@ -304,7 +305,14 @@ async fn vfr_held_frame_and_manifest_round_trip() -> Result<()> {
         (7.997, 7.983333),
         (7.983333, 7.983333),
     ] {
-        let frame = video(&bytes, &json!({"at_sec":at})).await?;
+        let frame = video(
+            &bytes,
+            &Media {
+                at_sec: Some(at),
+                ..Default::default()
+            },
+        )
+        .await?;
         assert_eq!(frame.data["selection"], "frame");
         assert_eq!(frame.data["time_sec"], expected);
         assert_eq!(
@@ -327,7 +335,7 @@ async fn interval_and_short_overlay_have_real_pts_and_bboxes() -> Result<()> {
         false,
     )
     .await?;
-    let adaptive = video(&bytes, &json!({})).await?;
+    let adaptive = video(&bytes, &Media::default()).await?;
     assert_eq!(adaptive.data["frames"], 3);
     let flash = &adaptive.data["frame_manifest"][1];
     assert!((2.733..2.79).contains(&flash["time_sec"].as_f64().unwrap()));
@@ -344,7 +352,16 @@ async fn interval_and_short_overlay_have_real_pts_and_bboxes() -> Result<()> {
         (bbox[3]..bbox[3] + 30)
             .any(|y| (bbox[2] - 102..bbox[2]).any(|x| sheet.get_pixel(x, y)[0] > 190))
     );
-    let out = video(&bytes, &json!({"start_sec":2.1,"end_sec":7.1,"frames":16})).await?;
+    let out = video(
+        &bytes,
+        &Media {
+            start_sec: Some(2.1),
+            end_sec: Some(7.1),
+            frames: Some(16),
+            ..Default::default()
+        },
+    )
+    .await?;
     assert_eq!(out.data["selection"], "uniform");
     assert_eq!(out.data["frames"], 16);
     assert_eq!(out.data["frame_manifest"][0]["time_sec"], 2.1);
@@ -362,11 +379,27 @@ async fn display_aspect_and_submillisecond_round_trip() -> Result<()> {
         return Ok(());
     }
     let bytes = clip("testsrc2=s=160x90:r=30:d=1", "setsar=2/1", false, false).await?;
-    let out = video(&bytes, &json!({"frames":3,"start_sec":0.03,"end_sec":0.12})).await?;
+    let out = video(
+        &bytes,
+        &Media {
+            frames: Some(3),
+            start_sec: Some(0.03),
+            end_sec: Some(0.12),
+            ..Default::default()
+        },
+    )
+    .await?;
     for (i, t) in [0.033333, 0.066667, 0.1].into_iter().enumerate() {
         let tile = &out.data["frame_manifest"][i];
         assert_eq!(tile["time_sec"], t);
-        let shot = video(&bytes, &json!({"at_sec":t})).await?;
+        let shot = video(
+            &bytes,
+            &Media {
+                at_sec: Some(t),
+                ..Default::default()
+            },
+        )
+        .await?;
         assert_eq!(shot.data["time_sec"], t);
         assert_eq!(shot.data["timecode"], tile["timecode"]);
         assert_eq!(
@@ -383,25 +416,49 @@ async fn offsets_sparse_seeks_still_size_and_animation() -> Result<()> {
         return Ok(());
     }
     let shifted = clip("testsrc2=s=240x136:r=8:d=1", "null", true, false).await?;
-    let out = video(&shifted, &json!({"frames":3})).await?;
+    let out = video(
+        &shifted,
+        &Media {
+            frames: Some(3),
+            ..Default::default()
+        },
+    )
+    .await?;
     assert_eq!(out.data["has_audio"], true);
     assert_eq!(out.data["frame_manifest"][0]["time_sec"], 0.5);
     assert_eq!(out.data["frame_manifest"][2]["time_sec"], 1.375);
-    assert!(video(&shifted, &json!({"at_sec":0.1})).await.is_err());
+    assert!(
+        video(
+            &shifted,
+            &Media {
+                at_sec: Some(0.1),
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err()
+    );
     let long = clip("color=c=gray:s=96x160:r=2:d=61", "null", false, false).await?;
-    let sparse = video(&long, &json!({})).await?;
+    let sparse = video(&long, &Media::default()).await?;
     assert_eq!(sparse.data["selection"], "sparse");
     assert_eq!(sparse.data["frames"], 2);
     assert_eq!(sparse.data["frame_manifest"][1]["time_sec"], 60.5);
     let big = clip("color=c=gray:s=3200x1800:r=2:d=1", "null", false, false).await?;
-    let still = video(&big, &json!({"at_sec":0.62})).await?;
+    let still = video(
+        &big,
+        &Media {
+            at_sec: Some(0.62),
+            ..Default::default()
+        },
+    )
+    .await?;
     assert_eq!(still.data["time_sec"], 0.5);
     assert_eq!(
         still.data["frame_manifest"][0]["bbox"],
         json!([0, 0, 2560, 1440])
     );
     let gif = clip("testsrc2=s=160x96:r=8:d=2", "null", false, true).await?;
-    let animation = video(&gif, &json!({})).await?;
+    let animation = video(&gif, &Media::default()).await?;
     assert_eq!(animation.data["selection"], "adaptive");
     assert!(animation.data["frames"].as_u64().unwrap() >= 4);
     Ok(())
@@ -428,7 +485,12 @@ async fn unindexed_transport_windows_and_audio_cover_art() -> Result<()> {
     .await?;
     let window = video(
         &transport,
-        &json!({"frames":2, "start_sec":2.8, "end_sec":2.95}),
+        &Media {
+            frames: Some(2),
+            start_sec: Some(2.8),
+            end_sec: Some(2.95),
+            ..Default::default()
+        },
     )
     .await?;
     assert_eq!(window.data["frame_manifest"][0]["time_sec"], 2.8);
@@ -459,7 +521,7 @@ async fn unindexed_transport_windows_and_audio_cover_art() -> Result<()> {
         ],
     )
     .await?;
-    let err = video(&album, &json!({})).await.err().unwrap();
+    let err = video(&album, &Media::default()).await.err().unwrap();
     assert!(err.to_string().starts_with("VIDEO_UNSUPPORTED"));
     Ok(())
 }
@@ -474,8 +536,15 @@ async fn rejects_playlists_corrupt_streams_and_excess_input() {
         "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nhttps://invalid.invalid/seg.ts\n",
         "random",
     ] {
-        let err = video(payload.as_bytes(), &json!({})).await.err().unwrap();
+        let err = video(payload.as_bytes(), &Media::default())
+            .await
+            .err()
+            .unwrap();
         assert!(err.to_string().starts_with("VIDEO_DECODE_FAILED"));
     }
-    assert!(video(&vec![0; INPUT_LIMIT + 1], &json!({})).await.is_err());
+    assert!(
+        video(&vec![0; INPUT_LIMIT + 1], &Media::default())
+            .await
+            .is_err()
+    );
 }

@@ -13,7 +13,7 @@ use scraper::{ElementRef, Html};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
-const INPUT_LIMIT: usize = 25 * 1024 * 1024;
+pub(crate) const INPUT_LIMIT: usize = 25 * 1024 * 1024;
 const TEXT_LIMIT: usize = 24 * 1024;
 const MAX_HTML_TAGS: usize = 32_768;
 const MAX_HTML_DEPTH: usize = 128;

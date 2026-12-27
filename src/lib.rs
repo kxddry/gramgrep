@@ -26,12 +26,12 @@ pub mod transport;
 pub mod updates;
 mod watch;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
+use catalog::{Person, Request, Scope};
 pub use config::Config;
 use grammers_client::{Client, InvocationError};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -97,8 +97,8 @@ pub fn failure(err: &anyhow::Error) -> Value {
     let mut detail = json!({"code":code,"message":message.trim()});
     if let Some(InvocationError::Rpc(rpc)) = err.downcast_ref::<InvocationError>() {
         detail = json!({"code":rpc.name,"message":format!("Telegram RPC {}",rpc.code)});
-        if rpc.code == 420 {
-            detail["retry_after_sec"] = json!(rpc.value);
+        if let Some(seconds) = rate::flood_seconds(err) {
+            detail["retry_after_sec"] = json!(seconds);
         }
     } else if let Some(wait) = err.downcast_ref::<rate::Limited>() {
         detail["retry_after_sec"] = json!(wait.seconds);
@@ -125,13 +125,7 @@ pub struct App {
     limits: Arc<rate::Limits>,
     tasks: Option<Arc<Mutex<JoinSet<()>>>>,
     versions: Arc<updates::Versions>,
-    pages: Arc<Mutex<BTreeMap<String, Page>>>,
-}
-
-struct Page {
-    created: Instant,
-    scope: Value,
-    positions: BTreeMap<String, Value>,
+    pages: Arc<accounts::Pages>,
 }
 
 impl App {
@@ -173,106 +167,182 @@ impl App {
 
     pub async fn call(&self, tool: &str, args: Value) -> Result<Output> {
         ensure!(self.enabled(tool), "TOOL_DISABLED: tool is not exposed");
-        catalog::validate(tool, &args)?;
+        self.execute(Request::parse(tool, args)?).await
+    }
+
+    async fn execute(&self, request: Request) -> Result<Output> {
+        // Resolved batch steps enter here without passing through call.
+        ensure!(
+            self.enabled(request.name()),
+            "TOOL_DISABLED: tool is not exposed"
+        );
         let timer = Instant::now();
         let seconds = self.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as u64;
         // Batch steps re-enter this boundary. Box the dispatcher before
         // wrapping it so the largest handler doesn't grow every stack frame.
-        let request = Box::pin(self.dispatch(tool, args));
+        let request = Box::pin(self.dispatch(request));
         let mut result =
             audit::with_deadline(Duration::from_secs(seconds), self.audited(request)).await?;
         result.meta["elapsed_ms"] = json!(timer.elapsed().as_millis());
         Ok(result)
     }
 
-    async fn dispatch(&self, tool: &str, args: Value) -> Result<Output> {
-        match tool {
-            "health" => Ok(self.health(args["check_updates"] == true).await),
-            "sql" => {
+    async fn dispatch(&self, request: Request) -> Result<Output> {
+        match request {
+            Request::Health(args) => Ok(self.health(args.check_updates.unwrap_or(false)).await),
+            Request::Sql(args) => {
                 let db = self.mirror.clone();
                 let cfg = self.config.clone();
                 tokio::task::spawn_blocking(move || db.query(&args, &cfg)).await?
             }
-            "batch" => batch::run(self, &args).await,
-            "wait" => events::wait(self, &args).await,
-            "watch" => watch::run(self, &args).await,
-            _ => {
-                let label = args["account"]
-                    .as_str()
-                    .unwrap_or(&self.config.default_account);
-                let request = async {
-                    if tool == "messages"
-                        && (!args["chats"].is_null() || !args["after_map"].is_null())
-                    {
-                        ensure!(
-                            label != "all",
-                            "INVALID_ARGUMENT: choose an account for each chat in a multi-chat read"
-                        );
-                        return history::multi(self, label, &args).await;
-                    }
-                    if label == "all" {
-                        self.all(tool, &args).await
-                    } else {
-                        self.one(tool, &args, label, 0).await
-                    }
-                };
-                if tool == "messages" {
-                    speech::read_scope(request).await
-                } else {
-                    request.await
-                }
-            }
+            Request::Batch(args) => batch::run(self, &args).await,
+            Request::Wait(args) => events::wait(self, &args).await,
+            Request::Watch(args) => watch::run(self, &args).await,
+            Request::Messages(_) => speech::read_scope(self.for_account(&request)).await,
+            _ => self.for_account(&request).await,
         }
     }
 
-    async fn one(&self, tool: &str, args: &Value, label: &str, replayed: usize) -> Result<Output> {
-        if tool == "people" && args["action"] == "aliases" {
+    async fn for_account(&self, request: &Request) -> Result<Output> {
+        let label = request.account().unwrap_or(&self.config.default_account);
+        if label == "all" {
+            self.all(request).await
+        } else if let Request::Messages(args) = request
+            && (args.chats.is_some() || args.after_map.is_some())
+        {
+            history::multi(self, label, args).await
+        } else {
+            self.one(request, label, 0).await
+        }
+    }
+
+    async fn one(&self, request: &Request, label: &str, replayed: usize) -> Result<Output> {
+        if let Request::Media(args) = request {
+            // Media targets select and report their own accounts.
+            return media::run(self, label, args).await;
+        }
+        let mut output = if let Request::People(args) = request
+            && args.action == Some(Person::Aliases)
+        {
             ensure!(
                 self.config.labels.iter().any(|l| l == label),
                 "UNKNOWN_ACCOUNT: use a label from health"
             );
-            let mut result = dialogs::aliases(self, label, args)?;
-            result.meta["account"] = json!(label);
-            return Ok(result);
-        }
-        let account = self.account(label)?;
-        let ac = &account;
-        let category = match tool {
-            "chats" if args["chat"].is_null() => Some("dialogs"),
-            "people" => Some("default"),
-            "media" => Some("media"),
-            "search"
-                if matches!(
-                    args["scope"].as_str(),
-                    Some("public_posts" | "public_chats")
-                ) =>
-            {
-                Some("public_search")
+            dialogs::aliases(self, label, args)?
+        } else {
+            let ac = &self.account(label)?;
+            match request {
+                Request::Chats(args) => {
+                    if args.chat.is_none() {
+                        self.charge(label, "dialogs", None)?;
+                    }
+                    dialogs::chats(self, ac, args, replayed).await
+                }
+                Request::People(args) => {
+                    self.charge(label, "default", None)?;
+                    dialogs::people(self, ac, args).await
+                }
+                Request::Search(args) => {
+                    let category = match args.scope {
+                        Some(Scope::PublicPosts | Scope::PublicChats) => "public_search",
+                        _ => "search",
+                    };
+                    self.charge(label, category, None)?;
+                    dialogs::search(self, ac, args, replayed).await
+                }
+                Request::Messages(args) => history::run(self, ac, args).await,
+                Request::Draft(args) => compose::draft(self, ac, args).await,
+                Request::Send(args) => compose::send(self, ac, args).await,
+                Request::Forward(args) => actions::forward(self, ac, args).await,
+                Request::MessageAction(args) => actions::message_action(self, ac, args).await,
+                Request::Triage(args) => actions::triage(self, ac, args).await,
+                _ => unreachable!("handled before account selection"),
             }
-            "search" => Some("search"),
-            _ => None,
+            .inspect_err(|error| self.rpc_error(ac, error))?
         };
-        if let Some(category) = category {
-            self.charge(label, category, args["chat"].as_i64())?;
-        }
-        let result = match tool {
-            "chats" => dialogs::chats(self, ac, args, replayed).await,
-            "people" => dialogs::people(self, ac, args).await,
-            "search" => dialogs::search(self, ac, args, replayed).await,
-            "messages" => history::run(self, ac, args).await,
-            "media" => media::run(self, ac, args).await,
-            "draft" => compose::draft(self, ac, args).await,
-            "send" => compose::send(self, ac, args).await,
-            "forward" => actions::forward(self, ac, args).await,
-            "message_action" => actions::message_action(self, ac, args).await,
-            "triage" => actions::triage(self, ac, args).await,
-            _ => bail!("TOOL_DISABLED: unknown tool"),
-        };
-        if let Err(e) = &result {
-            self.rpc_error(ac, e);
-        }
-        let mut output = result?;
         output.meta["account"] = json!(label);
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn batch_can_merge_local_aliases_without_a_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Config::from_profile_str(
+            "TELEGRAM_SESSION_NAME_A=first\nTELEGRAM_SESSION_NAME_B=second",
+            &dir.path().join("test.env"),
+        )?;
+        let app = App::start(config, true).await?;
+        app.mirror.set_alias("a", 123, Some("One"))?;
+        app.mirror.set_alias("b", 123, Some("Two"))?;
+        let steps = json!([
+            {"id":"source","tool":"sql","args":{"sql":"select 'all'"}},
+            {"id":"names","tool":"people","args":{"action":"aliases","account":"$source.rows[0][0]"}}
+        ]);
+        let out = app.call("batch", json!({"steps":steps})).await?;
+        let aliases = &out.data["results"]["names"]["aliases"];
+        assert_eq!(aliases[0]["account"], "a");
+        assert_eq!(aliases[1]["account"], "b");
+        assert_eq!(out.meta["steps_completed"], 2);
+        assert!(out.meta["elapsed_ms"].is_number());
+        assert_eq!(app.limits.snapshot(), json!({}));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exposure_and_strict_arguments_precede_account_access() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = Config::from_values(Default::default(), &dir.path().join("test.env"))?;
+        let app = App::start(cfg, true).await?;
+        let disabled = Request::parse("send", json!({"chat":123,"text":"test"}))?;
+        let err = app.execute(disabled).await.err().unwrap();
+        assert_eq!(failure(&err)["error"]["code"], "TOOL_DISABLED");
+        for (tool, args, code) in [
+            ("send", json!({"bogus":"invalid"}), "TOOL_DISABLED"),
+            (
+                "messages",
+                json!({"chats":[{"chat":123, "id":123}]}),
+                "INVALID_ARGUMENT",
+            ),
+            (
+                "messages",
+                json!({"chats":[{"chat":123, "extra":true}]}),
+                "INVALID_ARGUMENT",
+            ),
+            (
+                "messages",
+                json!({"chat":123, "reverse":1}),
+                "INVALID_ARGUMENT",
+            ),
+            (
+                "search",
+                json!({"query":"x", "scope":{"my_chats":null}}),
+                "INVALID_ARGUMENT",
+            ),
+            (
+                "search",
+                json!({"query":"x", "scope":"public_chats", "account":"all"}),
+                "INVALID_ARGUMENT",
+            ),
+            (
+                "chats",
+                json!({"chat":123, "account":"all"}),
+                "INVALID_ARGUMENT",
+            ),
+            (
+                "people",
+                json!({"action":"aliases", "account":"unknown"}),
+                "UNKNOWN_ACCOUNT",
+            ),
+        ] {
+            let error = app.call(tool, args).await.err().unwrap();
+            assert_eq!(failure(&error)["error"]["code"], code, "{tool}");
+        }
+        assert_eq!(app.limits.snapshot(), json!({}));
+        Ok(())
     }
 }

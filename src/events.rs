@@ -7,15 +7,19 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
+use grammers_client::session::types::{PeerId, PeerRef};
 use serde_json::{Value, json};
 use tokio::{
     sync::{Notify, broadcast},
     time::{Instant, timeout_at},
 };
 
-use crate::{App, Output};
+use crate::{
+    Account, App, Output,
+    catalog::{Event, Peer, Wait},
+};
 
 const CAPACITY: usize = 2000;
 
@@ -224,10 +228,57 @@ fn seq(event: &Value) -> u64 {
     event["seq"].as_u64().unwrap()
 }
 
+// Numeric selectors can match cached events offline. A leading '+' denotes
+// a phone number and always requires account-specific resolution.
+pub(crate) fn numeric_peer(peer: &Peer) -> Result<Option<i64>> {
+    let id = match peer {
+        Peer::Id(id) => *id,
+        Peer::Name(raw) => {
+            let name = raw.trim();
+            ensure!(!name.is_empty(), "INVALID_ARGUMENT: empty peer");
+            let digits = name.strip_prefix('-').unwrap_or(name);
+            if !digits.bytes().all(|c| c.is_ascii_digit()) {
+                return Ok(None);
+            }
+            name.parse().context("INVALID_ARGUMENT: invalid peer")?
+        }
+    };
+    ensure!(
+        PeerId::from_bot_api_dialog_id(id).is_some(),
+        "INVALID_ARGUMENT: invalid peer"
+    );
+    Ok(Some(id))
+}
+
+// wait and watch bypass App::one. Observe failures against the account
+// used for resolution, even when the requested account was a wildcard.
+fn resolved_id(app: &App, account: &Account, result: Result<PeerRef>) -> Result<i64> {
+    result
+        .inspect_err(|error| app.rpc_error(account, error))?
+        .id
+        .bot_api_dialog_id()
+        .context("INVALID_ARGUMENT: invalid peer")
+}
+
+pub(crate) async fn lookup_peer(app: &App, label: &str, peer: &Peer) -> Result<i64> {
+    let account = app.account(label)?;
+    let result = crate::session::resolve(app, &account, peer).await;
+    resolved_id(app, &account, result)
+}
+
+pub(crate) fn event_kinds(kinds: Option<&[Event]>) -> Result<&[Event]> {
+    let kinds = kinds.unwrap_or(&[Event::New]);
+    ensure!(
+        !kinds.is_empty(),
+        "INVALID_ARGUMENT: kinds must be a non-empty list"
+    );
+    Ok(kinds)
+}
+
 struct Filter<'a> {
     account: Option<&'a str>,
     chat_id: Option<i64>,
-    kinds: Vec<String>,
+    kinds: Vec<Event>,
     cursor: u64,
     reset: bool,
     settle: Duration,
@@ -237,68 +288,66 @@ struct Filter<'a> {
 }
 
 impl<'a> Filter<'a> {
-    fn parse(args: &'a Value, max_timeout: f64, bus: &Events) -> Result<Self> {
+    async fn new(app: &'a App, args: &'a Wait) -> Result<Self> {
         // Snapshot the tail before resolving usernames. A future cursor must
         // not swallow events arriving during the call, including after restart.
-        let tail = bus.last_seq();
-        let reset = args["boot_id"]
-            .as_str()
-            .is_some_and(|id| !id.is_empty() && id != bus.boot_id());
-        let cursor = match args["after_seq"].as_i64().unwrap_or(-1) {
+        let tail = app.events.last_seq();
+        let reset = args
+            .boot_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty() && id != app.events.boot_id());
+        let after = args.after_seq.unwrap_or(-1);
+        ensure!(after >= -1, "INVALID_ARGUMENT: invalid after_seq");
+        let cursor = match after {
             -1 => tail,
             _ if reset => 0,
-            n => (n.max(0) as u64).min(tail),
+            n => (n as u64).min(tail),
         };
+        // Bound comparisons per event while the replay buffer is locked.
         let mut kinds = Vec::new();
-        if args["kinds"].is_null() {
-            kinds.push("new".into());
-        } else {
-            let entries = args["kinds"]
-                .as_array()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| {
-                    anyhow::anyhow!("INVALID_ARGUMENT: kinds must be a non-empty list")
-                })?;
-            for entry in entries {
-                let kind = entry
-                    .as_str()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_lowercase();
-                ensure!(
-                    matches!(kind.as_str(), "new" | "edit" | "delete" | "reaction"),
-                    "INVALID_ARGUMENT: expected new, edit, delete or reaction"
-                );
-                if !kinds.contains(&kind) {
-                    kinds.push(kind);
-                }
+        for kind in event_kinds(args.kinds.as_deref())? {
+            if !kinds.contains(kind) {
+                kinds.push(*kind);
             }
         }
-        let timeout = args["timeout"]
-            .as_f64()
-            .unwrap_or(30.0)
-            .clamp(0.1, max_timeout);
-        let settle = args["settle_sec"]
-            .as_f64()
-            .unwrap_or(0.0)
-            .clamp(0.0, timeout);
-        Ok(Self {
-            account: args["account"].as_str().filter(|a| *a != "all"),
-            chat_id: args["chat"].as_i64().or_else(|| {
-                let raw = args["chat"].as_str()?.trim();
-                if raw.starts_with('+') {
-                    None
+        let mut account = args.account.as_deref().filter(|label| *label != "all");
+        if let Some(label) = account {
+            ensure!(
+                app.config.labels.iter().any(|a| a == label),
+                "UNKNOWN_ACCOUNT: use a label from health"
+            );
+        }
+        let chat_id = match &args.chat {
+            None => None,
+            Some(chat) => {
+                let id = if let Some(id) = numeric_peer(chat)? {
+                    id
                 } else {
-                    raw.parse().ok()
-                }
-            }),
+                    let label = account.unwrap_or(&app.config.default_account);
+                    account = Some(label);
+                    lookup_peer(app, label, chat).await?
+                };
+                ensure!(
+                    app.config.visible(id),
+                    "ACCESS_DENIED: chat is outside the allowlist"
+                );
+                Some(id)
+            }
+        };
+        let max_timeout =
+            (app.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as f64 - 5.0).clamp(1.0, 90.0);
+        let timeout = args.timeout.unwrap_or(30.0).clamp(0.1, max_timeout);
+        let settle = args.settle_sec.unwrap_or(0.0).clamp(0.0, timeout);
+        Ok(Self {
+            account,
+            chat_id,
             kinds,
             cursor,
             reset,
             settle: Duration::from_secs_f64(settle),
             timeout: Duration::from_secs_f64(timeout),
-            limit: args["limit"].as_i64().unwrap_or(50).clamp(1, 200) as usize,
-            include_text: args["include_text"].as_bool().unwrap_or(true),
+            limit: args.limit.unwrap_or(50).clamp(1, 200) as usize,
+            include_text: args.include_text.unwrap_or(true),
         })
     }
 
@@ -308,38 +357,20 @@ impl<'a> Filter<'a> {
         };
         let topic = event["topic_id"]
             .as_i64()
-            .and_then(|id| i32::try_from(id).ok());
-        self.chat_id.is_none_or(|id| id == chat)
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|id| *id > 0);
+        (event["topic_id"].is_null() || topic.is_some())
+            && self.chat_id.is_none_or(|id| id == chat)
             && self
                 .account
                 .is_none_or(|account| event["account"] == account)
-            && self.kinds.iter().any(|kind| event["kind"] == *kind)
+            && self.kinds.iter().any(|kind| event["kind"] == kind.as_str())
             && allowed(chat, topic)
     }
 }
 
-pub async fn wait(app: &App, args: &Value) -> Result<Output> {
-    let max =
-        (app.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as f64 - 5.0).clamp(1.0, 90.0);
-    let mut filter = Filter::parse(args, max, &app.events)?;
-    if let Some(label) = filter.account {
-        ensure!(
-            app.config.labels.iter().any(|a| a == label),
-            "UNKNOWN_ACCOUNT: use a label from health"
-        );
-    }
-    if let Some(id) = filter.chat_id {
-        ensure!(
-            app.config.visible(id),
-            "ACCESS_DENIED: chat is outside the allowlist"
-        );
-    } else if !args["chat"].is_null() {
-        let label = filter.account.unwrap_or(&app.config.default_account);
-        let account = app.account(label)?;
-        let peer = crate::session::resolve(app, &account, &args["chat"]).await?;
-        filter.chat_id = Some(peer.id.bot_api_dialog_id().unwrap_or(account.user_id));
-        filter.account = Some(label);
-    }
+pub(crate) async fn wait(app: &App, args: &Wait) -> Result<Output> {
+    let filter = Filter::new(app, args).await?;
     let label = filter.account;
     let result = app
         .events

@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog::{Either, Sql};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{
     Row,
@@ -8,6 +9,8 @@ use rusqlite::{
     types::ValueRef,
 };
 use std::time::Duration;
+
+const DEFAULT_ROWS: usize = 200;
 
 fn field(row: &Row<'_>, i: usize) -> rusqlite::Result<Value> {
     Ok(match row.get_ref(i)? {
@@ -122,13 +125,16 @@ fn authorize(ctx: AuthContext<'_>) -> Authorization {
 }
 
 impl Mirror {
-    pub fn query(&self, args: &Value, cfg: &Config) -> Result<Output> {
+    pub(crate) fn query(&self, args: &Sql, cfg: &Config) -> Result<Output> {
         ensure!(
             !cfg.restricted(),
             "SQL_DISABLED_WITH_CHAT_ALLOWLIST: use chats and messages"
         );
-        let cap = cfg.number("TG_SQL_MAX_ROWS", 200).max(1);
-        let rows = (args["max_rows"].as_u64().unwrap_or(200) as usize).clamp(1, cap);
+        let cap = cfg.number("TG_SQL_MAX_ROWS", DEFAULT_ROWS);
+        let rows = args
+            .max_rows
+            .map_or(DEFAULT_ROWS, |n| n as usize)
+            .clamp(1, cap);
         self.read_until(
             args,
             rows,
@@ -139,35 +145,15 @@ impl Mirror {
         )
     }
 
-    #[cfg(test)]
-    pub(super) fn read(
-        &self,
-        args: &Value,
-        rows: usize,
-        bytes: usize,
-        steps: usize,
-    ) -> Result<Output> {
-        self.read_until(
-            args,
-            rows,
-            bytes,
-            steps,
-            Instant::now() + Duration::from_secs(55),
-        )
-    }
-
     pub(super) fn read_until(
         &self,
-        args: &Value,
+        args: &Sql,
         rows: usize,
         bytes: usize,
         steps: usize,
         deadline: Instant,
     ) -> Result<Output> {
-        let sql = args["sql"]
-            .as_str()
-            .context("SQL_INVALID: expected SQL string")?;
-        validate(sql)?;
+        validate(&args.sql)?;
         let mut db = Connection::open_with_flags(
             &self.file,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -216,7 +202,7 @@ impl Mirror {
             }),
         )?;
         db.authorizer(Some(authorize))?;
-        execute(&db, sql, &args["params"], rows, bytes).map_err(|error| {
+        execute(&db, args, rows, bytes).map_err(|error| {
             let Some(e) = error.downcast_ref::<rusqlite::Error>() else {
                 return error;
             };
@@ -233,7 +219,7 @@ impl Mirror {
                 _ => "SQL_ERROR",
             };
             let hint = if msg.contains("fts5: syntax error")
-                || (msg.contains("no such column") && sql.to_ascii_lowercase().contains("fts"))
+                || (msg.contains("no such column") && args.sql.to_ascii_lowercase().contains("fts"))
             {
                 " Hint: wrap FTS5 terms containing -, @, :, / or + in double quotes."
             } else {
@@ -247,35 +233,37 @@ impl Mirror {
     }
 }
 
-fn execute(
-    db: &Connection,
-    sql: &str,
-    bindings: &Value,
-    max_rows: usize,
-    max_bytes: usize,
-) -> Result<Output> {
-    let mut stmt = db.prepare(sql)?;
+fn execute(db: &Connection, args: &Sql, max_rows: usize, max_bytes: usize) -> Result<Output> {
+    let mut stmt = db.prepare(&args.sql)?;
     ensure!(stmt.readonly(), "SQL_FORBIDDEN: query is not read-only");
     let count = stmt.parameter_count();
-    match bindings {
-        Value::Array(a) => ensure!(a.len() == count, "SQL_INVALID: parameter count mismatch"),
-        Value::Object(_) => (),
-        Value::Null if count == 0 => (),
-        _ => bail!("SQL_INVALID: expected positional or named parameters"),
-    }
-    for i in 1..=count {
-        let v = if bindings.is_array() {
-            &bindings[i - 1]
-        } else {
-            let key = stmt
-                .parameter_name(i)
-                .context("SQL_INVALID: expected named parameter")?;
-            bindings
-                .get(&key[1..])
-                .or_else(|| bindings.get(key))
-                .context("SQL_INVALID: missing named parameter")?
-        };
-        stmt.raw_bind_parameter(i, scalar(v)?)?;
+    match &args.params {
+        None => ensure!(
+            count == 0,
+            "SQL_INVALID: expected positional or named parameters"
+        ),
+        Some(Either::First(values)) => {
+            ensure!(
+                values.len() == count,
+                "SQL_INVALID: parameter count mismatch"
+            );
+            for (i, value) in values.iter().enumerate() {
+                stmt.raw_bind_parameter(i + 1, scalar(value)?)?;
+            }
+        }
+        Some(Either::Second(values)) => {
+            for i in 1..=count {
+                let key = stmt
+                    .parameter_name(i)
+                    .context("SQL_INVALID: expected named parameter")?;
+                // SQLite treats :id and @id as distinct parameters.
+                let value = values
+                    .get(key)
+                    .or_else(|| values.get(&key[1..]))
+                    .context("SQL_INVALID: missing named parameter")?;
+                stmt.raw_bind_parameter(i, scalar(value)?)?;
+            }
+        }
     }
     let columns = stmt.column_names().map(String::from).collect::<Vec<_>>();
     let mut bytes = serde_json::to_vec(&columns)?.len() + 96;

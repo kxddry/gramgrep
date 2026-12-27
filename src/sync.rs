@@ -24,6 +24,19 @@ mod live;
 mod refresh;
 pub use refresh::refresh;
 
+/// A discussion thread alone cannot establish that the peer is a forum.
+pub(crate) fn draft_topic(forum: bool, top: Option<i32>) -> Option<i32> {
+    forum.then_some(top.unwrap_or(1)).filter(|&id| id > 0)
+}
+
+pub(crate) fn known_forum(db: &Connection, label: &str, chat: i64) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM chats WHERE account=? AND chat_id=? AND is_forum=1)",
+        )?
+        .query_row(params![label, chat], |r| r.get(0))?)
+}
+
 #[derive(Clone)]
 struct Sink {
     label: String,
@@ -86,47 +99,59 @@ impl Sink {
         format!("topics:{}:{chat}", self.label)
     }
 
-    fn draft(&self, db: &Connection, u: &t::UpdateDraftMessage) -> Result<()> {
+    fn ingest_draft(
+        &self,
+        db: &Connection,
+        u: &t::UpdateDraftMessage,
+        peers: Option<&PeerMap>,
+        live_changes: Option<&mut Vec<Change>>,
+    ) -> Result<Option<Value>> {
         let chat = record::signed(&u.peer);
-        let topic = u.top_msg_id;
-        if u.saved_peer_id.is_some() || !self.config.allows(chat, topic) {
-            return Ok(());
-        }
-        if !self.config.allows(chat, None)
-            && !db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM chats WHERE account=? AND chat_id=? AND is_forum=1)",
-                params![self.label, chat],
-                |r| r.get::<_, bool>(0),
-            )?
+        if u.saved_peer_id.is_some()
+            || u.top_msg_id.is_some_and(|id| id <= 0)
+            || !self.config.visible(chat)
         {
-            return Ok(());
+            return Ok(None);
         }
-        let tid = topic.unwrap_or_default();
-        match &u.draft {
-            e::DraftMessage::Message(d) if !d.message.is_empty() => {
-                let reply = match &d.reply_to {
-                    Some(e::InputReplyTo::Message(r)) => Some(r.reply_to_msg_id),
-                    _ => None,
-                };
-                mirror::upsert(
-                    db,
-                    "drafts",
-                    &[
-                        ("account", self.label.clone().into()),
-                        ("chat_id", chat.into()),
-                        ("topic_id", tid.into()),
-                    ],
-                    &json!({"text":record::text(&d.message),"reply_to_id":reply,"date_utc":record::iso(d.date)}),
-                )?;
+        let forum = if matches!(u.peer, e::Peer::Channel(_)) {
+            let known = known_forum(db, &self.label, chat)?;
+            if let Some((peer, card)) = peers.and_then(|m| m.get(&chat)) {
+                if peer.id.bot_api_dialog_id() != Some(chat) || card["id"] != chat {
+                    return Ok(None);
+                }
+                // Later updates, including clears, can omit the peer entirely.
+                let reported = card["is_forum"] == true;
+                if reported != known {
+                    Mirror::put_chat(db, &self.label, &json!({"id":chat,"is_forum":reported}))?;
+                    if let Some(changes) = live_changes {
+                        changes.push(Change::Chat(chat));
+                    }
+                }
+                reported
+            } else {
+                known
             }
-            _ => {
-                db.execute(
-                    "DELETE FROM drafts WHERE account=? AND chat_id=? AND topic_id=?",
-                    params![self.label, chat, tid],
-                )?;
+        } else {
+            false
+        };
+        let topic = draft_topic(forum, u.top_msg_id);
+        if !self.config.allows(chat, topic) {
+            return Ok(None);
+        }
+        let mut row = json!({"chat_id":chat,"topic_id":topic});
+        if let e::DraftMessage::Message(d) = &u.draft
+            && !d.message.is_empty()
+        {
+            row["text"] = json!(record::text(&d.message));
+            row["date"] = json!(record::iso(d.date));
+            if let Some(e::InputReplyTo::Message(r)) = &d.reply_to
+                && r.reply_to_msg_id > 0
+                && Some(r.reply_to_msg_id) != topic
+            {
+                row["reply_to"] = json!(r.reply_to_msg_id);
             }
         }
-        Ok(())
+        Ok(Some(row))
     }
 }
 

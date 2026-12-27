@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog::Stories;
 
 pub(super) async fn full(app: &App, ac: &Account, p: PeerRef, c: &mut Value) -> Result<()> {
     match c["type"].as_str() {
@@ -91,16 +92,14 @@ fn list(
     Output::new(data)
         .with_meta(json!({"returned":returned,"scanned":scanned,"truncated":truncated}))
 }
-pub(crate) fn aliases(app: &App, label: &str, a: &Value) -> Result<Output> {
+pub(crate) fn aliases(app: &App, label: &str, a: &People) -> Result<Output> {
     ensure!(
-        a["cursor"].is_null(),
+        a.cursor.is_none(),
         "INVALID_CURSOR: cursor requires contacts"
     );
-    let q = a["query"].as_str().unwrap_or("").trim();
-    let max = limit(a, 50, 200);
+    let query = a.query().to_lowercase();
     let rows = app.mirror.aliases(label)?;
     let rows = rows.as_array().context("MIRROR_ERROR: invalid aliases")?;
-    let query = q.to_lowercase();
     let items: Vec<_> = rows
         .iter()
         .filter(|x| {
@@ -124,141 +123,155 @@ pub(crate) fn aliases(app: &App, label: &str, a: &Value) -> Result<Output> {
     } else {
         rows.len()
     };
-    Ok(list(json!({}), "aliases", items, max, scanned, false))
+    Ok(list(json!({}), "aliases", items, a.limit(), scanned, false))
 }
 
-pub async fn people(app: &App, ac: &Account, a: &Value) -> Result<Output> {
-    let act = a["action"].as_str().unwrap_or("resolve");
-    let q = a["query"].as_str().unwrap_or("").trim();
-    let max = limit(a, 50, if act == "contacts" { 1000 } else { 200 });
+fn contact_offset(cursor: Option<&str>) -> Result<usize> {
+    const MAX_OFFSET_DIGITS: usize = 10;
+    let cursor = cursor.unwrap_or("0");
     ensure!(
-        act == "contacts" || a["cursor"].is_null(),
+        cursor.len() <= MAX_OFFSET_DIGITS && cursor.bytes().all(|b| b.is_ascii_digit()),
+        "INVALID_CURSOR: invalid contacts offset"
+    );
+    cursor
+        .parse()
+        .context("INVALID_CURSOR: invalid contacts offset")
+}
+
+async fn contacts(app: &App, ac: &Account, a: &People) -> Result<Output> {
+    let offset = contact_offset(a.cursor.as_deref())?;
+    let max = a.limit();
+    let users = match ac
+        .client
+        .invoke(&f::contacts::GetContacts { hash: 0 })
+        .await?
+    {
+        e::contacts::Contacts::Contacts(x) => {
+            let contacts: HashSet<_> = x
+                .contacts
+                .into_iter()
+                .map(|e::Contact::Contact(c)| c.user_id)
+                .collect();
+            x.users
+                .into_iter()
+                .filter(|u| contacts.contains(&u.id()))
+                .collect()
+        }
+        _ => vec![],
+    };
+    session::warm(app, ac, &[], &users).await?;
+    let scanned = users.len();
+    {
+        let mut db = app.mirror.lock()?;
+        let tx = db.transaction()?;
+        for user in &users {
+            if let e::User::User(x) = user
+                && app.config.allows(x.id, None)
+            {
+                crate::mirror::upsert(
+                    &tx,
+                    "contacts",
+                    &[
+                        ("account", ac.label.clone().into()),
+                        ("user_id", x.id.into()),
+                    ],
+                    &json!({"first_name":x.first_name,"last_name":x.last_name,"username":x.username,"phone":x.phone,"is_bot":x.bot}),
+                )?;
+            }
+        }
+        tx.commit()?;
+    }
+    let query = a.query().to_lowercase();
+    let mut rows: Vec<_> = users
+        .into_iter()
+        .filter_map(|u| {
+            let e::User::User(x) = &u else { return None };
+            if !app.config.allows(x.id, None) {
+                return None;
+            }
+            let phone = x.phone.clone();
+            let mut c = card(ac, &Peer::User(User::from_raw(&ac.client, u)));
+            c["name"] = c["title"].clone();
+            c["phone"] = json!(phone);
+            matches(&c, &query).then_some(c)
+        })
+        .skip(offset)
+        .take(max + 1)
+        .collect();
+    let more = rows.len() > max;
+    let scanned = if app.config.restricted() {
+        rows.len()
+    } else {
+        scanned
+    };
+    rows.truncate(max);
+    Ok(Output::new(json!({"contacts":rows})).with_meta(json!({"returned":rows.len(),"scanned":scanned,"truncated":more,"next_cursor":more.then(||(offset+max).to_string())})))
+}
+
+async fn feed(app: &App, ac: &Account, max: usize) -> Result<Output> {
+    let mut rows = vec![];
+    let mut more = false;
+    if let e::stories::AllStories::Stories(r) = ac
+        .client
+        .invoke(&f::stories::GetAllStories {
+            next: false,
+            hidden: false,
+            state: None,
+        })
+        .await?
+    {
+        more = !app.config.restricted() && r.has_more;
+        for e::PeerStories::Stories(x) in r.peer_stories {
+            let cid = pid(&x.peer);
+            if app.config.allows(cid, None) {
+                add_stories(&mut rows, cid, x.stories);
+            }
+        }
+    }
+    let n = rows.len();
+    Ok(list(
+        json!({"story_scope":Stories::Feed}),
+        "stories",
+        rows,
+        max,
+        n,
+        more,
+    ))
+}
+
+async fn resolve(app: &App, ac: &Account, action: Person, q: &str) -> Result<(PeerRef, i64)> {
+    ensure!(
+        !q.is_empty() || !matches!(action, Person::Resolve | Person::CommonChats),
+        "INVALID_ARGUMENT: query required"
+    );
+    let peer = PeerArg::Name(if q.is_empty() { "me" } else { q }.to_owned());
+    let p = session::resolve(app, ac, &peer).await?;
+    let cid = id(p);
+    if action != Person::Resolve {
+        app.config.require(cid, None)?
+    }
+    Ok((p, cid))
+}
+
+pub(crate) async fn people(app: &App, ac: &Account, a: &People) -> Result<Output> {
+    let act = a.action.unwrap_or(Person::Resolve);
+    ensure!(
+        act == Person::Contacts || a.cursor.is_none(),
         "INVALID_CURSOR: cursor requires contacts"
     );
     ensure!(
-        act == "aliases" || a["account"] != "all",
+        act == Person::Aliases || a.account.as_deref() != Some("all"),
         "INVALID_ARGUMENT: choose one account"
     );
-    if act == "aliases" {
-        return aliases(app, &ac.label, a);
-    }
-    if act == "contacts" {
-        let cursor = a["cursor"].as_str().unwrap_or("0");
-        ensure!(
-            cursor.len() <= 10 && cursor.bytes().all(|b| b.is_ascii_digit()),
-            "INVALID_CURSOR: invalid contacts offset"
-        );
-        let offset = cursor
-            .parse::<usize>()
-            .context("INVALID_CURSOR: invalid contacts offset")?;
-        let users = match ac
-            .client
-            .invoke(&f::contacts::GetContacts { hash: 0 })
-            .await?
-        {
-            e::contacts::Contacts::Contacts(x) => {
-                let contacts: HashSet<_> = x
-                    .contacts
-                    .into_iter()
-                    .map(|e::Contact::Contact(c)| c.user_id)
-                    .collect();
-                x.users
-                    .into_iter()
-                    .filter(|u| contacts.contains(&u.id()))
-                    .collect()
-            }
-            _ => vec![],
-        };
-        session::warm(app, ac, &[], &users).await?;
-        let scanned = users.len();
-        {
-            let mut db = app.mirror.lock()?;
-            let tx = db.transaction()?;
-            for user in &users {
-                if let e::User::User(x) = user
-                    && app.config.allows(x.id, None)
-                {
-                    crate::mirror::upsert(
-                        &tx,
-                        "contacts",
-                        &[
-                            ("account", ac.label.clone().into()),
-                            ("user_id", x.id.into()),
-                        ],
-                        &json!({"first_name":x.first_name,"last_name":x.last_name,"username":x.username,"phone":x.phone,"is_bot":x.bot}),
-                    )?;
-                }
-            }
-            tx.commit()?;
-        }
-        let query = q.to_lowercase();
-        let mut rows: Vec<_> = users
-            .into_iter()
-            .filter_map(|u| {
-                let e::User::User(x) = &u else { return None };
-                if !app.config.allows(x.id, None) {
-                    return None;
-                }
-                let phone = x.phone.clone();
-                let mut c = card(ac, &Peer::User(User::from_raw(&ac.client, u)));
-                c["name"] = c["title"].clone();
-                c["phone"] = json!(phone);
-                matches(&c, &query).then_some(c)
-            })
-            .skip(offset)
-            .take(max + 1)
-            .collect();
-        let more = rows.len() > max;
-        let scanned = if app.config.restricted() {
-            rows.len()
-        } else {
-            scanned
-        };
-        rows.truncate(max);
-        return Ok(Output::new(json!({"contacts":rows})).with_meta(json!({"returned":rows.len(),"scanned":scanned,"truncated":more,"next_cursor":more.then(||(offset+max).to_string())})));
-    }
-    let story = a["story_scope"].as_str().unwrap_or("active");
-    if act == "stories" && story == "feed" {
-        let mut rows = vec![];
-        let mut more = false;
-        if let e::stories::AllStories::Stories(r) = ac
-            .client
-            .invoke(&f::stories::GetAllStories {
-                next: false,
-                hidden: false,
-                state: None,
-            })
-            .await?
-        {
-            more = !app.config.restricted() && r.has_more;
-            for e::PeerStories::Stories(x) in r.peer_stories {
-                let cid = pid(&x.peer);
-                if app.config.allows(cid, None) {
-                    add_stories(&mut rows, cid, x.stories);
-                }
-            }
-        }
-        let n = rows.len();
-        return Ok(list(
-            json!({"story_scope":story}),
-            "stories",
-            rows,
-            max,
-            n,
-            more,
-        ));
-    }
-    ensure!(
-        !q.is_empty() || !matches!(act, "resolve" | "common_chats"),
-        "INVALID_ARGUMENT: query required"
-    );
-    let p = session::resolve(app, ac, &json!(if q.is_empty() { "me" } else { q })).await?;
-    let cid = id(p);
-    if act != "resolve" {
-        app.config.require(cid, None)?
-    }
+    let q = a.query();
+    let max = a.limit();
+    let story = a.story_scope.unwrap_or(Stories::Active);
     match act {
-        "profile" | "resolve" => {
+        Person::Aliases => aliases(app, &ac.label, a),
+        Person::Contacts => contacts(app, ac, a).await,
+        Person::Stories if story == Stories::Feed => feed(app, ac, max).await,
+        Person::Profile | Person::Resolve => {
+            let (p, cid) = resolve(app, ac, act, q).await?;
             let entity = ac.client.resolve_peer(p).await?;
             let mut c = card(ac, &entity);
             ensure!(c["id"] == cid, "PEER_MISMATCH: unexpected peer");
@@ -269,7 +282,7 @@ pub async fn people(app: &App, ac: &Account, a: &Value) -> Result<Output> {
             {
                 c["phone"] = json!(x.phone);
             }
-            if act == "profile" {
+            if act == Person::Profile {
                 full(app, ac, p, &mut c).await?;
                 if cid > 0 {
                     c["photos_count"] = json!(ac.client.iter_profile_photos(p).total().await?);
@@ -277,7 +290,8 @@ pub async fn people(app: &App, ac: &Account, a: &Value) -> Result<Output> {
             }
             Ok(Output::new(c))
         }
-        "common_chats" => {
+        Person::CommonChats => {
+            let (p, cid) = resolve(app, ac, act, q).await?;
             ensure!(cid > 0, "INVALID_ARGUMENT: common_chats requires a user");
             let result = ac
                 .client
@@ -310,7 +324,8 @@ pub async fn people(app: &App, ac: &Account, a: &Value) -> Result<Output> {
                 more && !app.config.restricted(),
             ))
         }
-        "photos" => {
+        Person::Photos => {
+            let (p, cid) = resolve(app, ac, act, q).await?;
             let mut it = ac.client.iter_profile_photos(p);
             let mut rows = vec![];
             while rows.len() <= max {
@@ -322,9 +337,10 @@ pub async fn people(app: &App, ac: &Account, a: &Value) -> Result<Output> {
             let n = rows.len();
             Ok(list(json!({"peer_id":cid}), "photos", rows, max, n, false))
         }
-        "stories" => {
+        Person::Stories => {
+            let (p, cid) = resolve(app, ac, act, q).await?;
             let mut rows = vec![];
-            let (items, total) = if story == "active" {
+            let (items, total) = if story == Stories::Active {
                 let e::stories::PeerStories::Stories(r) = ac
                     .client
                     .invoke(&f::stories::GetPeerStories { peer: p.into() })
@@ -334,7 +350,7 @@ pub async fn people(app: &App, ac: &Account, a: &Value) -> Result<Output> {
                 (x.stories, 0)
             } else {
                 let limit = (max + 1).min(200) as i32;
-                let e::stories::Stories::Stories(x) = if story == "pinned" {
+                let e::stories::Stories::Stories(x) = if story == Stories::Pinned {
                     ac.client
                         .invoke(&f::stories::GetPinnedStories {
                             peer: p.into(),
@@ -364,7 +380,6 @@ pub async fn people(app: &App, ac: &Account, a: &Value) -> Result<Output> {
                 total > n,
             ))
         }
-        _ => bail!("INVALID_ARGUMENT: invalid people action"),
     }
 }
 
@@ -381,6 +396,42 @@ mod tests {
     }
     #[test]
     fn contact_limit_is_one_thousand() {
-        assert_eq!(limit(&json!({"limit":1001}), 50, 1000), 1000);
+        let args = People {
+            action: Some(Person::Contacts),
+            limit: Some(1001),
+            ..Default::default()
+        };
+        assert_eq!(args.limit(), 1000);
+    }
+
+    #[test]
+    fn contact_cursor_is_a_bounded_decimal_offset() -> Result<()> {
+        assert_eq!(contact_offset(None)?, 0);
+        assert_eq!(contact_offset(Some("0000000042"))?, 42);
+        for bad in ["", "+1", "-1", " 1", "1.5", "00000000001", "opaque"] {
+            assert!(contact_offset(Some(bad)).is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn people_query_defaults_depend_on_the_action() -> Result<()> {
+        let (_dir, app, ac) = crate::dialogs::tests::offline("10").await?;
+        for action in [None, Some(Person::Resolve), Some(Person::CommonChats)] {
+            let args = People {
+                action,
+                query: Some(" ".into()),
+                ..Default::default()
+            };
+            let error = people(&app, &ac, &args)
+                .await
+                .err()
+                .context("unexpected lookup")?;
+            assert_eq!(error.to_string(), "INVALID_ARGUMENT: query required");
+        }
+        for action in [Person::Profile, Person::Stories, Person::Photos] {
+            assert_eq!(resolve(&app, &ac, action, "").await?.1, ac.user_id);
+        }
+        Ok(())
     }
 }

@@ -130,7 +130,14 @@ async fn process(
             row["media"]["mime"].as_str().unwrap_or("audio/ogg")
         };
         let Some(data) = app
-            .audited(external::recognize(app, a, r, &bytes, mime, false, true))
+            .audited(external::recognize(
+                app,
+                a,
+                r,
+                &bytes,
+                mime,
+                external::Mode::Background,
+            ))
             .await?
         else {
             return Ok(true);

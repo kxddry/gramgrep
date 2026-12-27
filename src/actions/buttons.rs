@@ -9,10 +9,10 @@ enum Button<'a> {
     Unsupported,
 }
 
-fn select<'a>(markup: &'a e::ReplyMarkup, args: &Value) -> Result<Button<'a>> {
-    let label = args["button"].as_str();
-    let data = args["callback_data"].as_str();
-    let hex = args["callback_hex"].as_str();
+fn select<'a>(markup: &'a e::ReplyMarkup, args: &MessageAction) -> Result<Button<'a>> {
+    let label = args.button.as_deref();
+    let data = args.callback_data.as_deref();
+    let hex = args.callback_hex.as_deref();
     ensure!(
         [label, data, hex].iter().flatten().count() == 1,
         "INVALID_ARGUMENT: choose one button label, callback_data or callback_hex"
@@ -95,7 +95,7 @@ pub(super) async fn click(
     op: &Mutation<'_>,
     src: Target,
     msg: &Message,
-    args: &Value,
+    args: &MessageAction,
     out: &mut Value,
 ) -> Result<()> {
     let keyboard = msg
@@ -139,13 +139,11 @@ pub(super) async fn click(
     Ok(())
 }
 
-fn votes(media: &t::MessageMediaPoll, options: &Value) -> Result<Vec<Vec<u8>>> {
+fn votes(media: &t::MessageMediaPoll, options: Option<&[String]>) -> Result<Vec<Vec<u8>>> {
     let e::Poll::Poll(poll) = &media.poll;
     let e::PollResults::Results(results) = &media.results;
     ensure!(!poll.closed, "POLL_CLOSED: poll is closed");
-    let options = options
-        .as_array()
-        .context("INVALID_ARGUMENT: use an array of poll answer tokens")?;
+    let options = options.context("INVALID_ARGUMENT: use an array of poll answer tokens")?;
     ensure!(
         poll.multiple_choice || options.len() <= 1,
         "INVALID_ARGUMENT: this poll accepts only one answer"
@@ -185,10 +183,7 @@ fn votes(media: &t::MessageMediaPoll, options: &Value) -> Result<Vec<Vec<u8>>> {
     let mut seen = HashSet::new();
     options
         .iter()
-        .map(|value| {
-            let token = value
-                .as_str()
-                .context("INVALID_ARGUMENT: use poll answer tokens")?;
+        .map(|token| {
             ensure!(
                 seen.insert(token),
                 "INVALID_ARGUMENT: duplicate poll answer"
@@ -205,7 +200,7 @@ pub(super) async fn vote(
     op: &Mutation<'_>,
     src: Target,
     msg: &mut Message,
-    options: &Value,
+    options: Option<&[String]>,
     out: &mut Value,
     started: std::time::Instant,
 ) -> Result<()> {
@@ -259,6 +254,12 @@ pub(super) async fn vote(
 mod tests {
     use super::*;
 
+    fn click_args(mut fields: Value) -> MessageAction {
+        fields["action"] = json!("click_button");
+        fields["chat"] = json!(7);
+        serde_json::from_value(fields).unwrap()
+    }
+
     fn inline(buttons: Vec<e::InlineButtonType>) -> e::ReplyMarkup {
         let buttons = buttons
             .into_iter()
@@ -290,7 +291,7 @@ mod tests {
     fn exact_unique_callback_only() {
         let markup = inline(vec![callback(false)]);
         assert_eq!(
-            select(&markup, &json!({"callback_hex":"ff01"})).unwrap(),
+            select(&markup, &click_args(json!({"callback_hex":"ff01"}))).unwrap(),
             Button::Callback(&[255, 1])
         );
         for args in [
@@ -299,9 +300,9 @@ mod tests {
             json!({"callback_data":"ff01"}),
             json!({"button":"Confirm","callback_hex":"ff01"}),
         ] {
-            assert!(select(&markup, &args).is_err());
+            assert!(select(&markup, &click_args(args)).is_err());
         }
-        let label = json!({"button":"Confirm"});
+        let label = click_args(json!({"button":"Confirm"}));
         assert!(
             select(
                 &inline(vec![callback(false), e::InlineButtonType::Buy]),
@@ -351,7 +352,7 @@ mod tests {
             }
             .into();
             assert_eq!(
-                select(&kb, &json!({"button":label})).unwrap(),
+                select(&kb, &click_args(json!({"button":label}))).unwrap(),
                 if plain {
                     Button::Reply(label)
                 } else {
@@ -430,26 +431,27 @@ mod tests {
     #[test]
     fn votes_use_current_opaque_tokens_and_revote_policy() {
         let mut media = poll();
-        let args = json!(["hex:ff", "ff", "hex:00", "hex:6865783a6666"]);
+        let args = ["hex:ff", "ff", "hex:00", "hex:6865783a6666"].map(String::from);
         assert_eq!(
-            votes(&media, &args).unwrap(),
+            votes(&media, Some(&args)).unwrap(),
             [vec![255], b"ff".to_vec(), vec![0], b"hex:ff".to_vec()]
         );
-        assert!(votes(&media, &json!([])).unwrap().is_empty());
-        for bad in [
-            Value::Null,
-            json!(["ff", "ff"]),
-            json!(["absent"]),
-            json!([1]),
-        ] {
-            assert!(votes(&media, &bad).is_err());
-        }
+        assert!(votes(&media, Some(&[])).unwrap().is_empty());
+        assert!(votes(&media, None).is_err());
+        assert!(votes(&media, Some(&["ff".into(), "ff".into()])).is_err());
+        assert!(votes(&media, Some(&["absent".into()])).is_err());
+        assert!(
+            serde_json::from_value::<MessageAction>(json!({
+                "action":"vote_poll","chat":7,"msg_id":1,"options":[1]
+            }))
+            .is_err()
+        );
         let e::Poll::Poll(p) = &mut media.poll;
         p.multiple_choice = false;
-        assert!(votes(&media, &args).is_err());
+        assert!(votes(&media, Some(&args)).is_err());
         let e::Poll::Poll(p) = &mut media.poll;
         p.quiz = true;
-        assert!(votes(&media, &json!([])).is_err());
+        assert!(votes(&media, Some(&[])).is_err());
         let e::Poll::Poll(p) = &mut media.poll;
         p.quiz = false;
         p.revoting_disabled = true;
@@ -464,11 +466,11 @@ mod tests {
             }
             .into(),
         ]);
-        assert!(votes(&media, &json!(["ff"])).is_err());
+        assert!(votes(&media, Some(&["ff".into()])).is_err());
         let e::Poll::Poll(p) = &mut media.poll;
         p.closed = true;
         assert!(
-            votes(&media, &json!(["ff"]))
+            votes(&media, Some(&["ff".into()]))
                 .unwrap_err()
                 .to_string()
                 .starts_with("POLL_CLOSED:")

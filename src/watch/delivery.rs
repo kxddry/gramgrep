@@ -1,4 +1,4 @@
-use super::{Rule, allowed, endpoint, matches, pattern, store, text};
+use super::{MAX_SETTLE_SEC, Matcher, Rule, allowed, endpoint, store, text};
 use crate::App;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -197,21 +197,29 @@ struct Active {
     rule: Arc<Rule>,
     created: DateTime<Utc>,
     expires: Option<DateTime<Utc>>,
-    contains: Option<regex::Regex>,
+    settle: Duration,
+    matcher: Matcher,
 }
 
 impl Active {
     fn new(rule: Rule) -> Result<Self> {
         let view = &rule.view;
         let created = text(view, "created_at").parse()?;
-        let expires = view["expires_at"].as_str().map(str::parse).transpose()?;
-        let filter = text(view, "contains");
-        let contains = (!filter.is_empty()).then(|| pattern(filter)).transpose()?;
+        let expires = match &view["expires_at"] {
+            Value::Null => None,
+            value => Some(value.as_str().context("invalid watch expiry")?.parse()?),
+        };
+        let matcher = Matcher::compile(view)?;
+        let settle = view["settle_sec"]
+            .as_f64()
+            .filter(|seconds| (0.0..=MAX_SETTLE_SEC).contains(seconds))
+            .context("invalid watch settle_sec")?;
         Ok(Self {
             rule: Arc::new(rule),
             created,
             expires,
-            contains,
+            settle: Duration::from_secs_f64(settle),
+            matcher,
         })
     }
 }
@@ -262,12 +270,11 @@ fn enqueue(
         if published < active.created
             || active.expires.is_some_and(|at| published >= at)
             || !allowed(&app.config, v)
-            || !matches(v, &e, active.contains.as_ref())
+            || !active.matcher.matches(v, &e)
         {
             continue;
         }
-        let settle =
-            Duration::from_secs_f64(v["settle_sec"].as_f64().unwrap_or(8.).clamp(0., 120.));
+        let settle = active.settle;
         let mut key = (
             text(v, "id").to_owned(),
             text(&e, "account").to_owned(),
@@ -439,12 +446,33 @@ mod tests {
         writer.execute("UPDATE watches SET contains='changed'", [])?;
         assert!(recheck(&app, &burst.rule, false).is_err());
         let active = rules.load(&db)?;
-        assert!(active[0].contains.as_ref().unwrap().is_match("CHANGED"));
+        assert!(
+            active[0]
+                .matcher
+                .contains
+                .as_ref()
+                .unwrap()
+                .is_match("CHANGED")
+        );
         writer.execute(
             "UPDATE watches SET contains='', webhook_url='https://example.org/replaced'",
             [],
         )?;
         assert!(recheck(&app, &burst.rule, false).is_err());
+        writer.execute(r#"UPDATE watches SET kinds='["new","unrecognized"]'"#, [])?;
+        assert!(rules.load(&db)?.is_empty());
+        writer.execute(
+            r#"UPDATE watches SET kinds='["new"]', direction='unknown'"#,
+            [],
+        )?;
+        assert!(rules.load(&db)?.is_empty());
+        writer.execute(
+            "UPDATE watches SET direction='all', settle_sec='invalid'",
+            [],
+        )?;
+        assert!(rules.load(&db)?.is_empty());
+        writer.execute("UPDATE watches SET settle_sec=0", [])?;
+        assert_eq!(rules.load(&db)?.len(), 1);
         writer.execute("DELETE FROM watches", [])?;
         assert!(rules.load(&db)?.is_empty());
         assert!(recheck(&app, &burst.rule, false).is_err());

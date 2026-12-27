@@ -20,8 +20,14 @@ fn graph(g: e::StatsGraph) -> Value {
     }
 }
 
-fn limited(err: &InvocationError) -> bool {
-    matches!(err,InvocationError::Rpc(rpc) if rpc.code==420)
+// Pass account failures through to the single- or multi-chat dispatcher.
+// Both call App::rpc_error before producing an error response.
+fn detail_error(err: InvocationError) -> Result<String> {
+    match err {
+        InvocationError::Rpc(rpc) if !matches!(rpc.code, 401 | 420) => Ok(rpc.name),
+        InvocationError::Rpc(_) => Err(err.into()),
+        _ => Ok("REQUEST_FAILED".into()),
+    }
 }
 
 fn annotate(row: &mut Value, peers: &HashMap<i64, Value>) {
@@ -39,8 +45,13 @@ fn annotate(row: &mut Value, peers: &HashMap<i64, Value>) {
 }
 
 impl Reader<'_> {
-    async fn detail(&self, key: &str, p: PeerRef, msg_id: i32) -> Result<Value, InvocationError> {
-        if key == "read_by" {
+    async fn detail(
+        &self,
+        section: Include,
+        p: PeerRef,
+        msg_id: i32,
+    ) -> Result<Value, InvocationError> {
+        if section == Include::ReadBy {
             let readers = self
                 .account
                 .client
@@ -74,44 +85,45 @@ impl Reader<'_> {
         )
     }
 
-    pub(super) async fn details(&mut self, rows: &mut [Value]) -> Result<()> {
+    pub(super) async fn details(&mut self, rows: &mut [Row]) -> Result<()> {
         for row in rows.iter_mut() {
-            annotate(row, &self.peers);
+            annotate(&mut row.data, &self.peers);
         }
         if matches!(self.mode, Mode::Scheduled) {
             return Ok(());
         }
         let Some(p) = self.peer else { return Ok(()) };
-        for key in ["read_by", "stats"] {
-            if !includes(self.args, key) {
+        for section in [Include::ReadBy, Include::Stats] {
+            if !self.args.includes(section) {
                 continue;
             }
-            let eligible = |r: &Value| key != "read_by" || r["out"] == true;
+            let key = section.as_str();
+            let eligible = |r: &Row| section != Include::ReadBy || r.data["out"] == true;
             if rows.iter().filter(|r| eligible(r)).count() > DETAILS {
                 self.meta[format!("{key}_capped_at")] = json!(DETAILS);
             }
+            let error = format!("{key}_error");
             for row in rows.iter_mut().filter(|r| eligible(r)).take(DETAILS) {
-                let mid = row["id"].as_i64().unwrap() as i32;
-                let error = format!("{key}_error");
-                if key == "stats" && p.id.kind() != PeerKind::Channel {
-                    row[&error] = json!("UNSUPPORTED_STATS");
+                if section == Include::Stats && p.id.kind() != PeerKind::Channel {
+                    row.data[&error] = json!("UNSUPPORTED_STATS");
                     continue;
                 }
                 self.charge("details")?;
-                match self.detail(key, p, mid).await {
-                    Ok(value) => row[key] = value,
-                    Err(err) if limited(&err) => return Err(err.into()),
-                    Err(err) if err.is("CHAT_ADMIN_REQUIRED") => {
-                        row[&error] = json!("CHAT_ADMIN_REQUIRED");
-                        self.meta[&error] = row[&error].clone();
-                        break;
+                match self.detail(section, p, row.id).await {
+                    Ok(value) => row.data[key] = value,
+                    Err(err) => {
+                        let name = detail_error(err)?;
+                        let admin_required = name == "CHAT_ADMIN_REQUIRED";
+                        row.data[&error] = Value::String(name);
+                        if admin_required {
+                            self.meta[&error] = row.data[&error].clone();
+                            break;
+                        }
                     }
-                    Err(InvocationError::Rpc(err)) => row[&error] = json!(err.name),
-                    Err(_) => row[&error] = json!("REQUEST_FAILED"),
                 }
             }
         }
-        if includes(self.args, "read_by") || includes(self.args, "reactions") {
+        if self.args.includes(Include::ReadBy) || self.args.includes(Include::Reactions) {
             self.names(rows, p).await?;
         }
         Ok(())
@@ -136,8 +148,11 @@ impl Reader<'_> {
         Ok(())
     }
 
-    async fn names(&mut self, rows: &mut [Value], p: PeerRef) -> Result<()> {
-        let keys = [("read_by", "user_id"), ("recent_reactions", "peer_id")];
+    async fn names(&mut self, rows: &mut [Row], p: PeerRef) -> Result<()> {
+        let keys = [
+            (Include::ReadBy, "read_by", "user_id"),
+            (Include::Reactions, "recent_reactions", "peer_id"),
+        ];
         let mut names: HashMap<i64, String> = self
             .peers
             .iter()
@@ -146,17 +161,17 @@ impl Reader<'_> {
             .collect();
         let mut missing = HashMap::new();
         for row in rows.iter() {
-            for (key, field) in keys {
-                if key == "recent_reactions" && !includes(self.args, "reactions") {
+            for (section, key, field) in keys {
+                if !self.args.includes(section) {
                     continue;
                 }
-                for item in row[key].as_array().into_iter().flatten() {
+                for item in row.data[key].as_array().into_iter().flatten() {
                     if let Some(uid) = item[field].as_i64()
                         && uid > 0
                         && self.app.config.visible(uid)
                         && !names.contains_key(&uid)
                     {
-                        missing.insert(uid, row["id"].as_i64().unwrap() as i32);
+                        missing.insert(uid, row.id);
                     }
                 }
             }
@@ -190,14 +205,18 @@ impl Reader<'_> {
                             }
                         }
                     }
-                    Err(err) if limited(&err) => return Err(err.into()),
-                    Err(_) => {}
+                    Err(err) => {
+                        detail_error(err)?;
+                    }
                 }
             }
         }
         for row in rows {
-            for (key, field) in keys {
-                if let Some(entries) = row.get_mut(key).and_then(Value::as_array_mut) {
+            for (section, key, field) in keys {
+                if !self.args.includes(section) {
+                    continue;
+                }
+                if let Some(entries) = row.data.get_mut(key).and_then(Value::as_array_mut) {
                     for entry in entries {
                         if let Some(name) = entry[field].as_i64().and_then(|uid| names.get(&uid)) {
                             entry["name"] = json!(name);
@@ -207,5 +226,37 @@ impl Reader<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_failures_propagate_instead_of_becoming_row_errors() {
+        let rpc = |error_code, name: &str| {
+            InvocationError::Rpc(
+                t::RpcError {
+                    error_code,
+                    error_message: name.into(),
+                }
+                .into(),
+            )
+        };
+        for (code, name) in [(401, "SESSION_REVOKED"), (420, "FLOOD_WAIT_14")] {
+            let err = detail_error(rpc(code, name)).unwrap_err();
+            assert!(matches!(
+                err.downcast_ref::<InvocationError>(),
+                Some(InvocationError::Rpc(rpc)) if rpc.code == code
+            ));
+            if code == 420 {
+                assert_eq!(crate::failure(&err)["error"]["retry_after_sec"], 14);
+            }
+        }
+        assert_eq!(
+            detail_error(rpc(400, "CHAT_ADMIN_REQUIRED")).unwrap(),
+            "CHAT_ADMIN_REQUIRED"
+        );
     }
 }

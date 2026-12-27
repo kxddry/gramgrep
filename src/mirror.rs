@@ -25,6 +25,12 @@ pub struct Mirror {
     edits: Arc<Mutex<VecDeque<Edit>>>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TranscriptScope {
+    pub topic_id: Option<i32>,
+    pub incoming_only: bool,
+}
+
 struct Edit {
     at: Instant,
     account: String,
@@ -784,25 +790,16 @@ impl Mirror {
         self.store_transcript(label, chat_id, msg_id, source_id, None, v)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn save_auto_transcript(
         &self,
         label: &str,
         chat_id: i64,
         msg_id: i32,
         source_id: i64,
-        topic_id: Option<i32>,
-        incoming_only: bool,
+        scope: TranscriptScope,
         v: &Value,
     ) -> Result<()> {
-        self.store_transcript(
-            label,
-            chat_id,
-            msg_id,
-            source_id,
-            Some((topic_id, incoming_only)),
-            v,
-        )
+        self.store_transcript(label, chat_id, msg_id, source_id, Some(scope), v)
     }
 
     fn store_transcript(
@@ -811,7 +808,7 @@ impl Mirror {
         chat_id: i64,
         msg_id: i32,
         source_id: i64,
-        automatic: Option<(Option<i32>, bool)>,
+        automatic: Option<TranscriptScope>,
         v: &Value,
     ) -> Result<()> {
         let text = clean(v["text"].as_str().unwrap_or_default());
@@ -838,7 +835,7 @@ impl Mirror {
         let source = source_id.to_string();
         // A live request can precede ingestion. If the message is already
         // mirrored, reject late results after deletion or media replacement.
-        let (topic, incoming_only) = automatic.unwrap_or_default();
+        let scope = automatic.unwrap_or_default();
         let current = tx.query_row(
             "SELECT is_deleted=0 AND CAST(json_extract(media_json,'$.source_id') AS TEXT) IS ?4
              AND (NOT ?5 OR (topic_id IS ?6 AND (NOT ?7 OR out=0)
@@ -846,7 +843,7 @@ impl Mirror {
                   AND coalesce(json_extract(media_json,'$.ttl_seconds'),0)=0
                   AND coalesce(json_extract(media_json,'$.ttl_period'),0)=0))
              FROM messages WHERE account=?1 AND chat_id=?2 AND msg_id=?3",
-            params![label, chat_id, msg_id, source, automatic.is_some(), topic, incoming_only],
+            params![label, chat_id, msg_id, source, automatic.is_some(), scope.topic_id, scope.incoming_only],
             |r| r.get::<_, bool>(0),
         ).optional()?;
         ensure!(

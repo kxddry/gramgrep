@@ -1,3 +1,4 @@
+use crate::catalog::{ChatInfo, ChatType, Chats, Peer as PeerArg, People, Person, Search};
 use crate::{Account, App, Output, record, session};
 use anyhow::{Context, Result, bail, ensure};
 use grammers_client::{
@@ -14,10 +15,86 @@ use std::{
 mod chats;
 mod people;
 mod search;
-pub use chats::chats;
-pub(crate) use people::aliases;
-pub use people::people;
-pub use search::search;
+pub(crate) use chats::chats;
+pub(crate) use people::{aliases, people};
+pub(crate) use search::search;
+
+impl Chats {
+    const DEFAULT_LIMIT: u32 = 30;
+    const MAX_LIMIT: u32 = 200;
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+            .unwrap_or(Self::DEFAULT_LIMIT)
+            .clamp(1, Self::MAX_LIMIT) as usize
+    }
+
+    pub(crate) fn includes(&self, section: ChatInfo) -> bool {
+        self.include
+            .as_ref()
+            .is_some_and(|sections| sections.contains(&section))
+    }
+
+    fn cursor_scope(&self, label: &str, user: i64) -> CursorScope {
+        let mut query = Self {
+            cursor: None,
+            limit: None,
+            sync_to_db: None,
+            include_last_message: None,
+            ..self.clone()
+        };
+        if self.chat.is_some() && self.includes(ChatInfo::SavedDialogs) {
+            // Other inspection sections do not alter the Saved Messages source list.
+            query.include = Some(vec![ChatInfo::SavedDialogs]);
+        }
+        CursorScope::Chats(label.to_owned(), user, query)
+    }
+}
+
+impl Search {
+    const DEFAULT_LIMIT: u32 = 20;
+    const MAX_LIMIT: u32 = 100;
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+            .unwrap_or(Self::DEFAULT_LIMIT)
+            .clamp(1, Self::MAX_LIMIT) as usize
+    }
+
+    fn cursor_scope(&self, label: &str, user: i64) -> CursorScope {
+        let query = Self {
+            cursor: None,
+            limit: None,
+            ..self.clone()
+        };
+        CursorScope::Search(label.to_owned(), user, query)
+    }
+}
+
+impl People {
+    const DEFAULT_LIMIT: u32 = 50;
+    const MAX_LIMIT: u32 = 200;
+    const MAX_CONTACTS: u32 = 1000;
+
+    pub(crate) fn limit(&self) -> usize {
+        let max = if self.action == Some(Person::Contacts) {
+            Self::MAX_CONTACTS
+        } else {
+            Self::MAX_LIMIT
+        };
+        self.limit.unwrap_or(Self::DEFAULT_LIMIT).clamp(1, max) as usize
+    }
+
+    fn query(&self) -> &str {
+        self.query.as_deref().unwrap_or_default().trim()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum CursorScope {
+    Chats(String, i64, Chats),
+    Search(String, i64, Search),
+}
 
 #[derive(Clone, Debug)]
 struct Position {
@@ -51,29 +128,16 @@ impl Default for Position {
 struct Entry {
     created: Instant,
     token: String,
-    scope: Value,
+    scope: CursorScope,
     pos: Position,
 }
 #[derive(Default)]
 pub(crate) struct Cursors(Mutex<VecDeque<Entry>>);
 const MAX_CURSORS: usize = 512;
 const CURSOR_LIFETIME: Duration = Duration::from_secs(15 * 60);
-fn scope(tool: &str, label: &str, user: i64, args: &Value) -> Value {
-    let mut a = args.clone();
-    if tool == "chats" && !a["chat"].is_null() && has(&a, "saved_dialogs") {
-        // Other inspection sections do not alter the Saved Messages source list.
-        a["include"] = json!(["saved_dialogs"]);
-    }
-    if let Some(obj) = a.as_object_mut() {
-        for key in ["cursor", "limit", "sync_to_db", "include_last_message"] {
-            obj.remove(key);
-        }
-    }
-    json!([tool, label, user, a])
-}
 impl Cursors {
-    fn load(&self, key: &Value, args: &Value) -> Result<Position> {
-        let Some(token) = args["cursor"].as_str() else {
+    fn load(&self, key: &CursorScope, token: Option<&str>) -> Result<Position> {
+        let Some(token) = token else {
             return Ok(Position::default());
         };
         self.0
@@ -84,7 +148,7 @@ impl Cursors {
             .map(|x| x.pos.clone())
             .context("INVALID_CURSOR: expired or mismatched cursor, restart without cursor")
     }
-    fn save(&self, key: Value, pos: Position) -> String {
+    fn save(&self, key: CursorScope, pos: Position) -> String {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let mut cache = self.0.lock().unwrap();
         if cache.len() >= MAX_CURSORS {
@@ -103,7 +167,7 @@ impl Cursors {
     // The caller keeps the last emitted position while scanning ahead privately.
     fn page_meta(
         &self,
-        key: Value,
+        key: CursorScope,
         returned: usize,
         scanned: usize,
         next: Option<Position>,
@@ -120,23 +184,15 @@ impl Cursors {
         meta
     }
 }
-fn limit(a: &Value, d: u64, max: u64) -> usize {
-    a["limit"].as_u64().unwrap_or(d).clamp(1, max) as usize
-}
-fn has(a: &Value, k: &str) -> bool {
-    a["include"]
-        .as_array()
-        .is_some_and(|v| v.iter().any(|s| s == k))
-}
-fn kind_matches(actual: &str, a: &Value) -> bool {
-    if actual == "channel" && a["exclude_channels"] == true {
+fn kind_matches(actual: &str, wanted: Option<ChatType>, exclude_channels: bool) -> bool {
+    if actual == "channel" && exclude_channels {
         return false;
     }
-    match a["chat_type"].as_str() {
+    match wanted {
         None => true,
-        Some("private" | "dm") => matches!(actual, "user" | "bot"),
-        Some("groups") => matches!(actual, "group" | "supergroup"),
-        Some(k) => k == actual,
+        Some(ChatType::Private | ChatType::Dm) => matches!(actual, "user" | "bot"),
+        Some(ChatType::Groups) => matches!(actual, "group" | "supergroup"),
+        Some(k) => k.as_str() == actual,
     }
 }
 fn pid(peer: &e::Peer) -> i64 {
@@ -257,12 +313,25 @@ async fn dialogs(
     Ok(d)
 }
 
+pub(crate) enum FilterSource<'a> {
+    Chats(&'a Chats),
+    Search(&'a Search),
+    Refresh,
+}
+
 #[derive(Default)]
 pub(crate) struct Filters {
     pub(crate) folders: Vec<Value>,
     selected: Option<Value>,
     explicit: std::collections::BTreeMap<i64, e::InputPeer>,
     defaults: HashMap<&'static str, i32>,
+    unmuted_only: bool,
+}
+fn selects_folder(folder: &PeerArg, id: i32, title: &str) -> bool {
+    match folder {
+        PeerArg::Id(n) => *n == i64::from(id),
+        PeerArg::Name(s) => *s == id.to_string() || s.to_lowercase() == title.to_lowercase(),
+    }
 }
 fn input_id(p: &e::InputPeer, owner: i64) -> Option<i64> {
     match p {
@@ -303,15 +372,26 @@ fn unread(c: &Value) -> bool {
     c["unread_mark"] == true || c["unread_count"].as_i64().unwrap_or(0) > 0
 }
 impl Filters {
-    pub(crate) async fn new(app: &App, ac: &Account, a: &Value, listing: bool) -> Result<Self> {
-        let mut out = Self::default();
+    pub(crate) async fn new(app: &App, ac: &Account, source: FilterSource<'_>) -> Result<Self> {
+        let (folder, include_folders, unmuted_only) = match source {
+            FilterSource::Chats(a) => (
+                a.folder.as_ref(),
+                a.includes(ChatInfo::Folders),
+                a.unmuted_only,
+            ),
+            FilterSource::Search(a) => (a.folder.as_ref(), false, a.unmuted_only),
+            FilterSource::Refresh => (None, true, None),
+        };
+        let mut out = Self {
+            unmuted_only: unmuted_only.unwrap_or(false),
+            ..Self::default()
+        };
         let ids = |v: &[e::InputPeer]| {
             v.iter()
                 .filter_map(|p| input_id(p, ac.user_id))
                 .collect::<Vec<_>>()
         };
-        let folder = &a["folder"];
-        if !folder.is_null() || has(a, "folders") {
+        if folder.is_some() || include_folders {
             let e::messages::DialogFilters::Filters(r) =
                 ac.client.invoke(&f::messages::GetDialogFilters {}).await?;
             for f in r.filters {
@@ -336,11 +416,7 @@ impl Filters {
                 val["title"] = json!(title.text);
                 val["pinned_peer_ids"] = json!(ids(&pins));
                 val["include_peer_ids"] = json!(ids(&inc));
-                if folder == n
-                    || folder.as_str().is_some_and(|s| {
-                        s == n.to_string() || s.to_lowercase() == title.text.to_lowercase()
-                    })
-                {
+                if folder.is_some_and(|f| selects_folder(f, n, &title.text)) {
                     out.explicit = pins
                         .into_iter()
                         .chain(inc)
@@ -362,11 +438,11 @@ impl Filters {
                 out.folders.push(val);
             }
             ensure!(
-                folder.is_null() || out.selected.is_some(),
+                folder.is_none() || out.selected.is_some(),
                 "FOLDER_NOT_FOUND: unknown folder"
             );
         }
-        if listing || a["unmuted_only"] == true || out.selected.is_some() {
+        if !matches!(source, FilterSource::Search(_)) || out.needs_dialog() {
             for (key, peer) in [
                 ("user", e::InputNotifyPeer::InputNotifyUsers),
                 ("group", e::InputNotifyPeer::InputNotifyChats),
@@ -400,8 +476,12 @@ impl Filters {
         c["unread_count"] = json!(d.unread_count);
         c["unread_mentions_count"] = json!(d.unread_mentions_count);
     }
-    fn accepts(&self, c: &Value, a: &Value, check_read: bool) -> bool {
-        (a["unmuted_only"] != true || c["is_muted"] == false)
+    fn needs_dialog(&self) -> bool {
+        self.unmuted_only || self.selected.is_some()
+    }
+
+    fn accepts(&self, c: &Value, check_read: bool) -> bool {
+        (!self.unmuted_only || c["is_muted"] == false)
             && self
                 .selected
                 .as_ref()
@@ -428,16 +508,75 @@ mod tests {
         app.mirror.set_alias("default", 21, Some("Алиса"))?;
         app.mirror.set_alias("default", 23, Some("Private"))?;
         app.mirror.set_alias("other", 22, Some("Алиса"))?;
-        let a = aliases(&app, "default", &json!({"query":"алис"}))?;
+        let mut args = People {
+            action: Some(Person::Aliases),
+            query: Some("алис".into()),
+            ..Default::default()
+        };
+        let a = aliases(&app, "default", &args)?;
         assert_eq!(a.data["aliases"][0]["user_id"], 21);
         assert_eq!(a.meta["returned"], 1);
         assert_eq!(a.meta["scanned"], 1);
-        assert_eq!(
-            aliases(&app, "default", &json!({"query":"user_id"}))?.meta["returned"],
-            0
-        );
-        assert!(aliases(&app, "default", &json!({"cursor":"abc"})).is_err());
+        args.query = Some("user_id".into());
+        assert_eq!(aliases(&app, "default", &args)?.meta["returned"], 0);
+        args.query = None;
+        args.cursor = Some("abc".into());
+        assert!(aliases(&app, "default", &args).is_err());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn alias_limits_apply_after_visibility_and_query_filters() -> Result<()> {
+        let (_dir, app, _) = offline("10,21,22").await?;
+        for (id, name) in [(23, "A-hidden"), (21, "A-one"), (22, "A-two")] {
+            app.mirror.set_alias("default", id, Some(name))?;
+        }
+        let page = app
+            .call(
+                "people",
+                json!({"action":"aliases","query":"  a- ","limit":0}),
+            )
+            .await?;
+        assert_eq!(page.meta["account"], "default");
+        assert_eq!(page.data["aliases"][0]["user_id"], 21);
+        assert_eq!(page.meta["scanned"], 2);
+        assert_eq!(page.meta["returned"], 1);
+        assert_eq!(page.meta["truncated"], true);
+        let exact = app
+            .call("people", json!({"action":"aliases","query":"22"}))
+            .await?;
+        assert_eq!(exact.meta["scanned"], 1);
+        assert_eq!(exact.data["aliases"][0]["user_id"], 22);
+        assert_eq!(exact.meta["truncated"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn limits_are_clamped_before_replay_refills_a_page() {
+        for (limit, chats, search, people) in [
+            (None, 30, 20, 50),
+            (Some(0), 1, 1, 1),
+            (Some(47), 47, 47, 47),
+            (Some(u32::MAX), 200, 100, 200),
+        ] {
+            let dialogs = Chats {
+                limit,
+                ..Default::default()
+            };
+            let query = Search {
+                query: "test".into(),
+                limit,
+                ..Default::default()
+            };
+            let aliases = People {
+                action: Some(Person::Aliases),
+                limit,
+                ..Default::default()
+            };
+            assert_eq!(crate::accounts::page_size(dialogs.limit(), 1), chats + 1);
+            assert_eq!(crate::accounts::page_size(query.limit(), 1), search + 1);
+            assert_eq!(aliases.limit(), people);
+        }
     }
 
     #[tokio::test]
@@ -492,13 +631,8 @@ mod tests {
     #[test]
     fn restricted_pages_hide_raw_counts_and_continuations() {
         let cursors = Cursors::default();
-        let hidden = cursors.page_meta(
-            json!("scope"),
-            0,
-            100,
-            Some(Position::default()),
-            Some(None),
-        );
+        let key = Chats::default().cursor_scope("a", 123);
+        let hidden = cursors.page_meta(key.clone(), 0, 100, Some(Position::default()), Some(None));
         assert_eq!(hidden, json!({"returned":0,"scanned":0,"truncated":false}));
         let tail = Position {
             id: 456,
@@ -508,14 +642,10 @@ mod tests {
             id: 123,
             ..Position::default()
         };
-        let key = json!("scope");
         let meta = cursors.page_meta(key.clone(), 3, 99, Some(tail), Some(Some(permitted)));
         assert_eq!(meta["scanned"], 4);
         assert_eq!(
-            cursors
-                .load(&key, &json!({"cursor":meta["next_cursor"]}))
-                .unwrap()
-                .id,
+            cursors.load(&key, meta["next_cursor"].as_str()).unwrap().id,
             123
         );
     }
@@ -574,20 +704,38 @@ mod tests {
         assert_eq!(input_id(&e::InputPeer::PeerSelf, 777), Some(777));
         assert_eq!(input_id(&e::InputPeer::Empty, 777), None);
     }
+
     #[test]
-    fn saved_dialog_cursor_can_resume_without_repeating_the_tags_lookup() {
-        let first = json!({"chat":"me","include":["saved_tags","saved_dialogs"]});
-        let next = json!({"chat":"me","include":["saved_dialogs"],"cursor":"opaque"});
-        let key = scope("chats", "a", 123, &first);
-        assert_eq!(key, scope("chats", "a", 123, &next));
-        assert_ne!(key, scope("chats", "a", 123, &json!({})));
-        assert_ne!(key, scope("chats", "a", 124, &next));
+    fn folder_selection_accepts_exact_ids_and_case_insensitive_titles() {
+        for folder in [
+            PeerArg::Id(7),
+            PeerArg::Name("7".into()),
+            PeerArg::Name("РАБОТА".into()),
+        ] {
+            assert!(selects_folder(&folder, 7, "Работа"));
+        }
+        assert!(!selects_folder(&PeerArg::Name("07".into()), 7, "Работа"));
+        assert!(!selects_folder(&PeerArg::Id(7 + (1i64 << 32)), 7, "Работа"));
+    }
+    #[test]
+    fn saved_dialog_cursor_can_resume_without_repeating_the_tags_lookup() -> Result<()> {
+        let first: Chats =
+            serde_json::from_value(json!({"chat":"me","include":["saved_tags","saved_dialogs"]}))?;
+        let next: Chats = serde_json::from_value(
+            json!({"chat":"me","include":["saved_dialogs"],"cursor":"opaque"}),
+        )?;
+        let key = first.cursor_scope("a", 123);
+        assert_eq!(key, next.cursor_scope("a", 123));
+        assert_ne!(key, Chats::default().cursor_scope("a", 123));
+        assert_ne!(key, next.cursor_scope("a", 124));
+        Ok(())
     }
 
     #[test]
-    fn opaque_cursor_binds_account_identity_and_filters() {
-        let args = json!({"query":"hello","chat_type":"groups","limit":2});
-        let key = scope("search", "a", 123, &args);
+    fn opaque_cursor_binds_account_identity_and_filters() -> Result<()> {
+        let args: Search =
+            serde_json::from_value(json!({"query":"hello","chat_type":"groups","limit":2}))?;
+        let key = args.cursor_scope("a", 123);
         let pos = Position {
             after: Some((-123456789, 42)),
             rate: 813,
@@ -596,21 +744,29 @@ mod tests {
         let cursors = Cursors::default();
         let token = cursors.save(key.clone(), pos);
         assert!(!token.contains("-123456789"));
-        let next = json!({"cursor":token,"limit":8,"query":"hello","chat_type":"groups"});
-        assert!(Cursors::default().load(&key, &next).is_err());
-        let restored = cursors
-            .load(&scope("search", "a", 123, &next), &next)
-            .unwrap();
+        let next = Search {
+            cursor: Some(token),
+            limit: Some(8),
+            ..args.clone()
+        };
+        let cursor = next.cursor.as_deref();
+        assert!(Cursors::default().load(&key, cursor).is_err());
+        let restored = cursors.load(&next.cursor_scope("a", 123), cursor)?;
         assert_eq!(restored.after, Some((-123456789, 42)));
         assert_eq!(restored.rate, 813);
         for other in [
-            scope("search", "b", 123, &args),
-            scope("search", "a", 124, &args),
-            scope("chats", "a", 123, &args),
-            scope("search", "a", 123, &json!({"query":"bye"})),
+            args.cursor_scope("b", 123),
+            args.cursor_scope("a", 124),
+            Chats::default().cursor_scope("a", 123),
+            Search {
+                query: "bye".into(),
+                ..args
+            }
+            .cursor_scope("a", 123),
         ] {
-            assert!(cursors.load(&other, &next).is_err());
+            assert!(cursors.load(&other, cursor).is_err());
         }
+        Ok(())
     }
     #[test]
     fn folder_exclusions_and_explicit_membership() {
@@ -630,13 +786,12 @@ mod tests {
     }
     #[test]
     fn type_aliases_and_exclusions() {
-        for k in ["private", "dm"] {
-            let a = json!({"chat_type":k});
-            assert!(kind_matches("bot", &a));
-            assert!(kind_matches("user", &a));
-            assert!(!kind_matches("group", &a));
+        for k in [ChatType::Private, ChatType::Dm] {
+            assert!(kind_matches("bot", Some(k), false));
+            assert!(kind_matches("user", Some(k), false));
+            assert!(!kind_matches("group", Some(k), false));
         }
-        assert!(kind_matches("supergroup", &json!({"chat_type":"groups"})));
-        assert!(!kind_matches("channel", &json!({"exclude_channels":true})));
+        assert!(kind_matches("supergroup", Some(ChatType::Groups), false));
+        assert!(!kind_matches("channel", None, true));
     }
 }

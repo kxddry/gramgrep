@@ -1,8 +1,123 @@
 use super::*;
-use grammers_client::{media::Photo, session::types::PeerKind};
+use grammers_client::{
+    media::Photo,
+    session::types::{PeerKind, PeerRef},
+};
 use tl::enums as e;
 
 const MAX_PHOTO_SCAN: usize = 500;
+const FEED_LIMIT: usize = 50;
+
+// Do not consume a page in the cursor cache until its tiles have been handled.
+// The first offset after a scan may itself belong to a disallowed topic.
+pub(super) struct Page<'a> {
+    pub(super) name: &'static str,
+    pub(super) current: Option<&'a str>,
+    pub(super) next: Option<Position>,
+}
+
+pub(super) struct Position {
+    pub(super) scope: Value,
+    pub(super) offset: Value,
+}
+
+pub(super) enum Listing {
+    Feed { limit: usize },
+    Photos { limit: usize, start: i64, end: i64 },
+    Profiles { limit: usize, index: i32 },
+}
+
+impl Listing {
+    pub(super) fn select(a: &Media, act: MediaAction) -> Result<Option<Self>> {
+        let limit = a.limit.map_or(SHEET_LIMIT, |n| n as usize);
+        let dates = a.from_date.is_some() || a.to_date.is_some();
+        if matches!(&a.chat, Some(Peer::Name(name)) if matches!(name.as_str(), "feed" | "stories_feed"))
+        {
+            ensure!(
+                !dates && a.topic_id.is_none() && a.selector_count() == 0,
+                INVALID
+            );
+            let max = match act {
+                MediaAction::Info => FEED_LIMIT,
+                MediaAction::Sheet => SHEET_LIMIT,
+                _ => bail!("{INVALID}"),
+            };
+            ensure!((1..=max).contains(&limit), INVALID);
+            return Ok(Some(Self::Feed { limit }));
+        }
+        if dates {
+            ensure!(
+                a.selector_count() == 0 && a.chat.is_some() && act == MediaAction::Sheet,
+                INVALID
+            );
+            ensure!((1..=SHEET_LIMIT).contains(&limit), INVALID);
+            ensure!(
+                a.from_date
+                    .iter()
+                    .chain(&a.to_date)
+                    .all(|s| !s.trim().is_empty()),
+                INVALID
+            );
+            let start =
+                crate::history::date(a.from_date.as_deref(), false)?.map_or(i64::MIN, i64::from);
+            let end = crate::history::date(a.to_date.as_deref(), true)?.map_or(i64::MAX, i64::from);
+            ensure!(start <= end, INVALID);
+            return Ok(Some(Self::Photos { limit, start, end }));
+        }
+        if let (MediaAction::Sheet, Some(index)) = (act, a.profile_photo_index) {
+            ensure!(
+                a.cursor.is_none() && (1..=SHEET_LIMIT).contains(&limit),
+                INVALID
+            );
+            ensure!(
+                a.selector_count() == 1 && a.chat.is_some() && a.topic_id.is_none() && index >= 0,
+                INVALID
+            );
+            return Ok(Some(Self::Profiles { limit, index }));
+        }
+        Ok(None)
+    }
+
+    pub(super) async fn load<'a>(
+        self,
+        app: &App,
+        account: &Account,
+        a: &'a Media,
+    ) -> Result<(Vec<Source>, Page<'a>)> {
+        let current = a.cursor.as_deref();
+        let (name, items, next) = match self {
+            Self::Feed { limit } => {
+                let (items, next) = feed(app, account, limit, current).await?;
+                ("stories_feed", items, next)
+            }
+            Self::Photos { limit, start, end } => {
+                let (items, next) = photos(app, account, a, limit, start, end).await?;
+                ("chat_photos", items, next)
+            }
+            Self::Profiles { limit, index } => {
+                let (peer, chat) = resolve(app, account, a.chat.as_ref().context(INVALID)?).await?;
+                app.config.require(chat, None)?;
+                let items = profiles(app, account, peer, index, limit).await?;
+                ("profile_photos", items, None)
+            }
+        };
+        Ok((
+            items,
+            Page {
+                name,
+                current,
+                next,
+            },
+        ))
+    }
+}
+
+async fn resolve(app: &App, account: &Account, chat: &Peer) -> Result<(PeerRef, i64)> {
+    let peer = session::resolve(app, account, chat).await?;
+    let id = peer.id.bot_api_dialog_id().context(INVALID)?;
+    app.charge(&account.label, "media", Some(id))?;
+    Ok((peer, id))
+}
 
 fn message(
     chat: i64,
@@ -29,28 +144,20 @@ fn story(chat: i64, x: tl::types::StoryItem) -> Result<Source> {
     Source::new(
         chat,
         -x.id,
-        Media::from_raw(x.media).context(NO_MEDIA)?,
+        Attachment::from_raw(x.media).context(NO_MEDIA)?,
         x.caption.as_deref().unwrap_or(""),
         json!({"story_id":x.id,"date":x.date,"expire_date":x.expire_date}),
     )
 }
 
-pub(super) async fn fetch(app: &App, account: &Account, t: &Value) -> Result<Source> {
-    let peer = session::resolve(app, account, &t["chat"]).await?;
-    let chat = peer.id.bot_api_dialog_id().context(INVALID)?;
-    if !t["msg_id"].is_null() {
-        let id = positive(&t["msg_id"])?;
-        let topic = t
-            .get("topic_id")
-            .filter(|v| !v.is_null())
-            .map(positive)
-            .transpose()?;
-        let msg = session::verified(app, account, peer, id, topic).await?;
+pub(super) async fn fetch(app: &App, account: &Account, t: &MediaTarget) -> Result<Source> {
+    let (peer, chat) = resolve(app, account, t.chat.as_ref().context(INVALID)?).await?;
+    if let Some(id) = t.msg_id {
+        let msg = session::verified(app, account, peer, id, t.topic_id).await?;
         return message(chat, &msg, message_topic(&msg));
     }
     app.config.require(chat, None)?;
-    if !t["story_id"].is_null() {
-        let id = positive(&t["story_id"])?;
+    if let Some(id) = t.story_id {
         let e::stories::Stories::Stories(result) = account
             .client
             .invoke(&tl::functions::stories::GetStoriesById {
@@ -67,20 +174,26 @@ pub(super) async fn fetch(app: &App, account: &Account, t: &Value) -> Result<Sou
         }
         bail!("STORY_NOT_FOUND: story unavailable");
     }
-    profiles(app, account, peer, t, 1)
-        .await?
-        .pop()
-        .context("PHOTO_NOT_FOUND: profile photo unavailable")
+    profiles(
+        app,
+        account,
+        peer,
+        t.profile_photo_index.context(INVALID)?,
+        1,
+    )
+    .await?
+    .pop()
+    .context("PHOTO_NOT_FOUND: profile photo unavailable")
 }
-pub(super) async fn profiles(
+async fn profiles(
     app: &App,
     account: &Account,
-    peer: grammers_client::session::types::PeerRef,
-    t: &Value,
+    peer: PeerRef,
+    index: i32,
     limit: usize,
 ) -> Result<Vec<Source>> {
     let chat = peer.id.bot_api_dialog_id().context(INVALID)?;
-    let index = t["profile_photo_index"].as_u64().context(INVALID)?;
+    ensure!(index >= 0, INVALID);
     let photos = if peer.id.kind() == PeerKind::User {
         // The user API supports an exact offset. The grammers iterator
         // always starts at zero, even when only one old photo is requested.
@@ -88,7 +201,7 @@ pub(super) async fn profiles(
             .client
             .invoke(&tl::functions::photos::GetUserPhotos {
                 user_id: peer.into(),
-                offset: index.try_into().context(INVALID)?,
+                offset: index,
                 max_id: 0,
                 limit: limit.try_into().context(INVALID)?,
             })
@@ -98,7 +211,7 @@ pub(super) async fn profiles(
             e::photos::Photos::Slice(p) => p.photos,
         }
     } else {
-        ensure!(index < MAX_PHOTO_SCAN as u64, INVALID);
+        ensure!((index as usize) < MAX_PHOTO_SCAN, INVALID);
         app.charge(&account.label, "search", Some(chat))?;
         let mut it = account
             .client
@@ -134,7 +247,7 @@ pub(super) async fn profiles(
                 0,
                 Photo::from_raw(photo).into(),
                 "",
-                json!({"profile_photo_index":index + i as u64}),
+                json!({"profile_photo_index":index as usize + i}),
             )
         })
         .collect()
@@ -142,31 +255,19 @@ pub(super) async fn profiles(
 
 // Keep Telegram offsets server-side. The last scanned photo can belong to
 // a disallowed topic, and feed state belongs to one Telegram identity.
-fn position(app: &App, scope: &Value, cursor: &Value) -> Result<Value> {
-    if cursor.is_null() {
-        return Ok(Value::Null);
-    }
-    app.positions(scope, Some(cursor.as_str().context(INVALID)?))?
-        .remove("media")
-        .context(INVALID)
-}
-
-fn save_position(app: &App, scope: Value, position: Value) -> String {
-    app.save_page(scope, [("media".to_owned(), position)].into())
-}
-
-pub(super) async fn feed(
+async fn feed(
     app: &App,
     account: &Account,
     limit: usize,
-    cursor: &Value,
-) -> Result<(Vec<Source>, Option<String>)> {
+    cursor: Option<&str>,
+) -> Result<(Vec<Source>, Option<Position>)> {
     let scope = json!(["media:feed", account.label, account.user_id]);
-    let (state, mut skip): (Option<String>, usize) = if cursor.is_null() {
-        (None, 0)
+    let (state, mut skip): (Option<String>, usize) = if let Some(token) = cursor {
+        serde_json::from_value(app.load_media_position(&scope, token)?).context(INVALID)?
     } else {
-        serde_json::from_value(position(app, &scope, cursor)?).context(INVALID)?
+        (None, 0)
     };
+    app.charge(&account.label, "media", None)?;
     let res = account
         .client
         .invoke(&tl::functions::stories::GetAllStories {
@@ -193,7 +294,10 @@ pub(super) async fn feed(
                     if items.len() == limit {
                         return Ok((
                             items,
-                            Some(save_position(app, scope, json!([state, offset]))),
+                            Some(Position {
+                                scope,
+                                offset: json!([state, offset]),
+                            }),
                         ));
                     }
                     offset += 1;
@@ -207,44 +311,25 @@ pub(super) async fn feed(
         }
         if res.has_more {
             ensure!(res.state.len() <= 4096, INVALID);
-            next = Some(save_position(app, scope, json!([res.state, 0])))
+            next = Some(Position {
+                scope,
+                offset: json!([res.state, 0]),
+            })
         }
     }
     Ok((items, next))
 }
-fn bound(v: &Value, end: bool) -> Result<i64> {
-    if v.is_null() {
-        return Ok(if end { i64::MAX } else { i64::MIN });
-    }
-    let s = v.as_str().context(INVALID)?;
-    if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return Ok(date
-            .and_hms_opt(0, 0, 0)
-            .context(INVALID)?
-            .and_utc()
-            .timestamp()
-            + if end { 86399 } else { 0 });
-    }
-    Ok(chrono::DateTime::parse_from_rfc3339(s)
-        .context(INVALID)?
-        .timestamp())
-}
-pub(super) async fn photos(
+
+async fn photos(
     app: &App,
     account: &Account,
-    a: &Value,
+    a: &Media,
     limit: usize,
-) -> Result<(Vec<Source>, Option<String>)> {
-    let start = bound(&a["from_date"], false)?;
-    let end = bound(&a["to_date"], true)?;
-    ensure!(start <= end, "{INVALID}");
-    let peer = session::resolve(app, account, &a["chat"]).await?;
-    let chat = peer.id.bot_api_dialog_id().context(INVALID)?;
-    let topic = a
-        .get("topic_id")
-        .filter(|v| !v.is_null())
-        .map(positive)
-        .transpose()?;
+    start: i64,
+    end: i64,
+) -> Result<(Vec<Source>, Option<Position>)> {
+    let (peer, chat) = resolve(app, account, a.chat.as_ref().context(INVALID)?).await?;
+    let topic = a.topic_id;
     if topic.is_some() {
         app.config.require(chat, topic)?;
     }
@@ -257,10 +342,13 @@ pub(super) async fn photos(
         start,
         end
     ]);
-    let offset = if a["cursor"].is_null() {
-        0
+    let offset = if let Some(token) = &a.cursor {
+        let offset: i32 =
+            serde_json::from_value(app.load_media_position(&scope, token)?).context(INVALID)?;
+        ensure!(offset > 0, INVALID);
+        offset
     } else {
-        positive(&position(app, &scope, &a["cursor"])?)?
+        0
     };
     app.charge(&account.label, "search", Some(chat))?;
     let mut it = account
@@ -301,7 +389,13 @@ pub(super) async fn photos(
             }
         }
     }
-    Ok((items, cursor.map(|id| save_position(app, scope, json!(id)))))
+    Ok((
+        items,
+        cursor.map(|id| Position {
+            scope,
+            offset: json!(id),
+        }),
+    ))
 }
 
 fn message_topic(m: &grammers_client::message::Message) -> Option<i32> {
@@ -318,18 +412,26 @@ fn message_topic(m: &grammers_client::message::Message) -> Option<i32> {
 pub(super) async fn group(
     app: &App,
     account: &Account,
-    targets: &[Value],
+    targets: &[&MediaTarget],
 ) -> Result<Vec<Result<Source>>> {
-    let first = &targets[0];
-    let peer = session::resolve(app, account, &first["chat"]).await?;
-    let chat = peer.id.bot_api_dialog_id().context(INVALID)?;
-    let stories = first["story_id"].is_number();
-    let key = if stories { "story_id" } else { "msg_id" };
+    let first = targets.first().context(INVALID)?;
+    let (peer, chat) = resolve(app, account, first.chat.as_ref().context(INVALID)?).await?;
+    let stories = first.story_id.is_some();
     let ids = targets
         .iter()
-        .map(|t| positive(&t[key]))
-        .collect::<Result<Vec<_>>>()?;
-    let mut unique = ids.clone();
+        .map(|t| if stories { t.story_id } else { t.msg_id })
+        .collect::<Option<Vec<_>>>()
+        .context(INVALID)?;
+    // As in session::verified, reject a disallowed explicit topic before
+    // fetching. A duplicate id requested in another topic still needs its own
+    // check against the message Telegram actually returned.
+    let mut unique = ids
+        .iter()
+        .zip(targets)
+        .filter_map(|(&id, t)| {
+            (t.topic_id.is_none() || app.config.allows(chat, t.topic_id)).then_some(id)
+        })
+        .collect::<Vec<_>>();
     unique.sort_unstable();
     unique.dedup();
     if stories {
@@ -356,12 +458,19 @@ pub(super) async fn group(
             })
             .collect());
     }
-    app.charge(&account.label, "history", Some(chat))?;
-    let messages = account.client.get_messages_by_id(peer, &unique).await?;
+    let messages = if unique.is_empty() {
+        Vec::new()
+    } else {
+        app.charge(&account.label, "history", Some(chat))?;
+        account.client.get_messages_by_id(peer, &unique).await?
+    };
     Ok(ids
         .into_iter()
         .zip(targets)
         .map(|(id, t)| {
+            if t.topic_id.is_some() {
+                app.config.require(chat, t.topic_id)?;
+            }
             let msg = messages
                 .iter()
                 .flatten()
@@ -369,7 +478,7 @@ pub(super) async fn group(
                 .context("MESSAGE_NOT_FOUND: message unavailable")?;
             let actual = message_topic(msg);
             ensure!(
-                t["topic_id"].is_null() || actual == Some(positive(&t["topic_id"])?),
+                t.topic_id.is_none() || actual == t.topic_id,
                 "TOPIC_ACCESS_DENIED: message outside requested topic"
             );
             app.config.require(chat, actual)?;
@@ -382,6 +491,34 @@ pub(super) async fn group(
 mod tests {
     use super::*;
 
+    #[test]
+    fn photo_dates_match_history_at_fractional_and_naive_boundaries() -> Result<()> {
+        for (lower, upper, expected_start, expected_end) in [
+            (
+                "1970-01-01T01:00:00.001+01:00",
+                "1970-01-01T00:00:02.999Z",
+                1,
+                2,
+            ),
+            ("1970-01-01T00:00:01.000", "1970-01-01 00:00:02", 1, 2),
+            ("1970-01-01", "1970-01-01", 0, 86_399),
+        ] {
+            let args = Media {
+                chat: Some(Peer::Id(-55)),
+                from_date: Some(lower.to_owned()),
+                to_date: Some(upper.to_owned()),
+                ..Default::default()
+            };
+            let Some(Listing::Photos { start, end, .. }) =
+                Listing::select(&args, MediaAction::Sheet)?
+            else {
+                panic!("expected photo listing")
+            };
+            assert_eq!((start, end), (expected_start, expected_end));
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn group_photo_scan_is_bounded_before_fetching() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -389,8 +526,7 @@ mod tests {
         let app = App::start(cfg, true).await?;
         let account = Account::offline("default", 77);
         let peer = PeerId::chat(55).unwrap().to_ambient_ref();
-        let args = json!({"profile_photo_index":MAX_PHOTO_SCAN});
-        let err = profiles(&app, &account, peer, &args, 1)
+        let err = profiles(&app, &account, peer, MAX_PHOTO_SCAN as i32, 1)
             .await
             .err()
             .unwrap();
@@ -405,17 +541,17 @@ mod tests {
         let app = App::start(cfg, true).await?;
         let scope = json!(["media:photos", "a", 77, -55, 13, 0, 5000]);
         let hidden = json!(1234567890);
-        let cursor = json!(save_position(&app, scope.clone(), hidden.clone()));
-        assert_ne!(cursor, json!("1234567890"));
-        assert_eq!(position(&app, &scope, &cursor)?, hidden);
-        assert!(position(&app, &scope, &json!("1234567890")).is_err());
+        let cursor = app.save_media_position(scope.clone(), hidden.clone());
+        assert_ne!(cursor, "1234567890");
+        assert_eq!(app.load_media_position(&scope, &cursor)?, hidden);
+        assert!(app.load_media_position(&scope, "1234567890").is_err());
         for other in [
             json!(["media:photos", "a", 78, -55, 13, 0, 5000]),
             json!(["media:photos", "a", 77, -55, 14, 0, 5000]),
             json!(["media:photos", "a", 77, -55, 13, 1, 5000]),
             json!(["media:feed", "a", 77]),
         ] {
-            assert!(position(&app, &other, &cursor).is_err());
+            assert!(app.load_media_position(&other, &cursor).is_err());
         }
         Ok(())
     }
