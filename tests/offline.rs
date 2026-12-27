@@ -1,9 +1,9 @@
 use std::{collections::BTreeMap, path::Path};
 
 use anyhow::Result;
-use gramforge::{App, Config, failure};
 use proptest::prelude::*;
 use serde_json::{Value, json};
+use tdotme::{App, Config, failure};
 
 fn profile(dir: &Path, env: &[(&str, &str)]) -> Result<Config> {
     let values = env
@@ -156,7 +156,7 @@ proptest! {
     #[test]
     fn deleted_rows_stay_deleted_after_stale_backfill(ops in prop::collection::vec((1..6i32,any::<bool>()),1..32)){
         let dir=tempfile::tempdir().unwrap();
-        let db=gramforge::mirror::Mirror::open(dir.path()).unwrap();
+        let db=tdotme::mirror::Mirror::open(dir.path()).unwrap();
         let cfg=profile(dir.path(),&[]).unwrap();
         let mut state=BTreeMap::new();
         for (id,delete) in ops {

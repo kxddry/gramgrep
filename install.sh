@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# bash install.sh [--uninstall]  (GRAMFORGE_VERSION=X.Y.Z pins a release)
+# bash install.sh [--uninstall]  (TDOTME_VERSION=X.Y.Z pins a release)
 set -euo pipefail
 
 main() (
     set -euo pipefail
     umask 077
-    dir=${GRAMFORGE_BIN_DIR:-"$HOME/.local/bin"}
-    dest="$dir/gramforge"
+    dir=${TDOTME_BIN_DIR:-"$HOME/.local/bin"}
+    dest="$dir/tdotme"
     if [[ "$dir" != /* || -L "$dest" || -d "$dest" ]]; then
         echo "Unsafe installation path: $dest" >&2
         exit 1
@@ -29,29 +29,29 @@ main() (
         Linux) target=unknown-linux-gnu ;;
         *) echo 'Use install.ps1 on Windows' >&2; exit 1 ;;
     esac
-    asset="gramforge-$arch-$target"
+    asset="tdotme-$arch-$target"
     releases=https://github.com/kxddry/tg-mcp/releases
     base="$releases/latest/download"
-    if [[ -n ${GRAMFORGE_VERSION:-} ]]; then
-        [[ "$GRAMFORGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2
-        base="$releases/download/gramforge-v$GRAMFORGE_VERSION"
+    if [[ -n ${TDOTME_VERSION:-} ]]; then
+        [[ "$TDOTME_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2
+        base="$releases/download/tdotme-v$TDOTME_VERSION"
     fi
 
     mkdir -p "$dir"
-    tmp="$(mktemp -d "$dir/.gramforge.XXXXXXXX")"
+    tmp="$(mktemp -d "$dir/.tdotme.XXXXXXXX")"
     trap 'rm -rf -- "$tmp"' EXIT
     curl -q --proto '=https' -fsSL "$base/SHA256SUMS" -o "$tmp/SHA256SUMS"
     expected="$(awk -v name="$asset" 'NF == 2 && $2 == name {print $1}' "$tmp/SHA256SUMS")"
     [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "Missing or invalid checksum for $asset" >&2; exit 1; }
-    curl -q --proto '=https' -fsSL "$base/$asset" -o "$tmp/gramforge"
+    curl -q --proto '=https' -fsSL "$base/$asset" -o "$tmp/tdotme"
     if command -v sha256sum >/dev/null; then
-        actual="$(sha256sum < "$tmp/gramforge")"
+        actual="$(sha256sum < "$tmp/tdotme")"
     else
-        actual="$(shasum -a 256 < "$tmp/gramforge")"
+        actual="$(shasum -a 256 < "$tmp/tdotme")"
     fi
     [[ "${actual%% *}" == "$expected" ]] || { echo 'Checksum mismatch' >&2; exit 1; }
-    chmod 755 "$tmp/gramforge"
-    mv -f "$tmp/gramforge" "$dest"
+    chmod 755 "$tmp/tdotme"
+    mv -f "$tmp/tdotme" "$dest"
     printf 'Installed %s\nRun "%s" setup\n' "$dest" "$dest"
 )
 main "$@"

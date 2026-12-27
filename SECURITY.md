@@ -5,7 +5,7 @@ Run the server under your own OS account. Anyone who controls a connected client
 ## Before signing in
 
 - Review [Telegram's API terms](https://core.telegram.org/api/terms). This project is independent of Telegram.
-- Create a profile with `gramforge init`. Put chat restrictions in the profile before the first sync. A numeric rule such as `-1001234567890:42` permits one topic. Use the signed Telegram dialog ID and a positive topic number. An unrestricted chat rule includes the entire chat. Usernames can change owners, so prefer IDs.
+- Create a profile with `tdotme init`. Put chat restrictions in the profile before the first sync. A numeric rule such as `-1001234567890:42` permits one topic. Use the signed Telegram dialog ID and a positive topic number. An unrestricted chat rule includes the entire chat. Usernames can change owners, so prefer IDs.
 - The server reads process configuration over the profile selected by `--env-file`, `TG_ENV_FILE` or the default path. The login wizard and HTTP proxy read the selected file directly. Restrict who can modify the launch environment, file, executable and PATH.
 - Keep the data directory private. Session files grant Telegram access. Both the local cache and watch database contain plaintext data. Use encrypted storage and protect backups. End a compromised Telegram authorization in **Settings → Devices**, replace the HTTP token and rotate any exposed provider keys and webhook secrets.
 

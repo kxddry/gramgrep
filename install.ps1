@@ -1,12 +1,12 @@
-# .\install.ps1 [-Uninstall]  (GRAMFORGE_VERSION=X.Y.Z pins a release)
+# .\install.ps1 [-Uninstall]  (TDOTME_VERSION=X.Y.Z pins a release)
 [CmdletBinding()]
 param([switch]$Uninstall)
 
 $ErrorActionPreference = 'Stop'
-$dir = $env:GRAMFORGE_BIN_DIR
-if (!$dir) { $dir = Join-Path $env:LOCALAPPDATA 'Programs\Gramforge' }
+$dir = $env:TDOTME_BIN_DIR
+if (!$dir) { $dir = Join-Path $env:LOCALAPPDATA 'Programs\tdotme' }
 if ($dir -notmatch '^[A-Za-z]:[\\/]') { throw 'Use an absolute local installation directory' }
-$dest = Join-Path $dir 'gramforge.exe'
+$dest = Join-Path $dir 'tdotme.exe'
 $existing = Get-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
 if ($existing -and ($existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
     throw "Unsafe installation path: $dest"
@@ -18,13 +18,13 @@ if ($Uninstall) {
 
 $arch = $env:PROCESSOR_ARCHITEW6432
 if (!$arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
-if ($arch -ne 'AMD64') { throw 'Gramforge requires x64 Windows' }
-$asset = 'gramforge-x86_64-pc-windows-msvc.exe'
+if ($arch -ne 'AMD64') { throw 'tdotme requires x64 Windows' }
+$asset = 'tdotme-x86_64-pc-windows-msvc.exe'
 $releases = 'https://github.com/kxddry/tg-mcp/releases'
 $base = "$releases/latest/download"
-if ($env:GRAMFORGE_VERSION) {
-    if ($env:GRAMFORGE_VERSION -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected X.Y.Z' }
-    $base = "$releases/download/gramforge-v$env:GRAMFORGE_VERSION"
+if ($env:TDOTME_VERSION) {
+    if ($env:TDOTME_VERSION -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected X.Y.Z' }
+    $base = "$releases/download/tdotme-v$env:TDOTME_VERSION"
 }
 
 [void][IO.Directory]::CreateDirectory($dir)

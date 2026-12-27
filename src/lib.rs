@@ -217,9 +217,7 @@ impl App {
     pub fn account(&self, label: &str) -> Result<&Account> {
         self.accounts.get(label).with_context(|| {
             if self.config.labels.iter().any(|s| s == label) {
-                format!(
-                    "ACCOUNT_OFFLINE: {label} is unavailable. Check health or run gramforge auth."
-                )
+                format!("ACCOUNT_OFFLINE: {label} is unavailable. Check health or run tdotme auth.")
             } else {
                 "UNKNOWN_ACCOUNT: use a label from health".to_string()
             }
@@ -240,7 +238,7 @@ impl App {
             "label":label,"ready":self.accounts.contains_key(label),"error":self.errors.get(label)
         })).collect();
         Output::new(json!({
-            "name":"gramforge","version":env!("CARGO_PKG_VERSION"),"accounts":accounts,
+            "name":"tdotme","version":env!("CARGO_PKG_VERSION"),"accounts":accounts,
             "default_account":cfg.default_account,"tools":cfg.tools,"prefix":cfg.prefix,
             "restricted":cfg.restricted(),"allow_download":cfg.allow_download,"allow_upload":cfg.allow_upload,
             "boot_id":self.events.boot_id(),"last_seq":self.events.last_seq(),

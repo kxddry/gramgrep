@@ -20,7 +20,7 @@ async fn round_trip() -> Result<()> {
         &profile,
         "TG_TOOL_PREFIX=test_\nTELEGRAM_EXPOSED_TOOLS=all\nTELEGRAM_MCP_HTTP_TOKEN=synthetic-secret\nTG_UPDATE_CHECK=off\n",
     )?;
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gramforge"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tdotme"));
     for (name, _) in std::env::vars_os() {
         if ["MCP_", "TG_", "TELEGRAM_"]
             .iter()

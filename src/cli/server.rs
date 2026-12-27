@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use gramforge::{App, Config, transport};
+use tdotme::{App, Config, transport};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -36,8 +36,8 @@ impl Control {
     fn open(dir: &Path, create: bool) -> io::Result<Self> {
         let open = |name| profile::lock_file(&dir.join(name), create);
         Ok(Self {
-            running: open(".gramforge-http.lock")?,
-            request: open(".gramforge-stop.lock")?,
+            running: open(".tdotme-http.lock")?,
+            request: open(".tdotme-stop.lock")?,
         })
     }
 
@@ -94,7 +94,7 @@ pub(super) async fn stop(dir: &Path) -> Result<()> {
     if stopped {
         println!("HTTP server stopped.");
     } else {
-        println!("No Gramforge HTTP server is running for this data directory.");
+        println!("No tdotme HTTP server is running for this data directory.");
     }
     Ok(())
 }

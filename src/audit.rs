@@ -46,7 +46,7 @@ fn destination(cfg: &Config) -> Result<PathBuf> {
             && !(parent == state
                 && (filename.starts_with("mirror.sqlite3")
                     || filename.starts_with("watches.sqlite3")
-                    || filename.starts_with(".gramforge"))),
+                    || filename.starts_with(".tdotme"))),
         "AUDIT_FAILED: path overlaps application state"
     );
     Ok(resolved)

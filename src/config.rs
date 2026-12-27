@@ -51,7 +51,7 @@ impl Config {
         directories::BaseDirs::new()
             .expect("home directory unavailable")
             .home_dir()
-            .join(".config/gramforge/.env")
+            .join(".config/tdotme/.env")
     }
 
     pub fn load(path: Option<&Path>) -> Result<Self> {

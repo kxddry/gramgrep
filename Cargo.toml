@@ -1,11 +1,11 @@
 [package]
-name = "gramforge"
+name = "tdotme"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "Telegram for agents, with a private SQLite mirror and a native MCP server"
 repository = "https://github.com/kxddry/tg-mcp"
-default-run = "gramforge"
+default-run = "tdotme"
 
 [dependencies]
 anyhow = "1"

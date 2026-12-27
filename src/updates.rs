@@ -27,7 +27,7 @@ fn newest(releases: Vec<Release>) -> Option<Version> {
     releases
         .into_iter()
         .filter(|r| !r.prerelease && !r.draft)
-        .filter_map(|r| Version::parse(r.tag_name.strip_prefix("gramforge-v")?).ok())
+        .filter_map(|r| Version::parse(r.tag_name.strip_prefix("tdotme-v")?).ok())
         .filter(|v| v.pre.is_empty() && v.build.is_empty())
         .max()
 }
@@ -35,10 +35,7 @@ fn newest(releases: Vec<Release>) -> Option<Version> {
 async fn check(client: &Client) -> Result<Option<Version>> {
     let response = client
         .get(RELEASES)
-        .header(
-            "User-Agent",
-            concat!("Gramforge/", env!("CARGO_PKG_VERSION")),
-        )
+        .header("User-Agent", concat!("tdotme/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(10))
         .send()
         .await?
@@ -103,7 +100,7 @@ fn artifact() -> Result<String> {
         matches!(ARCH, "aarch64" | "x86_64"),
         "unsupported architecture"
     );
-    Ok(format!("gramforge-{ARCH}-{platform}{EXE_SUFFIX}"))
+    Ok(format!("tdotme-{ARCH}-{platform}{EXE_SUFFIX}"))
 }
 
 pub async fn cli(apply: bool, changelog: bool) -> Result<()> {
@@ -116,15 +113,15 @@ pub async fn cli(apply: bool, changelog: bool) -> Result<()> {
         .timeout(Duration::from_secs(120))
         .build()?;
     let Some(latest) = check(&client).await? else {
-        println!("No published Gramforge releases.");
+        println!("No published tdotme releases.");
         return Ok(());
     };
-    println!("Gramforge {CURRENT}, latest {latest}");
+    println!("tdotme {CURRENT}, latest {latest}");
     if !apply || latest <= Version::parse(CURRENT)? {
         return Ok(());
     }
     let asset = artifact()?;
-    let base = format!("https://github.com/kxddry/tg-mcp/releases/download/gramforge-v{latest}");
+    let base = format!("https://github.com/kxddry/tg-mcp/releases/download/tdotme-v{latest}");
     let manifest = client
         .get(format!("{base}/SHA256SUMS"))
         .send()
@@ -160,7 +157,7 @@ pub async fn cli(apply: bool, changelog: bool) -> Result<()> {
     file.as_file().sync_all()?;
     let verified = file.into_temp_path();
     self_replace::self_replace(&verified)?;
-    println!("Installed Gramforge {latest}. Restart running servers to use it.");
+    println!("Installed tdotme {latest}. Restart running servers to use it.");
     Ok(())
 }
 
@@ -168,9 +165,9 @@ pub async fn cli(apply: bool, changelog: bool) -> Result<()> {
 fn ignores_unrelated_and_pre_release_tags() {
     let releases = [
         "v99.1.0",
-        "gramforge-v5.0.0-rc.1",
-        "gramforge-v2.0.1",
-        "gramforge-v1.9.0",
+        "tdotme-v5.0.0-rc.1",
+        "tdotme-v2.0.1",
+        "tdotme-v1.9.0",
     ]
     .map(|s| Release {
         tag_name: s.into(),

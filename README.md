@@ -1,8 +1,8 @@
-# Gramforge
+# tdotme
 
-<!-- mcp-name: io.github.kxddry/gramforge -->
+<!-- mcp-name: io.github.kxddry/tdotme -->
 
-Give an MCP client access to your Telegram conversations. Find the message that changed a decision, read the replies around it and open the attached spec. Gramforge connects to personal Telegram accounts over MTProto and keeps a searchable SQLite mirror on your machine.
+Give an MCP client access to your Telegram conversations. Find the message that changed a decision, read the replies around it and open the attached spec. tdotme connects to personal Telegram accounts over MTProto and keeps a searchable SQLite mirror on your machine.
 
 **One Rust executable. Read-only by default.** The server, login flow, SQLite with FTS5, document previews and HTTP bridge run in the same binary. Video processing and audio extraction use optional FFmpeg tools.
 
@@ -12,15 +12,15 @@ Build with stable Rust and Cargo. From this checkout run these commands.
 
 ```sh
 cargo install --locked --path .
-gramforge setup
+tdotme setup
 ```
 
 1. Create an application at [my.telegram.org/apps](https://my.telegram.org/apps). Keep its API ID and hash private.
-2. Enter the credentials in your terminal. Scan the QR code in Telegram under **Settings → Devices → Link Desktop Device**. For a phone code, run `gramforge setup --phone`. Two-step verification is supported.
-3. Choose your client to print a launch configuration. Use `gramforge setup --connect codex` for direct Codex registration, or `gramforge config --client t3` for a T3 Code snippet.
+2. Enter the credentials in your terminal. Scan the QR code in Telegram under **Settings → Devices → Link Desktop Device**. For a phone code, run `tdotme setup --phone`. Two-step verification is supported.
+3. Choose your client to print a launch configuration. Use `tdotme setup --connect codex` for direct Codex registration, or `tdotme config --client t3` for a T3 Code snippet.
 4. Ask the client to call `health`. Check that your account is ready and the listed tools match the permissions you intended.
 
-By default, the client can read **all cloud chats** on the connected accounts. To restrict access before login, run `gramforge init`, edit `~/.config/gramforge/.env` and run `gramforge setup`. The [profile reference](.env.example) lists settings. Use a fresh profile and data directory for this Rust server. Sign in once per account. Existing clients, sessions and indexes are left in place.
+By default, the client can read **all cloud chats** on the connected accounts. To restrict access before login, run `tdotme init`, edit `~/.config/tdotme/.env` and run `tdotme setup`. The [profile reference](.env.example) lists settings. Use a fresh profile and data directory for this Rust server. Sign in once per account. Existing clients, sessions and indexes are left in place.
 
 ## Try it
 
@@ -52,25 +52,25 @@ Grant `send`, `message_action`, `triage` and `watch` independently. `all` includ
 
 ## Run one server or share it
 
-Use `gramforge serve --transport stdio` for a single client. The client starts the executable. For multiple clients sharing a session, start one server and configure each client to run the local proxy.
+Use `tdotme serve --transport stdio` for a single client. The client starts the executable. For multiple clients sharing a session, start one server and configure each client to run the local proxy.
 
 ```sh
-gramforge serve --transport http
+tdotme serve --transport http
 # In another terminal
-gramforge config --client codex --mode proxy
+tdotme config --client codex --mode proxy
 ```
 
-HTTP defaults to `127.0.0.1:8765/mcp`. The setup wizard generates a bearer token in the profile. The proxy reads that file and connects only to its loopback endpoint. `gramforge stop` requests shutdown of the standalone HTTP server for the selected data directory.
+HTTP defaults to `127.0.0.1:8765/mcp`. The setup wizard generates a bearer token in the profile. The proxy reads that file and connects only to its loopback endpoint. `tdotme stop` requests shutdown of the standalone HTTP server for the selected data directory.
 
-Use `gramforge auth --account work` for another Telegram account. Use `--env-file PATH` to select a separate profile. `gramforge doctor --offline` checks the local profile, session files and stores. `gramforge serve --offline` skips Telegram connections and background workers. Local tools still work.
+Use `tdotme auth --account work` for another Telegram account. Use `--env-file PATH` to select a separate profile. `tdotme doctor --offline` checks the local profile, session files and stores. `tdotme serve --offline` skips Telegram connections and background workers. Local tools still work.
 
 ## Distribution
 
 The [release workflow](.github/workflows/ci.yml) builds standalone binaries for macOS and Linux on arm64 and x86_64, plus Windows x86_64. The [Bash](install.sh) and [PowerShell](install.ps1) installers expect published release artifacts and verify SHA-256 checksums. Until the first native release is published, build from source.
 
-`gramforge update --changelog` reads bundled notes. `gramforge update` checks GitHub. Stop running instances before using `gramforge update --apply` on a standalone installation. For a Cargo-managed installation use `cargo install --locked --path . --force` from the updated source.
+`tdotme update --changelog` reads bundled notes. `tdotme update` checks GitHub. Stop running instances before using `tdotme update --apply` on a standalone installation. For a Cargo-managed installation use `cargo install --locked --path . --force` from the updated source.
 
-For a container build, run `docker build -t gramforge .`. Add `--build-arg WITH_FFMPEG=true` to include video processing. The image runs as UID 10001 and uses `/data` for persistent state. Mount a private writable volume and a separate read-only profile with `TG_DATA_DIR=/data`. Publish HTTP only to loopback and set a token.
+For a container build, run `docker build -t tdotme .`. Add `--build-arg WITH_FFMPEG=true` to include video processing. The image runs as UID 10001 and uses `/data` for persistent state. Mount a private writable volume and a separate read-only profile with `TG_DATA_DIR=/data`. Publish HTTP only to loopback and set a token.
 
 ## Development
 

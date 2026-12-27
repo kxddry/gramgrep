@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use gramforge::{Config, transport, updates};
+use tdotme::{Config, transport, updates};
 
 use clients::{Client, Mode};
 
@@ -19,10 +19,10 @@ const TOKEN: &str = "TELEGRAM_MCP_HTTP_TOKEN";
 #[command(
     version,
     about,
-    after_help = "Start with 'gramforge setup' in a private terminal. With no command, run 'serve'.\n\nExamples:\n  gramforge auth --account work\n  gramforge config --client t3\n  gramforge serve --transport http\n  gramforge config --client codex --mode proxy"
+    after_help = "Start with 'tdotme setup' in a private terminal. With no command, run 'serve'.\n\nExamples:\n  tdotme auth --account work\n  tdotme config --client t3\n  tdotme serve --transport http\n  tdotme config --client codex --mode proxy"
 )]
 pub struct Cli {
-    /// Profile to use instead of ~/.config/gramforge/.env
+    /// Profile to use instead of ~/.config/tdotme/.env
     #[arg(
         long,
         global = true,
@@ -92,10 +92,10 @@ struct Setup {
     /// Show supported clients and registration options
     #[arg(long, group = "action")]
     list_clients: bool,
-    /// Register Gramforge with the named client
+    /// Register tdotme with the named client
     #[arg(long, group = "action", value_name = "CLIENT", value_parser = ["codex"])]
     connect: Option<String>,
-    /// Remove an unchanged entry previously registered by Gramforge
+    /// Remove an unchanged entry previously registered by tdotme
     #[arg(long, group = "action", value_name = "CLIENT", value_parser = ["codex", "all"])]
     disconnect: Option<String>,
     /// Use proxy when several clients share a single HTTP server
@@ -208,39 +208,32 @@ mod tests {
     fn clap_contract() {
         Cli::command().debug_assert();
         for args in [
-            vec!["gramforge", "setup", "--list-clients"],
-            vec![
-                "gramforge",
-                "setup",
-                "--connect",
-                "codex",
-                "--mode",
-                "proxy",
-            ],
-            vec!["gramforge", "setup", "--disconnect", "codex"],
-            vec!["gramforge", "config", "--client", "t3", "--mode", "proxy"],
-            vec!["gramforge", "auth", "--account", "work", "--phone"],
-            vec!["gramforge", "doctor", "--offline", "--json"],
-            vec!["gramforge", "update", "--changelog"],
+            vec!["tdotme", "setup", "--list-clients"],
+            vec!["tdotme", "setup", "--connect", "codex", "--mode", "proxy"],
+            vec!["tdotme", "setup", "--disconnect", "codex"],
+            vec!["tdotme", "config", "--client", "t3", "--mode", "proxy"],
+            vec!["tdotme", "auth", "--account", "work", "--phone"],
+            vec!["tdotme", "doctor", "--offline", "--json"],
+            vec!["tdotme", "update", "--changelog"],
         ] {
             Cli::try_parse_from(args).unwrap();
         }
         for args in [
-            vec!["gramforge", "update", "--apply", "--changelog"],
+            vec!["tdotme", "update", "--apply", "--changelog"],
             vec![
-                "gramforge",
+                "tdotme",
                 "setup",
                 "--connect",
                 "codex",
                 "--disconnect",
                 "all",
             ],
-            vec!["gramforge", "setup", "--list-clients", "--connect", "codex"],
-            vec!["gramforge", "serve", "--transport", "sse"],
-            vec!["gramforge", "serve", "--port", "0"],
-            vec!["gramforge", "serve", "--port", "65536"],
-            vec!["gramforge", "stop", "--pid", "1"],
-            vec!["gramforge", "proxy", "--url", "http://example.org"],
+            vec!["tdotme", "setup", "--list-clients", "--connect", "codex"],
+            vec!["tdotme", "serve", "--transport", "sse"],
+            vec!["tdotme", "serve", "--port", "0"],
+            vec!["tdotme", "serve", "--port", "65536"],
+            vec!["tdotme", "stop", "--pid", "1"],
+            vec!["tdotme", "proxy", "--url", "http://example.org"],
         ] {
             assert!(Cli::try_parse_from(args).is_err());
         }
@@ -249,8 +242,8 @@ mod tests {
     #[test]
     fn profile_option_is_global() {
         for args in [
-            ["gramforge", "--env-file", "test.env", "init"],
-            ["gramforge", "init", "--env-file", "test.env"],
+            ["tdotme", "--env-file", "test.env", "init"],
+            ["tdotme", "init", "--env-file", "test.env"],
         ] {
             let cli = Cli::try_parse_from(args).unwrap();
             assert_eq!(cli.env_file.as_deref(), Some(Path::new("test.env")));
@@ -269,7 +262,7 @@ mod tests {
             "id=4",
             &"a".repeat(65),
         ] {
-            assert!(Cli::try_parse_from(["gramforge", "auth", "--account", invalid]).is_err());
+            assert!(Cli::try_parse_from(["tdotme", "auth", "--account", invalid]).is_err());
         }
         assert_eq!(account("Work_2").unwrap(), "work_2");
     }
@@ -283,7 +276,7 @@ mod tests {
         assert_eq!(host, HOST);
         assert_eq!(port, PORT);
         let args = Cli::try_parse_from([
-            "gramforge",
+            "tdotme",
             "serve",
             "--transport",
             "http",

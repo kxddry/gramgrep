@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use gramforge::{Config, session};
+use tdotme::{Config, session};
 use tempfile::NamedTempFile;
 
 use super::{
@@ -82,8 +82,8 @@ fn current(file: &Path) -> Result<Option<String>> {
 fn template() -> String {
     let token = hex::encode(rand::random::<[u8; 32]>());
     format!(
-        "# Gramforge • keep this file private. Get API credentials at https://my.telegram.org/apps
-# Run gramforge auth to enter them securely, or fill in the following keys.
+        "# tdotme • keep this file private. Get API credentials at https://my.telegram.org/apps
+# Run tdotme auth to enter them securely, or fill in the following keys.
 # TELEGRAM_API_ID=
 # TELEGRAM_API_HASH=
 # TELEGRAM_EXPECTED_USERNAME=
@@ -91,7 +91,7 @@ fn template() -> String {
 TELEGRAM_EXPOSED_TOOLS=read-only
 TG_DATA_DIR=./data
 
-# For shared access use gramforge serve --transport http and gramforge proxy.
+# For shared access use tdotme serve --transport http and tdotme proxy.
 MCP_HOST={}
 MCP_PORT={}
 {TOKEN}={token}
@@ -131,11 +131,11 @@ pub(super) fn write_new(file: &Path, content: &str) -> Result<()> {
 pub(super) fn init(file: &Path) -> Result<()> {
     ensure!(
         current(file)?.is_none(),
-        "profile already exists, use 'gramforge auth' to sign in"
+        "profile already exists, use 'tdotme auth' to sign in"
     );
     write_new(file, &template())?;
     println!(
-        "Created {}. Run 'gramforge auth' with this profile to sign in.",
+        "Created {}. Run 'tdotme auth' with this profile to sign in.",
         file.display()
     );
     Ok(())
@@ -213,7 +213,7 @@ fn interactive() -> bool {
 pub(super) async fn auth(file: &Path, login: Login) -> Result<()> {
     ensure!(
         interactive(),
-        "run 'gramforge auth' in a private terminal to sign in"
+        "run 'tdotme auth' in a private terminal to sign in"
     );
     private_dir(file.parent().context("missing profile directory")?)?;
     let before = current(file)?;
@@ -295,7 +295,7 @@ pub(super) async fn setup(file: &Path, args: Setup) -> Result<()> {
     };
     if sign_in {
         if args.connect.is_some() && !interactive() {
-            bail!("sign in with 'gramforge setup' before connecting a client");
+            bail!("sign in with 'tdotme setup' before connecting a client");
         }
         auth(file, args.login).await?;
     }
@@ -310,7 +310,7 @@ pub(super) async fn setup(file: &Path, args: Setup) -> Result<()> {
         Mode::Proxy => {
             proxy_config(file)?;
             eprintln!(
-                "Start 'gramforge serve --transport http' with this profile before connecting clients."
+                "Start 'tdotme serve --transport http' with this profile before connecting clients."
             );
         }
         Mode::Stdio => eprintln!("Use one stdio client at a time for this profile."),
@@ -328,8 +328,7 @@ pub(super) async fn setup(file: &Path, args: Setup) -> Result<()> {
             } else {
                 let selected = clients::parse(&reply)?;
                 if selected == Client::Codex {
-                    let reply =
-                        prompt("Register Gramforge in your Codex configuration now? [y/N] ")?;
+                    let reply = prompt("Register tdotme in your Codex configuration now? [y/N] ")?;
                     if matches!(reply.to_ascii_lowercase().as_str(), "y" | "yes") {
                         return clients::change(file, Some(args.mode)).await;
                     }

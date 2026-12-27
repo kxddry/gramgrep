@@ -10,7 +10,7 @@ fn main() -> ExitCode {
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("gramforge: {err}");
+            eprintln!("tdotme: {err}");
             ExitCode::FAILURE
         }
     }
@@ -19,7 +19,7 @@ fn main() -> ExitCode {
 fn run(args: cli::Cli) -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(io::stderr)
-        .with_env_filter(format!("warn,gramforge={}", args.log_level))
+        .with_env_filter(format!("warn,tdotme={}", args.log_level))
         .with_ansi(false)
         .init();
     let runtime = tokio::runtime::Builder::new_multi_thread()

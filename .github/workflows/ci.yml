@@ -1,9 +1,9 @@
-name: Gramforge
+name: tdotme
 
 on:
   push:
     branches: [main]
-    tags: ['gramforge-v*']
+    tags: ['tdotme-v*']
   pull_request:
   workflow_dispatch:
 
@@ -28,9 +28,9 @@ jobs:
         if: github.ref_type == 'tag'
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^gramforge-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          version="$(cargo +stable metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "gramforge").version')"
-          [[ "$GITHUB_REF_NAME" == "gramforge-v$version" ]]
+          [[ "$GITHUB_REF_NAME" =~ ^tdotme-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version="$(cargo +stable metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "tdotme").version')"
+          [[ "$GITHUB_REF_NAME" == "tdotme-v$version" ]]
           jq -e --arg version "$version" '.version == $version' server.json
 
   native:
@@ -56,19 +56,19 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo +stable build --locked --bin gramforge
+      - run: cargo +stable build --locked --bin tdotme
       - run: cargo +stable test --locked
       - name: Test Windows installer with local fixtures
         if: runner.os == 'Windows'
         shell: powershell
         run: |
-          $env:GRAMFORGE_BIN_DIR = Join-Path $env:RUNNER_TEMP 'Gramforge test'
-          $exe = Join-Path $env:GRAMFORGE_BIN_DIR 'gramforge.exe'
-          $fixture = (Resolve-Path 'target/debug/gramforge.exe').Path
+          $env:TDOTME_BIN_DIR = Join-Path $env:RUNNER_TEMP 'tdotme test'
+          $exe = Join-Path $env:TDOTME_BIN_DIR 'tdotme.exe'
+          $fixture = (Resolve-Path 'target/debug/tdotme.exe').Path
           $hash = (Get-FileHash $fixture).Hash.ToLowerInvariant()
           function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing) {
             if ($Uri.EndsWith('/SHA256SUMS')) {
-              Set-Content -LiteralPath $OutFile -Encoding ASCII -Value "$hash  gramforge-x86_64-pc-windows-msvc.exe"
+              Set-Content -LiteralPath $OutFile -Encoding ASCII -Value "$hash  tdotme-x86_64-pc-windows-msvc.exe"
             } else {
               Copy-Item -LiteralPath $fixture -Destination $OutFile -Force
             }
@@ -90,17 +90,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo +stable build --release --locked --target "$TARGET" --bin gramforge
+          cargo +stable build --release --locked --target "$TARGET" --bin tdotme
           suffix=''
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
           mkdir artifacts
-          cp "target/$TARGET/release/gramforge$suffix" "artifacts/gramforge-$TARGET$suffix"
-          "artifacts/gramforge-$TARGET$suffix" --version
+          cp "target/$TARGET/release/tdotme$suffix" "artifacts/tdotme-$TARGET$suffix"
+          "artifacts/tdotme-$TARGET$suffix" --version
       - uses: actions/upload-artifact@v4
         if: github.ref_type == 'tag'
         with:
-          name: gramforge-${{ matrix.target }}
-          path: artifacts/gramforge-*
+          name: tdotme-${{ matrix.target }}
+          path: artifacts/tdotme-*
           if-no-files-found: error
 
   release:
@@ -112,13 +112,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: gramforge-*
+          pattern: tdotme-*
           merge-multiple: true
       - name: Publish binaries and checksums
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sha256sum gramforge-* > SHA256SUMS
+          sha256sum tdotme-* > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes --latest SHA256SUMS gramforge-*
+            --verify-tag --generate-notes --latest SHA256SUMS tdotme-*

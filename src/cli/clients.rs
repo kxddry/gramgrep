@@ -14,13 +14,13 @@ use tokio::{process::Command, time::timeout};
 
 use super::profile;
 
-const NAME: &str = "gramforge";
+const NAME: &str = "tdotme";
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(super) enum Mode {
-    /// Let the client start Gramforge
+    /// Let the client start tdotme
     Stdio,
-    /// Connect through Gramforge to the local HTTP server
+    /// Connect through tdotme to the local HTTP server
     Proxy,
 }
 
@@ -60,7 +60,7 @@ pub(super) fn list() {
 
 pub(super) fn parse(text: &str) -> Result<Client> {
     Client::from_str(text, true)
-        .map_err(|_| anyhow::anyhow!("unknown client, see 'gramforge setup --list-clients'"))
+        .map_err(|_| anyhow::anyhow!("unknown client, see 'tdotme setup --list-clients'"))
 }
 
 struct Launch {
@@ -194,7 +194,7 @@ async fn codex(args: &[&str]) -> Result<Vec<u8>> {
     )
     .await
     .context("Codex did not respond")?
-    .context("could not run Codex, use 'gramforge config --client codex' for manual setup")?;
+    .context("could not run Codex, use 'tdotme config --client codex' for manual setup")?;
     ensure!(
         output.status.success(),
         "Codex could not complete the MCP configuration request"
@@ -232,7 +232,7 @@ pub(super) async fn change(file: &Path, mode: Option<Mode>) -> Result<()> {
     // A user can have multiple profiles and multiple CODEX_HOME directories.
     // The same server command in another Codex installation is unmanaged.
     let scope = fingerprint(&json!([text(file)?, text(&codex_home()?)?]));
-    let receipt = dir.join(format!(".gramforge-codex-{scope}.sha256"));
+    let receipt = dir.join(format!(".tdotme-codex-{scope}.sha256"));
     if mode.is_none() && !receipt.try_exists()? {
         println!("No managed Codex connection.");
         return Ok(());
@@ -241,7 +241,7 @@ pub(super) async fn change(file: &Path, mode: Option<Mode>) -> Result<()> {
         dir.symlink_metadata()?.is_dir(),
         "expected a private profile directory"
     );
-    let lock = profile::lock_file(&dir.join(".gramforge-codex.lock"), true)?;
+    let lock = profile::lock_file(&dir.join(".tdotme-codex.lock"), true)?;
     lock.try_lock()
         .context("another Codex setup is in progress")?;
     ensure!(
@@ -270,9 +270,9 @@ pub(super) async fn change(file: &Path, mode: Option<Mode>) -> Result<()> {
         if let Some(entry) = current {
             ensure!(
                 launch.matches(&entry),
-                "a different Gramforge entry exists in Codex, leaving it untouched"
+                "a different tdotme entry exists in Codex, leaving it untouched"
             );
-            println!("Gramforge is already configured in Codex.");
+            println!("tdotme is already configured in Codex.");
             return Ok(());
         }
         ensure!(
@@ -290,7 +290,7 @@ pub(super) async fn change(file: &Path, mode: Option<Mode>) -> Result<()> {
             "Codex reported a different entry, leaving it unmanaged"
         );
         profile::write_new(&receipt, &fingerprint(&entry))?;
-        println!("Added Gramforge. Reconnect Codex to load its Telegram tools.");
+        println!("Added tdotme. Reconnect Codex to load its Telegram tools.");
     } else {
         let prior = prior.context("no managed Codex connection")?;
         if let Some(entry) = current {
@@ -301,11 +301,11 @@ pub(super) async fn change(file: &Path, mode: Option<Mode>) -> Result<()> {
             codex(&["remove", NAME]).await?;
             ensure!(
                 inspect().await?.is_none(),
-                "Codex still reports the Gramforge entry"
+                "Codex still reports the tdotme entry"
             );
         }
         fs::remove_file(receipt)?;
-        println!("Removed the managed Gramforge connection from Codex.");
+        println!("Removed the managed tdotme connection from Codex.");
     }
     Ok(())
 }
@@ -323,7 +323,7 @@ mod tests {
             let launch = Launch::new(&file, mode)?;
             let config = launch.snippet(Client::All)?;
             assert!(!config.contains("hidden-value"));
-            assert!(config.contains("[mcp_servers.gramforge]"));
+            assert!(config.contains("[mcp_servers.tdotme]"));
             let t3: Value = serde_json::from_str(&launch.snippet(Client::T3)?)?;
             let entry = &t3["mcpServers"][NAME];
             assert_eq!(entry["type"], "stdio");

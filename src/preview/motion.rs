@@ -466,7 +466,7 @@ pub async fn video(bytes: &[u8], args: &Value) -> Result<Output> {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    let tmp = builder.prefix("gramforge-").tempdir().context(FAILED)?;
+    let tmp = builder.prefix("tdotme-").tempdir().context(FAILED)?;
     let dir = tmp.path();
     fs::write(dir.join(SOURCE), bytes).await.context(FAILED)?;
     let (duration, has_audio) = probe(dir).await?;

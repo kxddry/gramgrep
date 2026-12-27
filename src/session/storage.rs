@@ -204,9 +204,8 @@ impl NativeSession {
         }
         let file = open_locked(&path)?;
         let data = if let Some(file) = &file {
-            serde_json::from_reader::<_, Stored>(BufReader::new(file)).map_err(|_| {
-                anyhow::anyhow!("SESSION_INVALID: expected a native Gramforge session")
-            })?
+            serde_json::from_reader::<_, Stored>(BufReader::new(file))
+                .map_err(|_| anyhow::anyhow!("SESSION_INVALID: expected a native tdotme session"))?
         } else {
             ensure!(login, "AUTH_REQUIRED: log in to this account first");
             Stored(SessionData::default())

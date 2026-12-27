@@ -6,11 +6,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use gramforge::{App, Config};
 use grammers_session::types::DcOption;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tdotme::{App, Config};
 
 use super::Serve;
 
@@ -48,7 +48,7 @@ fn session(cfg: &Config, label: &str) -> Result<&'static str> {
     let path = cfg.session_path(label);
     let meta = path
         .symlink_metadata()
-        .with_context(|| format!("missing session, run 'gramforge auth --account {label}'"))?;
+        .with_context(|| format!("missing session, run 'tdotme auth --account {label}'"))?;
     ensure!(
         meta.is_file() && meta.len() > 0,
         "expected a nonempty regular session file"
@@ -68,13 +68,13 @@ fn session(cfg: &Config, label: &str) -> Result<&'static str> {
         Ok(()) => (),
     }
     let header: SessionHeader = serde_json::from_reader(BufReader::new(file))
-        .map_err(|_| anyhow::anyhow!("could not read a native Gramforge session"))?;
+        .map_err(|_| anyhow::anyhow!("could not read a native tdotme session"))?;
     ensure!(
         header
             .dc_options
             .get(&header.home_dc)
             .is_some_and(|dc| dc.id == header.home_dc && dc.auth_key.is_some()),
-        "session has no login key, run 'gramforge auth --account {label}'"
+        "session has no login key, run 'tdotme auth --account {label}'"
     );
     Ok("session key present")
 }
@@ -103,7 +103,7 @@ fn database(file: &Path, table: &str) -> Result<&'static str> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     if table == "messages" {
-        gramforge::mirror::identity(&db)?;
+        tdotme::mirror::identity(&db)?;
     }
     let valid: bool = db
         .query_row(
@@ -145,7 +145,7 @@ pub(super) fn check_profile(cfg: &Config) -> Result<()> {
 async fn live(cfg: Config) -> Result<&'static str> {
     let app = App::start(cfg, false)
         .await
-        .context("could not start Gramforge for the live check")?;
+        .context("could not start tdotme for the live check")?;
     let result = app.call("health", json!({})).await;
     app.shutdown().await;
     let health = result.context("health check failed")?;
@@ -154,7 +154,7 @@ async fn live(cfg: Config) -> Result<&'static str> {
         .context("missing account health")?;
     ensure!(
         !accounts.is_empty() && accounts.iter().all(|account| account["ready"] == true),
-        "one or more accounts unavailable, stop other sessions and check 'gramforge auth'"
+        "one or more accounts unavailable, stop other sessions and check 'tdotme auth'"
     );
     Ok("all accounts connected")
 }
@@ -229,7 +229,7 @@ mod tests {
         std::fs::write(&file, "not a database")?;
         assert!(database(&file, "messages").is_err());
         let fresh = tempfile::tempdir()?;
-        drop(gramforge::mirror::Mirror::open(fresh.path())?);
+        drop(tdotme::mirror::Mirror::open(fresh.path())?);
         database(&fresh.path().join("mirror.sqlite3"), "messages")?;
         Ok(())
     }
