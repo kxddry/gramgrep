@@ -17,6 +17,8 @@ A tool returns a JSON text block and optionally one or more JPEG blocks. The JSO
 
 ## Live Telegram data
 
+The server runs one update listener per available account. On a closed stream or temporary connection failure it marks that account offline and retries after `TELEGRAM_CONNECTION_CHECK_INTERVAL` seconds (default 60), respecting Telegram flood waits. Identity and authorization errors require intervention. A live `doctor` check opens connections without launching sync, speech or webhook workers.
+
 A message is identified by account, signed dialog ID and message ID. The session layer resolves numbers, usernames, links, aliases and `me`. Message-specific operations verify the returned peer and applicable topic. General is topic 1 in a forum. Threads in ordinary groups do not grant forum access.
 
 - `chats` lists dialogs or inspects a chat. Set `archived` to true for the archive or null for both folders. Include topics, administrators, members, drafts, saved sections or full details when needed.
@@ -28,6 +30,8 @@ A message is identified by account, signed dialog ID and message ID. The session
 Use `account="all"` for dialog lists, a single normal chat history, search in your own chats, aliases and draft lists. Inspect `meta.account_errors` for unavailable accounts. Use `meta.next_cursor` with the original arguments for another page. Dialog and search cursors expire after 15 minutes or a restart. Results under a chat restriction can be incomplete when the scan budget runs out.
 
 ## Local analysis
+
+Incremental history with `after_id` and no upper bound defaults to ascending order. The server merges account results before applying the overall limit. For a multi-chat history, name each account in its chat entry or use the selected default. The outer `account="all"` mode is reserved for a single ordinary history query.
 
 The mirror stores messages and transcripts separately. FTS5 indexes are maintained by SQLite triggers in the same transaction. Each index joins to its own table by rowid. Join other tables by account and peer. Check `chats.in_dialogs`, `history_complete`, `oldest_synced_date_utc` and `synced_messages_count` before reporting totals. Exclude deleted messages explicitly.
 
@@ -69,9 +73,13 @@ Background recognition uses `TG_MIRROR_AUTO_STT_PROVIDER` and `TG_MIRROR_AUTO_ST
 
 ## Authorized changes
 
+The MTProto client disables automatic replay after ambiguous I/O errors. File staging and message delivery have separate audit records. A receipt can confirm a message ID without confirming whether it was scheduled. In that case check the warning and the scheduled queue before reporting delivery.
+
 - `draft` supports list, save and clear. `send` accepts text, one file, an album or a reaction. Reply quotes use UTF-16 offsets. Clearing drafts while sending requires draft access. Pending uploads return `sent=false` and an `upload_id`. Resume with the same arguments plus that ID.
 - `forward` accepts a source, destination and one or more message IDs. Hiding captions requires hiding the author. Incomplete confirmation returns `SEND_UNCONFIRMED`.
 - `message_action` edits, deletes, forwards, pins, unpins, presses buttons and votes. `triage` covers read receipts, manual unread marks, notifications, archiving, membership, blocking, topics, folders and aliases.
 - `watch` stores selectors in a separate SQLite database and supports list, create, test and delete. Rules can coalesce bursts, expire or disable themselves after firing. Receivers should deduplicate retries with `X-TG-MCP-Replay-Key`.
+
+Sync saves an update position after processing the entire Telegram batch. If a batch fails, some events can repeat after reconnection. Deduplicate new messages by account, chat and message ID. Replay keys for edits, deletes and reactions include the server boot ID and sequence number.
 
 Read [SECURITY.md](SECURITY.md) for permissions, storage, network access and audit behavior.

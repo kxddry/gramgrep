@@ -64,6 +64,8 @@ HTTP defaults to `127.0.0.1:8765/mcp`. The setup wizard generates a bearer token
 
 Use `tdotme auth --account work` for another Telegram account. Use `--env-file PATH` to select a separate profile. `tdotme doctor --offline` checks the local profile, session files and stores. `tdotme serve --offline` skips Telegram connections and background workers. Local tools still work.
 
+Set `TG_DEFAULT_ACCOUNT` explicitly when you use several identities. Otherwise the server prefers `personal`, then `default`, then the alphabetically first label. `people(action="aliases")` reads local aliases even while the account is offline.
+
 ## Distribution
 
 The [release workflow](.github/workflows/ci.yml) builds standalone binaries for macOS and Linux on arm64 and x86_64, plus Windows x86_64. The [Bash](install.sh) and [PowerShell](install.ps1) installers expect published release artifacts and verify SHA-256 checksums. Until the first native release is published, build from source.

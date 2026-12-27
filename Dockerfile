@@ -22,4 +22,4 @@ VOLUME ["/data"]
 EXPOSE 8765
 ENTRYPOINT ["tdotme"]
 # For HTTP, configure a token and pass serve --transport http --host 0.0.0.0 --port 8765
-CMD ["serve", "--transport", "stdio"]
+CMD ["serve"]

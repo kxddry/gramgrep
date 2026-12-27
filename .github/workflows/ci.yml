@@ -25,13 +25,14 @@ jobs:
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - name: Validate release version
-        if: github.ref_type == 'tag'
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^tdotme-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           version="$(cargo +stable metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "tdotme").version')"
-          [[ "$GITHUB_REF_NAME" == "tdotme-v$version" ]]
-          jq -e --arg version "$version" '.version == $version' server.json
+          jq -e --arg version "$version" '.version == $version and .name == "io.github.kxddry/tdotme"' server.json
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^tdotme-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ "$GITHUB_REF_NAME" == "tdotme-v$version" ]]
+          fi
 
   native:
     strategy:
@@ -58,12 +59,54 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo +stable build --locked --bin tdotme
       - run: cargo +stable test --locked
+      - name: Test Unix installer with local fixtures
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TDOTME_BIN_DIR="$RUNNER_TEMP/tdotme test"
+          TDOTME_VERSION=1.2.3
+          : "${TARGET:?matrix target required}"
+          fixture="$PWD/target/debug/tdotme"
+          hash="$(shasum -a 256 < "$fixture")"
+          hash="${hash%% *}"
+          curl() {
+            local base="https://github.com/kxddry/tg-mcp/releases/download/tdotme-v$TDOTME_VERSION"
+            case "$5" in
+              "$base/SHA256SUMS") printf '%s  tdotme-%s\n' "$hash" "$TARGET" > "$7" ;;
+              "$base/tdotme-$TARGET") cp "$fixture" "$7" ;;
+              *) return 1 ;;
+            esac
+          }
+          exe="$TDOTME_BIN_DIR/tdotme"
+          fixture_receipt="$TDOTME_BIN_DIR/.tdotme.sha256"
+          expect_preserved() {
+            printf 'unrelated' > "$exe"
+            if (source ./install.sh); then exit 1; fi
+            if (source ./install.sh --uninstall); then exit 1; fi
+            [[ "$(< "$exe")" == unrelated ]]
+          }
+          mkdir -p "$TDOTME_BIN_DIR"
+          expect_preserved
+          rm -- "$exe"
+          source ./install.sh
+          source ./install.sh
+          [[ "$(< "$fixture_receipt")" == "$hash" ]]
+          expect_preserved
+          cp "$fixture" "$exe"
+          hash="$(printf '%064d' 0)"
+          if (source ./install.sh); then exit 1; fi
+          cmp "$fixture" "$exe"
+          "$exe" update --changelog | cmp CHANGELOG.md -
+          source ./install.sh --uninstall
+          [[ ! -e "$exe" && ! -e "$fixture_receipt" ]]
       - name: Test Windows installer with local fixtures
         if: runner.os == 'Windows'
         shell: powershell
         run: |
           $env:TDOTME_BIN_DIR = Join-Path $env:RUNNER_TEMP 'tdotme test'
           $exe = Join-Path $env:TDOTME_BIN_DIR 'tdotme.exe'
+          $receipt = Join-Path $env:TDOTME_BIN_DIR '.tdotme.sha256'
           $fixture = (Resolve-Path 'target/debug/tdotme.exe').Path
           $hash = (Get-FileHash $fixture).Hash.ToLowerInvariant()
           function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing) {
@@ -73,8 +116,26 @@ jobs:
               Copy-Item -LiteralPath $fixture -Destination $OutFile -Force
             }
           }
+          function Assert-TdotmePreserved {
+            [IO.File]::WriteAllText($exe, 'unrelated')
+            foreach ($remove in @($false, $true)) {
+              try {
+                & .\install.ps1 -Uninstall:$remove
+                throw 'Accepted an unrelated executable'
+              } catch {
+                if ($_.Exception.Message -notlike 'Unmanaged or changed installation*') { throw }
+              }
+              if ([IO.File]::ReadAllText($exe) -ne 'unrelated') { throw 'Unrelated binary changed' }
+            }
+          }
+          [void][IO.Directory]::CreateDirectory($env:TDOTME_BIN_DIR)
+          Assert-TdotmePreserved
+          Remove-Item -LiteralPath $exe
           & .\install.ps1
           & .\install.ps1
+          if ([IO.File]::ReadAllText($receipt) -cne $hash) { throw 'Wrong installation receipt' }
+          Assert-TdotmePreserved
+          Copy-Item -LiteralPath $fixture -Destination $exe -Force
           $hash = '0' * 64
           try {
             & .\install.ps1
@@ -84,7 +145,7 @@ jobs:
           }
           if ((Get-FileHash $exe).Hash -ne (Get-FileHash $fixture).Hash) { throw 'Binary changed' }
           & .\install.ps1 -Uninstall
-          if (Test-Path -LiteralPath $exe) { throw 'Uninstall failed' }
+          if ((Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $receipt)) { throw 'Uninstall failed' }
       - name: Build native release
         if: github.ref_type == 'tag'
         shell: bash

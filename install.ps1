@@ -7,12 +7,23 @@ $dir = $env:TDOTME_BIN_DIR
 if (!$dir) { $dir = Join-Path $env:LOCALAPPDATA 'Programs\tdotme' }
 if ($dir -notmatch '^[A-Za-z]:[\\/]') { throw 'Use an absolute local installation directory' }
 $dest = Join-Path $dir 'tdotme.exe'
-$existing = Get-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
-if ($existing -and ($existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
-    throw "Unsafe installation path: $dest"
+$receipt = Join-Path $dir '.tdotme.sha256'
+
+function Test-TdotmeInstallation {
+    $current = Get-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+    $record = Get-Item -LiteralPath $receipt -Force -ErrorAction SilentlyContinue
+    if (!$current -and !$record) { return $false }
+    $unsafe = [IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint
+    if (!$current -or !$record -or ($current.Attributes -band $unsafe) -or
+        ($record.Attributes -band $unsafe) -or $record.Length -ne 64 -or
+        (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ne [IO.File]::ReadAllText($receipt)) {
+        throw "Unmanaged or changed installation, leaving $dest and $receipt untouched"
+    }
+    return $true
 }
+$existing = Test-TdotmeInstallation
 if ($Uninstall) {
-    if ($existing) { Remove-Item -LiteralPath $dest }
+    if ($existing) { Remove-Item -LiteralPath $dest, $receipt }
     return
 }
 
@@ -29,6 +40,7 @@ if ($env:TDOTME_VERSION) {
 
 [void][IO.Directory]::CreateDirectory($dir)
 $tmp = Join-Path $dir ([IO.Path]::GetRandomFileName())
+$tmpReceipt = Join-Path $dir ([IO.Path]::GetRandomFileName())
 try {
     Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile $tmp -UseBasicParsing
     $pattern = '^([0-9a-f]{64})  ' + [regex]::Escape($asset) + '$'
@@ -36,14 +48,19 @@ try {
     if ($lines.Count -ne 1) { throw "Invalid checksum entry for $asset" }
     $expected = $lines[0].Substring(0, 64)
     Invoke-WebRequest -Uri "$base/$asset" -OutFile $tmp -UseBasicParsing
+    if ((Get-Item -LiteralPath $tmp).Length -eq 0) { throw 'Empty release binary' }
     if ((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
-    if ($existing) {
+    [IO.File]::WriteAllText($tmpReceipt, $expected, [Text.Encoding]::ASCII)
+    if (Test-TdotmeInstallation) {
         [IO.File]::Replace($tmp, $dest, [NullString]::Value)
+        [IO.File]::Replace($tmpReceipt, $receipt, [NullString]::Value)
     } else {
         [IO.File]::Move($tmp, $dest)
+        [IO.File]::Move($tmpReceipt, $receipt)
     }
 } finally {
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp }
+    if (Test-Path -LiteralPath $tmpReceipt) { Remove-Item -LiteralPath $tmpReceipt }
 }
 Write-Host "Installed $dest"
 Write-Host "Run & '$dest' setup"

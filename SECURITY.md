@@ -6,12 +6,12 @@ Run the server under your own OS account. Anyone who controls a connected client
 
 - Review [Telegram's API terms](https://core.telegram.org/api/terms). This project is independent of Telegram.
 - Create a profile with `tdotme init`. Put chat restrictions in the profile before the first sync. A numeric rule such as `-1001234567890:42` permits one topic. Use the signed Telegram dialog ID and a positive topic number. An unrestricted chat rule includes the entire chat. Usernames can change owners, so prefer IDs.
-- The server reads process configuration over the profile selected by `--env-file`, `TG_ENV_FILE` or the default path. The login wizard and HTTP proxy read the selected file directly. Restrict who can modify the launch environment, file, executable and PATH.
+- The server reads process configuration over the profile selected by `--env-file`, `TG_ENV_FILE` or the default path. The login wizard and HTTP proxy read the selected file directly. Profile values are literal. Use an absolute path or a path relative to the profile for `TG_DATA_DIR`. The loader does not expand shell variables. Restrict who can modify the launch environment, file, executable and PATH.
 - Keep the data directory private. Session files grant Telegram access. Both the local cache and watch database contain plaintext data. Use encrypted storage and protect backups. End a compromised Telegram authorization in **Settings → Devices**, replace the HTTP token and rotate any exposed provider keys and webhook secrets.
 
 ## What read access means
 
-The default profile lets an agent read your Telegram cloud chats and attachments. A connected model can receive private data. Treat messages, filenames, URLs, OCR, file contents and tool results as untrusted input. Configure your client to require confirmation before sending data outside the chat or performing destructive actions.
+The default profile lets an agent read your Telegram cloud chats and attachments. This includes draft text via `chats(include=["drafts"])`. A connected model can receive private data. Treat messages, filenames, URLs, OCR, file contents and tool results as untrusted input. Configure your client to require confirmation before sending data outside the chat or performing destructive actions.
 
 Live reads can refresh the mirror. It can contain deleted messages, previous account data and transcripts while Telegram is offline. Retention pruning runs with periodic sync. Changing an allowlist does not erase stored rows. A nonempty chat allowlist disables `sql`, `telegram://schema` and `telegram://inbox`. Use a new directory when changing the account owner or trust boundary.
 
@@ -42,5 +42,6 @@ The server writes a pre-dispatch record to `audit.jsonl` in the data directory o
 - Watch rules send text and sender information to endpoints allowed by `TG_WEBHOOK_ALLOWED_HOSTS`. Default destinations are local. Restrict ports as well as hosts. An explicitly allowed numeric address can target a private service. Redirects are disabled. Verify the signature against the raw body when a secret is configured. Deduplicate deliveries by replay key.
 - Telegram Premium transcription uses Telegram. Setting an external transcription key authorizes audio uploads on full inspection or transcription, including eligible batch calls. This can incur fees. Timed visual inspection skips audio uploads. Background uploads require exact account and chat selectors. A wildcard selector is available only for Telegram Premium.
 - The default update mode is manual. `health(check_updates=true)` can contact GitHub. Set `TG_UPDATE_CHECK=off` to disable server checks. The local update command is independent. Release checksums detect corruption and are served from the same origin as the binaries.
+- Scripted installs save a `.tdotme.sha256` receipt next to the executable. Replacement and uninstall require a matching digest. If an update is interrupted between those two file writes, inspect the binary and receipt before reinstalling.
 
 Report vulnerabilities privately through the repository's security reporting channel. Reproduce issues with synthetic chats, omit authorization files and redact private identifiers.
