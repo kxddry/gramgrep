@@ -45,6 +45,7 @@ async def wire(tmp_path):
     state.stop.set()
 
     async def upload(fp, *, file_name=None, progress_callback=None, **kwargs):
+        state.stream = fp
         state.parts.append((file_name or fp.name, fp.read()))
         if progress_callback:
             progress_callback(len(state.parts[-1][1]), len(state.parts[-1][1]))
@@ -340,8 +341,11 @@ async def test_continuation_bound_to_authorized_request(wire, synthetic, monkeyp
     wire.stop.clear()
     monkeypatch.setattr(uploads, "_WAIT_SECONDS", 0.03)
     data = (await call_json(wire.server, "send", synthetic))["data"]
+    # Windows denies replacement until staging has released the checked handle.
+    transfer = wire.ctx.uploads._active[data["upload_id"]]
     wire.stop.set()
-    await asyncio.wait_for(wire.returned.wait(), 2)
+    done, _ = await asyncio.wait({transfer.task}, timeout=2)
+    assert done and transfer.task.exception() is None and wire.stream.closed
     resume = dict(synthetic, upload_id=data["upload_id"])
     if change == "file":
         Path(resume["file_path"]).write_bytes(b"modified source")
