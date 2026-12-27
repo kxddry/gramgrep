@@ -172,7 +172,9 @@ These examples change state when called with real peers. Enable only the tools a
 | Manage topics | `triage(action="create_topic",chat=-1001234567890,title="Review")`. Use `rename_topic`, `close_topic` or `pin_topic` with `topic_id`. |
 | Name a chat locally | `triage(action="set_alias",chat=123456789,alias="team")` then `chats(chat="team")`. Remove with `clear_alias`. |
 
-Albums contain 2-10 files. Quote offsets are UTF-16 code units and default to the first match. `clear_draft=true` also requires `draft`. A plain reply-keyboard button also requires `send`. `callback_data` and `callback_hex` select current inline callbacks. `options=[]` retracts a vote where Telegram allows it. Deletion in a channel or supergroup affects everyone. Private deletion defaults to local removal.
+Use `reply_to` with the message ID in the destination chat. To reply to a forward, use its ID from `data.forwarded_ids`. For a quote, pass the exact text from the message or caption. The server preserves supported formatting automatically. If the text appears more than once, `quote_offset` selects the occurrence in UTF-16 code units and defaults to the first match.
+
+Albums contain 2-10 files. `clear_draft=true` also requires `draft`. A plain reply-keyboard button also requires `send`. `callback_data` and `callback_hex` select current inline callbacks. `options=[]` retracts a vote where Telegram allows it. Deletion in a channel or supergroup affects everyone. Private deletion defaults to local removal.
 
 Use `enabled=false` to undo a toggle, including reopening a topic. `mute` accepts an optional timezone-aware ISO `until` and can target a topic. `mark_read` defaults to history through the latest verified message. `max_id` limits history only. On partial failure check `error.detail.completed` and `pending`.
 

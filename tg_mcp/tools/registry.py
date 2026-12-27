@@ -689,10 +689,11 @@ def register_tools(server: MCPServer, ctx: AppContext) -> list[str]:
         @server.tool(
             name=send_name,
             description=(
-                "Send text, one file_path or 2-10 file_paths as an album. MP4 video is automatic. "
+                "Send text, file_path or 2-10 file_paths as an album. MP4 video is automatic. "
                 "file_mode=document attaches originals. voice_note=true for OGG/Opus. "
-                "If sent=false, repeat with the same arguments plus upload_id. "
-                "quote matches reply_to at UTF-16 quote_offset. link_preview=false disables previews. "
+                "If sent=false, add upload_id and repeat the same call. "
+                "Reply via reply_to. quote matches text at UTF-16 quote_offset. "
+                "link_preview=false disables previews. "
                 "React with msg_id and reaction (emoji, list, custom:<id>) or remove_reaction." + forward_hint
             ),
             annotations=ToolAnnotations(
@@ -764,7 +765,8 @@ def register_tools(server: MCPServer, ctx: AppContext) -> list[str]:
                 "Forward Telegram messages, posts or media from chat to to_chat on one account. "
                 "Use msg_id or 1-100 msg_ids (all IDs for an album). Keeps Telegram's attribution by default. "
                 "Set hide_author=true to hide the original sender. To also remove media captions, "
-                "include hide_caption=true in the same call. Use to_topic_id for a destination topic."
+                "include hide_caption=true in the same call. Use to_topic_id for a destination topic. "
+                "Use returned forwarded_ids for replies in to_chat."
             ),
             annotations=ToolAnnotations(
                 read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import ExitStack
+from copy import copy
 from datetime import UTC, datetime
 from typing import Any, BinaryIO
 
@@ -228,6 +229,36 @@ async def _sync_draft_delete(
     await asyncio.to_thread(_delete_sync)
 
 
+_QUOTE_ENTITY_TYPES = (
+    types.MessageEntityBold,
+    types.MessageEntityItalic,
+    types.MessageEntityUnderline,
+    types.MessageEntityStrike,
+    types.MessageEntitySpoiler,
+    types.MessageEntityCustomEmoji,
+    types.MessageEntityFormattedDate,
+)
+
+
+def _quote_entities(target: Any, start: int, end: int) -> list[Any] | None:
+    """Telegram matches formatting as well as text. All ranges use UTF-16 units."""
+    result = []
+    for entity in getattr(target, "entities", None) or ():
+        if not isinstance(entity, _QUOTE_ENTITY_TYPES):
+            continue
+        left = max(start, entity.offset)
+        right = min(end, entity.offset + entity.length)
+        if left >= right:
+            continue
+        if isinstance(entity, types.MessageEntityCustomEmoji) and right - left != entity.length:
+            continue
+        quoted = copy(entity)
+        quoted.offset = left - start
+        quoted.length = right - left
+        result.append(quoted)
+    return result or None
+
+
 def _quote_reply(
     reply: types.InputReplyToMessage | None,
     target: Any,
@@ -241,6 +272,7 @@ def _quote_reply(
     if reply is None or target is None or not quote:
         raise TgMcpError("INVALID_ARGUMENT", "A non-empty quote requires reply_to.")
     original = getattr(target, "raw_text", None) or getattr(target, "message", None) or ""
+    quote_utf16 = quote.encode("utf-16-le")
     if quote_offset is None:
         start = original.find(quote)
         if start < 0:
@@ -249,11 +281,12 @@ def _quote_reply(
     if (
         type(quote_offset) is not int
         or quote_offset < 0
-        or not original.encode("utf-16-le").startswith(quote.encode("utf-16-le"), quote_offset * 2)
+        or not original.encode("utf-16-le").startswith(quote_utf16, quote_offset * 2)
     ):
         raise TgMcpError("QUOTE_MISMATCH", "Quote does not match the UTF-16 offset.")
     reply.quote_text = quote
     reply.quote_offset = quote_offset
+    reply.quote_entities = _quote_entities(target, quote_offset, quote_offset + len(quote_utf16) // 2)
     return reply
 
 

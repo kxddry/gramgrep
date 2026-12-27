@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace as NS
 
 import pytest
+from telethon.extensions import BinaryReader
 from telethon.tl import functions as fn
 from telethon.tl import types as t
 
@@ -63,6 +64,7 @@ def env(tmp_path):
 
 async def test_quoted_text_uses_utf16_and_no_webpage(env):
     srv, ctx, cli, requests, _ = env
+    cli.messages_by_chat[CID][0].entities = [t.MessageEntityUnderline(10, 4)]
     args = {
         "chat": CID,
         "topic_id": 7,
@@ -76,16 +78,76 @@ async def test_quoted_text_uses_utf16_and_no_webpage(env):
     header = requests[0].reply_to
     assert header.reply_to_msg_id == 14 and header.top_msg_id == 7
     assert header.quote_text == "Цена" and header.quote_offset == 3
+    assert header.quote_entities is None
     assert (await call_json(srv, "send", dict(args, quote_offset=10)))["ok"]
     assert requests[1].reply_to.quote_offset == 10
+    assert requests[1].reply_to.quote_entities == [t.MessageEntityUnderline(0, 4)]
     for extra in ({"quote": "не было"}, {"quote_offset": 2}, {"reply_to": None}):
         assert not (await call_json(srv, "send", dict(args, **extra)))["ok"]
     assert len(requests) == 2
     assert "Цена" not in ctx.audit.path.read_text()
 
 
+async def test_quote_preserves_bold_photo_caption_at_offset_zero(env):
+    srv, _, cli, requests, _ = env
+    target = cli.messages_by_chat[CID][0]
+    title = "Placeholders for App Updates."
+    target.media = t.MessageMediaPhoto()
+    target.message = f"{title} More details."
+    target.entities = [t.MessageEntityBold(0, len(title))]
+    args = {"chat": CID, "topic_id": 7, "reply_to": target.id, "text": "OK", "quote": title}
+    assert (await call_json(srv, "send", args))["ok"]
+    header = BinaryReader(bytes(requests[0])).tgread_object().reply_to
+    assert header.quote_offset == 0 and header.quote_text == title
+    assert header.quote_entities == [t.MessageEntityBold(0, len(title))]
+
+
+async def test_quote_clips_nested_styles_in_utf16_without_changing_original(env):
+    srv, _, cli, requests, _ = env
+    target = cli.messages_by_chat[CID][0]
+    target.message = "🦦 abc 😃 xyz!"
+    target.entities = [
+        t.MessageEntityBold(0, 14),
+        t.MessageEntityStrike(0, 2),
+        t.MessageEntityTextUrl(3, 3, "https://example.org"),
+        t.MessageEntityItalic(7, 7),
+        t.MessageEntityCustomEmoji(7, 2, 12345),
+        t.MessageEntityMentionName(10, 3, 6789),
+        t.MessageEntityUnderline(13, 1),
+    ]
+    original = [bytes(entity) for entity in target.entities]
+    args = {"chat": CID, "topic_id": 7, "reply_to": target.id, "text": "OK", "quote": "abc 😃 xyz"}
+    assert (await call_json(srv, "send", args))["ok"]
+    header = BinaryReader(bytes(requests[0])).tgread_object().reply_to
+    assert header.quote_offset == 3
+    assert header.quote_entities == [
+        t.MessageEntityBold(0, 10),
+        t.MessageEntityItalic(4, 6),
+        t.MessageEntityCustomEmoji(4, 2, 12345),
+    ]
+    assert [bytes(entity) for entity in target.entities] == original
+
+
+async def test_quote_keeps_whole_date_but_drops_partial_custom_emoji(env):
+    srv, _, cli, requests, _ = env
+    target = cli.messages_by_chat[CID][0]
+    date = datetime(2026, 12, 27, 15, tzinfo=UTC)
+    target.message = "🚀 15:00 👍🏽"
+    target.entities = [
+        t.MessageEntityFormattedDate(3, 5, date, short_time=True, day_of_week=True),
+        t.MessageEntityCustomEmoji(9, 4, 12345),
+    ]
+    args = {"chat": CID, "topic_id": 7, "reply_to": target.id, "text": "OK", "quote": "15:00 👍"}
+    assert (await call_json(srv, "send", args))["ok"]
+    header = BinaryReader(bytes(requests[0])).tgread_object().reply_to
+    (quoted,) = header.quote_entities
+    expected = t.MessageEntityFormattedDate(0, 5, date, short_time=True, day_of_week=True)
+    assert bytes(quoted) == bytes(expected)
+
+
 async def test_album_is_one_group_in_requested_order_and_all_paths_checked_first(env, tmp_path):
-    srv, ctx, _, requests, uploads = env
+    srv, ctx, cli, requests, uploads = env
+    cli.messages_by_chat[CID][0].entities = [t.MessageEntityItalic(3, 4)]
     first = ctx.sandbox.roots[0] / "private.docx"
     second = first.with_suffix(".pdf")
     first.write_bytes(b"contract")
@@ -112,6 +174,8 @@ async def test_album_is_one_group_in_requested_order_and_all_paths_checked_first
     assert uploads == [b"contract", b"price"] and len(requests) == 3
     req = requests[-1]
     assert req.silent and req.reply_to.quote_text == "Цена" and req.reply_to.top_msg_id == 7
+    header = BinaryReader(bytes(req)).tgread_object().reply_to
+    assert header.quote_entities == [t.MessageEntityItalic(0, 4)]
     assert [i.message for i in req.multi_media] == ["Report", ""]
     assert isinstance(req.multi_media[0].entities[0], t.MessageEntityBold)
     assert all(isinstance(item.media, t.InputMediaDocument) for item in req.multi_media)
