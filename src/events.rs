@@ -104,10 +104,10 @@ impl Events {
         // A message row may also contain contact details, locations, file
         // credentials and cached speech. Keep only the public event fields.
         fields.retain(|key, value| match key.as_str() {
-            "account" | "kind" | "chat_id" | "chat_type" | "chat_title" | "chat_username"
-            | "msg_id" | "topic_id" | "date_utc" | "sender_id" | "sender_name"
-            | "sender_username" | "sender_bot" | "out" | "addressed" | "reply_to_id" | "text"
-            | "media_type" | "ttl_period" => scalar(value),
+            "account" | "kind" | "service" | "chat_id" | "chat_type" | "chat_title"
+            | "chat_username" | "msg_id" | "topic_id" | "date_utc" | "sender_id"
+            | "sender_name" | "sender_username" | "sender_bot" | "out" | "addressed"
+            | "reply_to_id" | "text" | "media_type" | "ttl_period" => scalar(value),
             "media" => value.as_object_mut().is_some_and(|media| {
                 media.retain(|k, v| {
                     matches!(

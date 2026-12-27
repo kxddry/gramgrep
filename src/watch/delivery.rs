@@ -43,6 +43,7 @@ fn payload(r: &Rule, events: &[Arc<Value>], boot_id: &str) -> Value {
             let mut m = json!({});
             for k in [
                 "kind",
+                "service",
                 "msg_id",
                 "date_utc",
                 "sender_id",
@@ -509,6 +510,7 @@ mod tests {
         for msg in [1, 2] {
             app.events.publish(
                 json!({"kind":"new","chat_id":42,"account":"default","msg_id":msg,
+                "service":true,"action":{"title":"private"},
                 "out":false,"text":"fixture","media":{"source_id":33,"file_reference":"private"}}),
             );
         }
@@ -519,6 +521,8 @@ mod tests {
             let payload: Value = serde_json::from_slice(&body)?;
             assert_eq!(payload["replay_key"], format!("tg:{id}:default:42:1"));
             assert_eq!(payload["messages"][0]["text"], "fixture");
+            assert_eq!(payload["messages"][0]["service"], true);
+            assert!(payload["messages"][0].get("action").is_none());
             assert!(payload["messages"][0].get("media").is_none());
             assert!(!payload.to_string().contains("private"));
             while !store::list(&db, false, None)?.is_empty() {

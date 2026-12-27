@@ -19,6 +19,10 @@ A tool returns a JSON text block followed by any JPEG blocks. The JSON envelope 
 
 ## Live Telegram data
 
+Read each account's `label` and `ready` from `health.data.accounts`. Pass the label as `account` in tool calls. Start a listener with `health.data.boot_id` and `health.data.last_seq` to include events that arrive while the client finishes setup.
+
+For new messages and edits, `wait` events and messages in `watch` webhooks include a boolean `service`. A value of `true` identifies a Telegram service notification such as a pinned message. Clients can skip these notifications without inspecting message text.
+
 The server runs one update listener per available account. On a closed stream or temporary connection failure it marks that account offline and retries after `TELEGRAM_CONNECTION_CHECK_INTERVAL` seconds (default 60), respecting Telegram flood waits. Identity and authorization errors require intervention. A live `doctor` check opens connections without launching sync, speech or webhook workers.
 
 Identify a message by account label, signed dialog ID and message ID. Peer fields such as `chat` take a signed 64-bit dialog ID or a string. Strings can be usernames, Telegram links, phone numbers starting with `+`, local aliases or `"me"`. Message, topic and story IDs are positive signed 32-bit integers. General is topic 1 in a forum. Threads in ordinary groups do not grant forum access.

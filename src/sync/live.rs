@@ -167,6 +167,7 @@ impl Sink {
         }
         self.events.publish(json!({
             "account":self.label,"kind":if edit{"edit"}else{"new"},"chat_id":cid,
+            "service":matches!(raw, e::Message::Service(_)),
             "chat_type":chat["chat_type"],"chat_title":chat["title"],"chat_username":chat["username"],
             "msg_id":raw.id(),"topic_id":row["topic_id"],"date_utc":row["date_utc"],
             "sender_id":row["sender_id"],"sender_name":row["sender_name"],"sender_username":row["sender_username"],

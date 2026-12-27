@@ -34,6 +34,8 @@ async fn offline(
         "TG_TOOL_PREFIX=test_\n\
          TELEGRAM_EXPOSED_TOOLS=all\n\
          TELEGRAM_MCP_HTTP_TOKEN=synthetic-secret\n\
+         TELEGRAM_SESSION_NAME=mine\n\
+         TELEGRAM_SESSION_NAME_WORK=office\n\
          TG_DATA_DIR=data\n\
          TG_UPDATE_CHECK=off\n",
     )?;
@@ -160,6 +162,36 @@ fn check_schema(tool: &Tool, name: &str, args: &Value) -> &'static [&'static str
         }
     }
     required
+}
+
+#[tokio::test]
+async fn multi_account_health_sql_and_wait() -> Result<()> {
+    offline("read-only", "", async |client| {
+        let health = call(client, "health", &Value::Null, None).await?;
+        let accounts = health["accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), 2);
+        for name in ["default", "work"] {
+            let status = accounts.iter().find(|a| a["label"] == name).unwrap();
+            assert_eq!(status["ready"], false);
+        }
+
+        let sql = json!({"sql":"SELECT user_id FROM accounts","params":[]});
+        let result = call(client, "sql", &sql, None).await?;
+        assert_eq!(result["columns"], json!(["user_id"]));
+        assert_eq!(result["rows"], json!([]));
+
+        let wait = json!({
+            "account":"work","after_seq":-1,"boot_id":null,
+            "timeout":1,"settle_sec":0.5,"include_text":false
+        });
+        let result = call(client, "wait", &wait, None).await?;
+        assert_eq!(result["last_seq"], 0);
+        assert!(!result["boot_id"].as_str().unwrap().is_empty());
+        assert_eq!(result["boot_id"], health["boot_id"]);
+        assert_eq!(result["events"], json!([]));
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

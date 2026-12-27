@@ -358,6 +358,46 @@ fn bus_carries_document_identity_without_file_credentials() -> Result<()> {
 }
 
 #[test]
+fn live_events_distinguish_service_notifications_from_messages() -> Result<()> {
+    let (_dir, sink) = fixture("")?;
+    let mut rx = sink.events.subscribe();
+    let peer = e::Peer::User(t::PeerUser { user_id: 101 });
+    sink.receive(&incoming(message(peer.clone(), 7, "hello")), None)?;
+    assert_eq!(rx.try_recv()?["service"], false);
+    let pin = t::MessageService {
+        id: 8,
+        peer_id: peer,
+        action: e::MessageAction::PinMessage,
+        out: false,
+        mentioned: false,
+        media_unread: false,
+        reactions_are_possible: false,
+        silent: false,
+        post: false,
+        legacy: false,
+        from_id: None,
+        saved_peer_id: None,
+        reply_to: None,
+        date: 124,
+        reactions: None,
+        ttl_period: None,
+    };
+    sink.receive(
+        &t::UpdateNewMessage {
+            message: pin.into(),
+            pts: 2,
+            pts_count: 1,
+        }
+        .into(),
+        None,
+    )?;
+    let event = rx.try_recv()?;
+    assert_eq!(event["kind"], "new");
+    assert_eq!(event["service"], true);
+    Ok(())
+}
+
+#[test]
 fn general_requires_evidence_and_scoped_events_never_escape() -> Result<()> {
     let (_dir, sink) = fixture("-1000000000888:1")?;
     let cid = channel(888);
