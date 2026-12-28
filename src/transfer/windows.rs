@@ -10,6 +10,7 @@ const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const REPARSE_POINT: u32 = 0x400;
 const SHARE_READ: u32 = 1;
+const SHARE_WRITE: u32 = 2;
 fn component(s: &std::ffi::OsStr) -> Result<()> {
     let s = s.to_str().context(DENIED)?;
     let base = s.split('.').next().unwrap_or("").trim_end().to_uppercase();
@@ -139,7 +140,9 @@ impl Pinned {
             }
             let f = fs::OpenOptions::new()
                 .read(true)
-                .share_mode(SHARE_READ)
+                // Like cap-std, allow rename to open the destination directory
+                // for FILE_ADD_FILE, but never share deletion of a pinned directory.
+                .share_mode(SHARE_READ | SHARE_WRITE)
                 .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
                 .open(&current)
                 .context(DENIED)?;
@@ -255,27 +258,34 @@ impl Stage {
             "{DENIED}"
         );
         drop(current);
-        dirs.dir().rename(tmp, dirs.dir(), name)?;
+        dirs.dir()
+            .rename(tmp, dirs.dir(), name)
+            .context("publish staged download")?;
         Ok(self.dest)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn upload_and_commit() -> Result<()> {
-        use std::io::Write;
-        let dir = tempfile::tempdir()?;
-        let root = dir.path();
-        let profile = root.join("settings.env");
-        let cfg = Config::from_values(
+    use std::io::Write;
+
+    fn config(root: &Path) -> Result<Config> {
+        Config::from_values(
             [
                 ("TELEGRAM_ALLOWED_ROOTS".into(), root.display().to_string()),
                 ("TELEGRAM_EXPOSED_TOOLS".into(), "all".into()),
             ]
             .into(),
-            &profile,
-        )?;
+            &root.join("settings.env"),
+        )
+    }
+
+    #[test]
+    fn upload_and_commit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let profile = root.join("settings.env");
+        let cfg = config(root)?;
         assert!(Stage::new(&cfg, "settings.env/nested", "file").is_err());
         assert!(!profile.exists());
         fs::write(&profile, "private")?;
@@ -287,6 +297,30 @@ mod tests {
         assert_eq!(upload(&cfg, path.to_str().unwrap())?.metadata()?.len(), 6);
         fs::hard_link(&path, root.join("link"))?;
         assert!(upload(&cfg, path.to_str().unwrap()).is_err());
+        Ok(())
+    }
+    #[test]
+    fn replace_while_another_download_pins_the_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let cfg = config(root)?;
+        let pending = Stage::new(&cfg, "downloads/nested", "other.bin")?;
+        let downloads = root.join("downloads");
+        let dest = downloads.join("media.bin");
+        fs::write(&dest, b"old")?;
+        let mut stage = Stage::new(&cfg, "downloads", "media.bin")?;
+        stage.file.write_all(b"new")?;
+        assert!(fs::rename(&downloads, root.join("moved")).is_err());
+        assert!(File::open(downloads.join(&stage.cleanup.tmp)).is_err());
+        assert_eq!(fs::read(&dest)?, b"old");
+        assert_eq!(stage.commit(&cfg)?, dest);
+        assert_eq!(fs::read(&dest)?, b"new");
+        let source = upload(&cfg, dest.to_str().unwrap())?;
+        assert!(fs::OpenOptions::new().write(true).open(&dest).is_err());
+        assert!(fs::remove_file(&dest).is_err());
+        drop(source);
+        drop(pending);
+        assert_eq!(fs::read_dir(downloads.join("nested"))?.count(), 0);
         Ok(())
     }
     #[test]

@@ -228,7 +228,12 @@ impl Snapshot {
             }
             file
         };
-        let mut tmp = NamedTempFile::new_in(dir)?;
+        let mut tmp = if cfg!(windows) {
+            // A direct rename would retain NamedTempFile's FILE_ATTRIBUTE_TEMPORARY.
+            tempfile::Builder::new().make_in(dir, |path| File::create_new(path))?
+        } else {
+            NamedTempFile::new_in(dir)?
+        };
         {
             let mut writer = BufWriter::new(&mut tmp);
             serde_json::to_writer(&mut writer, &self.data)?;
@@ -248,7 +253,11 @@ impl Snapshot {
             return Err(io::Error::other("session path changed while locked"));
         }
         self.file = Some(if self.file.is_some() {
-            tmp.persist(&self.path)?
+            // On Windows tempfile's MoveFileExW cannot replace our open file.
+            // std also tries FileRenameInfoEx, so both locks can stay held.
+            fs::rename(tmp.path(), &self.path)?;
+            tmp.disable_cleanup(true);
+            tmp.into_file()
         } else {
             tmp.persist_noclobber(&self.path)?
         });

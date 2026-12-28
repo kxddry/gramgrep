@@ -137,6 +137,43 @@ async fn roundtrip_persists_dc_peers_and_positions() -> Result<()> {
 }
 
 #[tokio::test]
+async fn checkpoint_replaces_an_open_snapshot_and_locks_the_new_file() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("sessions/test.session");
+    let session = prepare(path.clone()).await?;
+    session.activate(owner(7)).await?;
+    let previous = fs::File::open(&path)?;
+    session
+        .set_update_state(UpdateState::Primary {
+            pts: 7,
+            date: 33,
+            seq: 4,
+        })
+        .await?;
+
+    let current = fs::File::open(&path)?;
+    assert!(matches!(
+        current.try_lock_shared(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
+        assert_eq!(
+            current.metadata()?.file_attributes() & FILE_ATTRIBUTE_TEMPORARY,
+            0
+        );
+    }
+    drop(session);
+    let before: Value = serde_json::from_reader(previous)?;
+    let after: Value = serde_json::from_reader(current)?;
+    assert_eq!(before["updates_state"]["pts"], 0);
+    assert_eq!(after["updates_state"]["pts"], 7);
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_login_and_invalid_input_preserve_session_file() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("sessions/test.session");
