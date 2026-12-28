@@ -31,7 +31,7 @@ $arch = $env:PROCESSOR_ARCHITEW6432
 if (!$arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
 if ($arch -ne 'AMD64') { throw 'tdotme requires x64 Windows' }
 $asset = 'tdotme-x86_64-pc-windows-msvc.exe'
-$releases = 'https://github.com/kxddry/tg-mcp/releases'
+$releases = 'https://github.com/kxddry/tdotme/releases'
 $base = "$releases/latest/download"
 if ($env:TDOTME_VERSION) {
     if ($env:TDOTME_VERSION -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected X.Y.Z' }

@@ -1,12 +1,19 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.kxddry/tdotme",
-  "title": "tdotme",
-  "description": "Native Telegram MCP server with a private SQLite mirror for chat history, files and voice notes.",
+  "title": "tdotme · Telegram for AI agents",
+  "description": "Fast Telegram MCP server for AI agents. One Rust binary with local search and batched reads.",
   "version": "0.1.0",
   "repository": {
-    "url": "https://github.com/kxddry/tg-mcp",
+    "url": "https://github.com/kxddry/tdotme",
     "source": "github",
     "id": "1497011017"
-  }
+  },
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/kxddry/tdotme/main/docs/assets/mark.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": ["any"]
+    }
+  ]
 }

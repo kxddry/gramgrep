@@ -78,7 +78,7 @@ jobs:
           hash="$(shasum -a 256 < "$fixture")"
           hash="${hash%% *}"
           curl() {
-            local base="https://github.com/kxddry/tg-mcp/releases/download/tdotme-v$TDOTME_VERSION"
+            local base="https://github.com/kxddry/tdotme/releases/download/tdotme-v$TDOTME_VERSION"
             case "$5" in
               "$base/SHA256SUMS") printf '%s  tdotme-%s\n' "$hash" "$TARGET" > "$7" ;;
               "$base/tdotme-$TARGET") cp "$fixture" "$7" ;;

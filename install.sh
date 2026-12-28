@@ -61,7 +61,7 @@ main() (
         *) echo 'Use install.ps1 on Windows' >&2; exit 1 ;;
     esac
     asset="tdotme-$arch-$target"
-    releases=https://github.com/kxddry/tg-mcp/releases
+    releases=https://github.com/kxddry/tdotme/releases
     base="$releases/latest/download"
     if [[ -n ${TDOTME_VERSION:-} ]]; then
         [[ "$TDOTME_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2

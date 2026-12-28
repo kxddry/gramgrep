@@ -3,8 +3,10 @@ name = "tdotme"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Telegram for agents, with a private SQLite mirror and a native MCP server"
-repository = "https://github.com/kxddry/tg-mcp"
+description = "Fast, lightweight Telegram MCP server for AI agents. Local search and batched reads in one Rust binary."
+repository = "https://github.com/kxddry/tdotme"
+keywords = ["telegram", "mcp", "agents", "mtproto", "sqlite"]
+categories = ["command-line-utilities", "network-programming"]
 default-run = "tdotme"
 
 [dependencies]

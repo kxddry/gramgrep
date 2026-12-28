@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 
 pub const CHANGELOG: &str = include_str!("../CHANGELOG.md");
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const RELEASES: &str = "https://api.github.com/repos/kxddry/tg-mcp/releases?per_page=100";
+const RELEASES: &str = "https://api.github.com/repos/kxddry/tdotme/releases?per_page=100";
 const METADATA_LIMIT: usize = 16 << 20;
 const BINARY_LIMIT: usize = 128 << 20;
 
@@ -190,7 +190,10 @@ pub async fn cli(apply: bool, changelog: bool) -> Result<()> {
         return Ok(());
     }
     let asset = artifact()?;
-    let base = format!("https://github.com/kxddry/tg-mcp/releases/download/tdotme-v{latest}");
+    let base = format!(
+        "{}/releases/download/tdotme-v{latest}",
+        env!("CARGO_PKG_REPOSITORY")
+    );
     let manifest = client
         .get(format!("{base}/SHA256SUMS"))
         .send()
