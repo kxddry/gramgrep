@@ -211,6 +211,7 @@ async fn resolved_arguments_are_checked_once_as_data() -> Result<()> {
 #[tokio::test]
 async fn prefix_does_not_restore_revoked_grants() -> Result<()> {
     let (_dir, app) = offline(&[
+        ("TELEGRAM_EXPOSED_TOOLS", "read-only"),
         ("TG_TOOL_PREFIX", "local_"),
         ("TELEGRAM_ALLOWED_CHAT_IDS", "10"),
     ])

@@ -88,7 +88,8 @@ fn template() -> String {
 # TELEGRAM_API_HASH=
 # TELEGRAM_EXPECTED_USERNAME=
 # TELEGRAM_ALLOWED_CHAT_IDS=
-TELEGRAM_EXPOSED_TOOLS=read-only
+# Set read-only to disable saving and clearing Telegram drafts.
+TELEGRAM_EXPOSED_TOOLS={}
 TG_DATA_DIR=./data
 
 # For shared access use tdotme serve --transport http and tdotme proxy.
@@ -96,6 +97,7 @@ MCP_HOST={}
 MCP_PORT={}
 {TOKEN}={token}
 ",
+        Config::DEFAULT_TOOLS,
         super::HOST,
         super::PORT
     )
@@ -303,6 +305,9 @@ pub(super) async fn setup(file: &Path, args: Setup) -> Result<()> {
             "The client can read all cloud chats. Limit access with TELEGRAM_ALLOWED_CHAT_IDS."
         );
     }
+    if cfg.tools.contains("draft") {
+        eprintln!("The client can save, replace and clear Telegram drafts.");
+    }
     match args.mode {
         Mode::Proxy => {
             proxy_config(file)?;
@@ -358,6 +363,8 @@ mod tests {
         }
         let cfg = proxy_config(&file)?;
         assert_eq!(cfg.get(TOKEN).unwrap().len(), 64);
+        assert_eq!(cfg.get("TELEGRAM_EXPOSED_TOOLS"), Some("read-only+draft"));
+        assert!(cfg.tools.contains("draft"));
         assert!(!cfg.tools.contains("send"));
         assert!(!cfg.data_dir.exists());
         Ok(())

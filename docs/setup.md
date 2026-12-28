@@ -28,7 +28,7 @@ If your shell cannot find `tdotme`, add Cargo's binary directory (usually `~/.ca
 
 ## Choose what the client can read
 
-**Read-only access includes all cloud chats, attachments and drafts on every connected account.** To accept that default, start with [sign-in](#sign-in). For a narrower scope, skip automatic setup with the flag above or the corresponding command below.
+**The default `read-only+draft` profile covers all cloud chats and attachments on every connected account.** Clients can list, save, replace and clear cloud drafts. Sending is disabled. To accept this default, start with [sign-in](#sign-in). For a narrower scope, skip automatic setup with the flag above or the corresponding command below.
 
 ```sh
 curl -fsSL https://github.com/kxddry/tdotme/releases/latest/download/install.sh | bash -s -- --no-setup
@@ -38,7 +38,7 @@ curl -fsSL https://github.com/kxddry/tdotme/releases/latest/download/install.sh 
 & ([scriptblock]::Create((Invoke-RestMethod https://raw.githubusercontent.com/kxddry/tdotme/main/install.ps1))) -NoSetup
 ```
 
-Run `tdotme init` before signing in. It creates a private profile offline and preserves any existing file.
+Run `tdotme init` before signing in. It creates a private profile offline and preserves any existing file. Set `TELEGRAM_EXPOSED_TOOLS=read-only` to disable draft changes. An existing explicit setting takes precedence over the new default.
 
 For search and reading in one forum topic, edit `~/.config/tdotme/.env` using your own IDs.
 

@@ -33,13 +33,13 @@ A whole-chat rule covers any narrower topic rule for that chat. A nonempty allow
 
 ## Tool grants
 
-`TELEGRAM_EXPOSED_TOOLS` accepts presets and individual names separated by commas or `+`. `health` is always available. Unknown entries reject startup.
+`TELEGRAM_EXPOSED_TOOLS` accepts presets and individual names separated by commas or `+`. `health` is always available. Unknown entries reject startup. Since 0.1.1, a missing or blank value includes draft changes. Set `read-only` explicitly to prevent changing drafts.
 
 | Setting | Effective access |
 | --- | --- |
 | `health,chats,messages` | Health, dialog inspection and message history |
-| `read-only` (default) | `health`, `chats`, `messages`, `search`, `people`, `wait`, `batch`, `sql` and `media` without persistent downloads |
-| `read-only+draft` | Default reads plus cloud draft changes |
+| `read-only` | `health`, `chats`, `messages`, `search`, `people`, `wait`, `batch`, `sql` and `media` without persistent downloads |
+| `read-only+draft` (default) | All read tools plus listing, saving, replacing and clearing cloud drafts. Sending is disabled. |
 | `read-only+media` | Default reads plus persistent downloads to approved roots |
 | `all` | Every tool, including uploads, downloads, deletion and webhooks, subject to chat and path restrictions |
 

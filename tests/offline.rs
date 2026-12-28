@@ -156,6 +156,32 @@ async fn restricted_discovery_and_dispatch_agree() -> Result<()> {
 }
 
 #[tokio::test]
+async fn default_grants_add_only_cloud_drafts_to_read_only() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let read = profile(dir.path(), &[("TELEGRAM_EXPOSED_TOOLS", "read-only")])?;
+    assert!(!read.tools.contains("draft"));
+    let mut expected = read.tools;
+    expected.insert("draft".into());
+    for cfg in [
+        profile(dir.path(), &[])?,
+        Config::from_profile_str(
+            include_str!("../.env.example"),
+            &dir.path().join("test.env"),
+        )?,
+    ] {
+        assert_eq!(cfg.tools, expected);
+        assert!(!cfg.allow_download && !cfg.allow_upload);
+        let app = App::start(cfg, true).await?;
+        let draft = app.tools().into_iter().find(|t| t.name == "draft").unwrap();
+        assert_eq!(draft.annotations.unwrap().read_only_hint, Some(false));
+        assert!(!app.enabled("send"));
+        assert!(!app.enabled("forward"));
+        app.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn tool_contracts_are_closed_and_compact() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let app = App::start(

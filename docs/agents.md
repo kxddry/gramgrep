@@ -68,6 +68,6 @@ Read `data.results.hits.rows` and `data.results.replies`. Check `data.errors` be
 
 ## From research to a draft
 
-A request to “draft a reply” can usually be satisfied by returning text in the MCP client. Saving a cloud draft changes the selected Telegram chat and can replace an existing draft. For an agent that should save drafts, enable `read-only+draft` and review the destination account, chat and topic first.
+A request to “draft a reply” can usually be satisfied by returning text in the MCP client. The default `read-only+draft` profile also allows saving a cloud draft. This changes the selected Telegram chat and can replace an existing draft. Check the destination account, chat and topic, then confirm that the user wants it saved. Sending requires a separate grant.
 
 If delivery times out, inspect recent or scheduled messages before retrying. Telegram may already have accepted the request. [Delivery and retries](../SPEC.md#delivery-and-retries)

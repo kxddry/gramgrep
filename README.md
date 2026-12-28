@@ -4,7 +4,7 @@
 
 **tdotme is a fast, lightweight Telegram MCP server for AI agents, written in Rust.**
 
-Search personal Telegram accounts, read the replies around a decision and inspect the attached spec from your editor. One executable includes the MTProto client and a local SQLite index. **Read-only by default.**
+Search personal Telegram accounts, read the replies around a decision and inspect the attached spec from your editor. One executable includes the MTProto client and a local SQLite index. **Agents can prepare drafts by default. You send them.**
 
 [Quickstart](#quickstart) · [Agent recipes](docs/agents.md) · [Benchmarks](benchmarks/README.md) · [Tool reference](SPEC.md) · [Security](SECURITY.md) · [Migrating from Python](docs/migration.md)
 
@@ -35,7 +35,7 @@ curl -fsSL https://github.com/kxddry/tdotme/releases/latest/download/install.sh 
 Enter your credentials in the terminal, scan the QR code in **Telegram → Settings → Devices → Link Desktop Device**, then choose your MCP client. Use `tdotme setup --phone` for phone login.
 
 > [!IMPORTANT]
-> By default the client can read **all cloud chats** on connected accounts, including attachments and drafts. For a smaller scope, [skip setup and restrict access before login](docs/setup.md#choose-what-the-client-can-read). Keep credentials and session files private.
+> The default `read-only+draft` profile lets clients read **all cloud chats** on connected accounts and save, replace or clear Telegram drafts. Sending is disabled. To restrict chats or turn off draft changes, [configure access before login](docs/setup.md#choose-what-the-client-can-read).
 
 | Client | Connect |
 | --- | --- |
@@ -111,10 +111,11 @@ Check `data.results.context`, `data.errors` and `meta.truncated`. One MCP call c
 | Check access and find conversations | `health`, `chats`, `people`, `search` |
 | Read messages, media and incoming events | `messages`, `media`, `wait` |
 | Query the local mirror and combine reads | `sql`, `batch` |
-| Opt in to Telegram changes | `draft`, `send`, `forward`, `message_action`, `triage` |
+| Prepare replies for review | `draft` |
+| Opt in to sending and other changes | `send`, `forward`, `message_action`, `triage` |
 | Opt in to webhook delivery | `watch` |
 
-The first nine tools are enabled on a fresh profile. A chat allowlist disables SQL. Add individual grants in the [profile](.env.example). For example, `TELEGRAM_EXPOSED_TOOLS=read-only+draft` lets an agent prepare a reply for you to review in Telegram. Saving and clearing drafts changes Telegram state.
+New profiles enable the nine read tools and `draft`. Set `TELEGRAM_EXPOSED_TOOLS=read-only` in the [profile](.env.example) to disable draft changes. A chat allowlist disables SQL. Restart the server and reconnect clients after changing permissions.
 
 ## Run it your way
 

@@ -6,6 +6,8 @@ tdotme serves MCP over stdio and stateless Streamable HTTP. Both transports use 
 
 ## Discovery
 
+The `read-only+draft` default enables nine read tools and `draft`. The latter can modify Telegram drafts. Sending and forwarding require separate permissions. See [tool grants](SECURITY.md#tool-grants).
+
 Use `tools/list` for the enabled subset of 15 tools and their input schemas. Call the exact names returned, including `TG_TOOL_PREFIX`. Discovery and list responses carry private five-minute cache hints. Restart the server and reconnect clients after profile changes.
 
 The examples below are MCP `tools/call` parameters with no prefix. Send `arguments` as an object. Unknown fields and type mismatches fail validation. Use JSON booleans, string enums such as `"my_chats"` and arrays for `ids` and `include`, even with one element.

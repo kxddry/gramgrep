@@ -66,6 +66,8 @@ fn topic_id(value: &str) -> Result<i32> {
 }
 
 impl Config {
+    pub const DEFAULT_TOOLS: &'static str = "read-only+draft";
+
     pub fn default_path() -> Result<PathBuf> {
         Ok(directories::BaseDirs::new()
             .context("home directory unavailable, pass --env-file PATH")?
@@ -221,7 +223,7 @@ impl Config {
         let mut tools = BTreeSet::from(["health".to_owned()]);
         let spec = values
             .get("TELEGRAM_EXPOSED_TOOLS")
-            .map_or("read-only", String::as_str)
+            .map_or(Self::DEFAULT_TOOLS, String::as_str)
             .trim();
         let mut allow_download = false;
         let mut allow_upload = false;

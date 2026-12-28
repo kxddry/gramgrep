@@ -1,6 +1,8 @@
-# tdotme 0.1.0
+# tdotme 0.1.1
 
-The first Rust edition of tdotme brings Telegram to AI agents through the Model Context Protocol. The server, account login, local index, HTTP proxy and diagnostics ship in one executable.
+New profiles use `read-only+draft`. An agent can read messages and save a reply in Telegram for you to review. It can also replace or clear an existing draft. Sending, forwarding and other account actions stay disabled.
+
+The installer preserves existing profiles. An explicit `TELEGRAM_EXPOSED_TOOLS=read-only` still disables draft changes. If you omitted the setting or left it blank, the new default applies. Set it explicitly before upgrading if you need strictly read-only tools.
 
 ## Install
 
@@ -16,7 +18,11 @@ curl -fsSL https://github.com/kxddry/tdotme/releases/latest/download/install.sh 
 & ([scriptblock]::Create((Invoke-RestMethod https://raw.githubusercontent.com/kxddry/tdotme/main/install.ps1)))
 ```
 
-The installer checks the binary against `SHA256SUMS` and opens setup on a first interactive install. Have your Telegram [API ID and hash](https://my.telegram.org/apps) ready. Read-only access includes all cloud chats by default. To choose a smaller scope before login, [skip setup and configure the profile](https://github.com/kxddry/tdotme/blob/main/docs/setup.md#choose-what-the-client-can-read).
+The installer checks the binary against `SHA256SUMS` and opens setup on the first interactive install. Have your Telegram [API ID and hash](https://my.telegram.org/apps) ready. Access includes all cloud chats by default. To choose a smaller scope before login, [skip setup and configure the profile](https://github.com/kxddry/tdotme/blob/main/docs/setup.md#choose-what-the-client-can-read).
+
+# tdotme 0.1.0
+
+The first Rust edition of tdotme brings Telegram to AI agents through the Model Context Protocol. The server, account login, local index, HTTP proxy and diagnostics ship in one executable.
 
 ## For people upgrading
 
@@ -31,7 +37,7 @@ This starts a new version line. The older Python releases used different session
 
 ## For operators
 
-- New profiles expose nine read tools. Enable drafts, sending, other changes, webhooks and persistent file transfers separately.
+- Version 0.1.0 introduced nine read tools and separate grants for drafts, sending, other changes, webhooks and persistent file transfers.
 - Restrict access to chats or forum topics. Restrictions remove SQL and the schema and inbox resources.
 - Connect one client over stdio or let multiple trusted clients share one authenticated HTTP process.
 - Check files with `tdotme doctor --offline`. Run `tdotme doctor` with the server stopped to check live connectivity. The server validates update positions before use and releases session locks on shutdown.
