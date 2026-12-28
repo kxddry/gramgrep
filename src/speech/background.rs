@@ -59,7 +59,11 @@ pub(super) fn allowed(app: &App, label: &str, r: Recording, tg: bool) -> bool {
             .config
             .get("TG_MIRROR_AUTO_STT_PROVIDER")
             .unwrap_or("external")
-            == if tg { "telegram" } else { "external" }
+            == if tg {
+                "telegram"
+            } else {
+                app.config.speech_provider()
+            }
         && app.config.allows(r.chat, r.topic)
         && app
             .config
@@ -97,6 +101,7 @@ async fn process(
     if let Some(data) = recognized.as_ref() {
         r.verify(app, a, true).await?;
         r.save_auto(app, &a.label, data, true)?;
+        saved(app, &a.label, r, data);
         return Ok(false);
     }
     let flight = tg.then(|| telegram::request(app, a, r, true));
@@ -129,16 +134,7 @@ async fn process(
         } else {
             row["media"]["mime"].as_str().unwrap_or("audio/ogg")
         };
-        let Some(data) = app
-            .audited(external::recognize(
-                app,
-                a,
-                r,
-                &bytes,
-                mime,
-                external::Mode::Background,
-            ))
-            .await?
+        let Some(data) = recognize(app, a, r, &bytes, mime, external::Mode::Background).await?
         else {
             return Ok(true);
         };
@@ -147,6 +143,7 @@ async fn process(
     let data = recognized.insert(data);
     r.verify(app, a, true).await?;
     r.save_auto(app, &a.label, data, true)?;
+    saved(app, &a.label, r, data);
     Ok(false)
 }
 
@@ -201,14 +198,7 @@ async fn listen(app: App, mut events: broadcast::Receiver<Value>) {
         .unwrap_or("external")
     {
         "telegram" => true,
-        "external"
-            if app
-                .config
-                .get("TELEGRAM_TRANSCRIBE_OPENAI_API_KEY")
-                .is_some() =>
-        {
-            false
-        }
+        "external" | "local" => false,
         _ => return,
     };
     let mut queues = HashMap::new();

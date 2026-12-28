@@ -497,3 +497,114 @@ fn group_rpc_errors_keep_the_flood_wait() {
     assert!(limits.charge("a", "media", None).is_err());
     assert_eq!(crate::failure(error)["error"]["retry_after_sec"], 31);
 }
+
+// Opt-in acceptance check for a disposable setup profile and a generated
+// Ogg/Opus fixture. No Telegram account, transfer root or cloud key is used.
+#[tokio::test]
+#[ignore = "requires TDOTME_TEST_PROFILE from setup --local-model and TDOTME_TEST_OGG"]
+async fn local_voice_roundtrip() -> Result<()> {
+    use crate::catalog::{Include, Messages};
+    let file = std::path::PathBuf::from(std::env::var_os("TDOTME_TEST_PROFILE").unwrap());
+    let mut cfg = crate::Config::profile(&file)?;
+    assert_eq!(cfg.speech_provider(), "local");
+    assert!(!cfg.allow_download);
+    let voice = std::fs::read(std::env::var_os("TDOTME_TEST_OGG").unwrap())?;
+    assert!(voice.starts_with(b"OggS"));
+    // Isolate the writable mirror even across repeated test runs.
+    let dir = tempfile::tempdir()?;
+    let models = dir.path().join("models");
+    std::fs::create_dir(&models)?;
+    for model in crate::models::selected(&cfg)?.load(&cfg)? {
+        std::fs::copy(&model, models.join(model.file_name().unwrap()))?;
+    }
+    cfg.data_dir = dir.path().to_owned();
+    let app = App::start(cfg, true).await?;
+    let account = Account::offline("default", 77);
+    let mut msg = crate::record::tests::fixture(tl::types::PeerUser { user_id: 10 }.into(), 42);
+    let mut media = recording_media(None, false);
+    let Some(tl::enums::Document::Document(doc)) = &mut media.document else {
+        unreachable!()
+    };
+    doc.size = voice.len() as i64;
+    doc.attributes.push(
+        tl::types::DocumentAttributeAudio {
+            voice: true,
+            duration: 78,
+            title: None,
+            performer: None,
+            waveform: None,
+        }
+        .into(),
+    );
+    msg.message.clear();
+    msg.media = Some(media.clone().into());
+    let row = crate::record::raw(&msg.into());
+    app.mirror
+        .upsert_messages(&account.label, std::slice::from_ref(&row))?;
+    let read = Messages {
+        include: Some(vec![Include::TranscriptSource]),
+        ..Default::default()
+    };
+    let mut first = row.clone();
+    speech::enrich(&app, &account, &mut first, &read).await;
+    assert_eq!(first["transcribe"]["provider"], "local");
+    assert_eq!(first["transcribe"]["uploads_audio"], false);
+    let args: Media = serde_json::from_value(first["transcribe"]["args"].clone())?;
+    let act = validate(&args)?;
+    assert_eq!(act, MediaAction::Transcribe);
+    let source = || {
+        Source::new(
+            10,
+            42,
+            Attachment::from_raw(media.clone().into()).unwrap(),
+            "",
+            json!({}),
+        )
+    };
+    let start = std::time::Instant::now();
+    let result = process_with(&app, &account, source()?, &args, act, async |media, cap| {
+        assert_eq!(media.size(), Some(voice.len()));
+        assert!(voice.len() <= cap);
+        Ok(voice)
+    })
+    .await?
+    .data;
+    let text = result["transcript"].as_str().unwrap();
+    eprintln!(
+        "{} in {:?}, {} chars",
+        result["model"],
+        start.elapsed(),
+        text.chars().count()
+    );
+    let lower = text.to_lowercase();
+    if result["model"] == "base.en" {
+        assert!(lower.contains("meeting"));
+    } else {
+        assert!(lower.contains("утро"));
+    }
+    if result["model"] == "gigaam-v4" {
+        assert!(lower.contains("meeting") && lower.contains("библиотек"));
+    }
+    assert_eq!(result["cached"], false);
+    let mut again = row;
+    speech::enrich(&app, &account, &mut again, &read).await;
+    assert_eq!(again["transcript_source"], "local");
+    assert_eq!(again["transcript"], text);
+    assert!(again.get("transcribe").is_none());
+    let hit = process(
+        &app,
+        &account,
+        source()?,
+        &Media {
+            timestamps: Some(true),
+            ..args
+        },
+        act,
+    )
+    .await?;
+    assert_eq!(hit.data["cached"], true);
+    assert_eq!(hit.data["transcript"], text);
+    assert!(!hit.data["segments"].as_array().unwrap().is_empty());
+    assert!(!dir.path().join("audit.jsonl").exists());
+    Ok(())
+}

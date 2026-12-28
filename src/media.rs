@@ -294,6 +294,20 @@ async fn process(
     a: &Media,
     act: MediaAction,
 ) -> Result<Output> {
+    process_with(app, account, s, a, act, async |media, cap| {
+        bytes(account, media, cap).await
+    })
+    .await
+}
+
+async fn process_with(
+    app: &App,
+    account: &Account,
+    s: Source,
+    a: &Media,
+    act: MediaAction,
+    load: impl AsyncFnOnce(&Attachment, usize) -> Result<Vec<u8>>,
+) -> Result<Output> {
     if act == MediaAction::Info {
         return Ok(Output::new(s.info));
     }
@@ -322,7 +336,7 @@ async fn process(
             mime.starts_with("image/"),
             "NOT_IMAGE: use inspect for video"
         );
-        let buf = bytes(account, &s.media, 20 * MIB).await?;
+        let buf = load(&s.media, 20 * MIB).await?;
         let (jpeg, w, h) = images::preview(app, buf).await?;
         out.data["media"] = s.info;
         out.data["width"] = json!(w);
@@ -343,21 +357,11 @@ async fn process(
         None
     };
     if speech && !grid && cached.is_none() {
-        ensure!(
-            app.config
-                .get("TELEGRAM_TRANSCRIBE_OPENAI_API_KEY")
-                .is_some(),
-            "TRANSCRIBE_UNCONFIGURED: missing speech key"
-        );
+        ensure!(app.config.speech_provider() != "off", speech::UNCONFIGURED);
     }
     let buf = if grid {
-        let need_audio = !temporary
-            && !a.focused()
-            && cached.is_none()
-            && app
-                .config
-                .get("TELEGRAM_TRANSCRIBE_OPENAI_API_KEY")
-                .is_some();
+        let need_audio =
+            !temporary && !a.focused() && cached.is_none() && app.config.speech_provider() != "off";
         let (preview, buf, hit) = match cache::video(app, account, &s, a, source, need_audio).await
         {
             Ok(value) => value,
@@ -395,7 +399,7 @@ async fn process(
         out.meta = preview.meta;
         buf
     } else if cached.is_none() {
-        bytes(account, &s.media, INPUT_LIMIT).await?
+        load(&s.media, INPUT_LIMIT).await?
     } else {
         vec![]
     };

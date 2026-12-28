@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 FROM rust:1-bookworm AS builder
 ARG TARGETPLATFORM
-ENV CARGO_TARGET_DIR=/target
+ENV CARGO_TARGET_DIR=/target TRANSCRIBE_CMAKE_ARGS="-DGGML_NATIVE=OFF -DTRANSCRIBE_X86_CONSERVATIVE=ON"
+RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 # Rebuild the local crate even when a checkout restores older source timestamps.
 RUN --mount=type=bind,target=/build \
@@ -16,7 +17,7 @@ ARG WITH_FFMPEG=false
 RUN set -eu; \
     case "$WITH_FFMPEG" in true) set -- ffmpeg ;; false) set -- ;; *) exit 2 ;; esac; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates "$@"; \
+    apt-get install -y --no-install-recommends ca-certificates libstdc++6 "$@"; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd --gid 10001 tdotme; \
     useradd --uid 10001 --gid tdotme --create-home --shell /usr/sbin/nologin tdotme; \

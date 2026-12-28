@@ -116,10 +116,10 @@ catalog! {
         "health" Health "Account readiness, capabilities, rate limits and version. check_updates contacts GitHub.",
         "sql" Sql "One read-only SQLite query over the local mirror. Inspect telegram://schema and check coverage before counting.",
         "chats" Chats "List dialogs or inspect one chat. archived defaults to false, null includes both. Use include for forum topics or members.",
-        "messages" Messages "History by chat, ids, around_id, query or comments_of. Use chats and after_map for up to 20 incremental reads.",
+        "messages" Messages "History by chat, ids, around_id, query or comments_of. Use chats and after_map for up to 20 incremental reads. For voice, read transcript or follow transcribe.tool and transcribe.args. transcript_source only labels existing text.",
         "search" Search "Live message search across my_chats or public discovery. Reuse meta.next_cursor with the same filters.",
         "people" People "Resolve query, inspect profiles, contacts, aliases or stories.",
-        "media" Media "Inspect an attachment, view a JPEG, build a sheet or transcribe. For video use at_sec or a start_sec/end_sec window. Full inspection may send audio to the configured provider.",
+        "media" Media "For voice without a transcript use action=transcribe with account, chat and msg_id. No download or Premium needed with local or external speech. Transcription and full inspection may upload audio. Also view JPEGs, build sheets or inspect video at_sec or start_sec/end_sec.",
         "wait" Wait "Wait for events. Use after_seq=-1 for new events or continue with boot_id and sequence.",
         "batch" Batch "Compose up to eight reads. Each step has id, tool, args and optional where, select or for_each. Reference $step.field or $item.id.",
     }
@@ -185,8 +185,13 @@ impl App {
         if self.enabled("sql") {
             lines.push("For joins use the local mirror. Join each FTS5 index by rowid to its source and filter deleted messages. See telegram://schema.".into());
         }
-        if self.enabled("media") && cfg.get("TELEGRAM_TRANSCRIBE_OPENAI_API_KEY").is_some() {
-            lines.push("External speech recognition is enabled.".into());
+        if self.enabled("media") && cfg.speech_provider() != "off" {
+            let policy = if cfg.speech_provider() == "external" {
+                "Uncached audio goes to the configured provider and may incur charges."
+            } else {
+                "Speech recognition runs locally."
+            };
+            lines.push(format!("For voice without transcript use {}media(action=transcribe, account, chat, msg_id). {policy} Reuse cached text and omit force.", cfg.prefix));
         }
         lines.join("\n")
     }

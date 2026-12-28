@@ -13,7 +13,8 @@ const MAX_SEGMENTS: usize = 2000;
 const MAX_SEGMENT_BYTES: usize = 256 * 1024;
 const DAY: f64 = 86400.;
 
-pub(super) type Uploads = HashMap<(String, i64, i32, i64), Weak<AsyncMutex<()>>>;
+pub(super) type Key = (String, i64, i32, i64);
+pub(super) type Uploads = HashMap<Key, Weak<AsyncMutex<()>>>;
 
 // Explicit reads and background jobs use the same document cache key. The
 // caller holds this guard from the final cache lookup through the cache write.
@@ -91,6 +92,16 @@ fn segments(raw: &Value, offset: f64, model: &str) -> Vec<Value> {
 }
 
 fn parse(v: &Value, model: &str, timed: bool, offset: f64) -> Result<Value> {
+    result(v, model, timed, offset, "external")
+}
+
+pub(super) fn result(
+    v: &Value,
+    model: &str,
+    timed: bool,
+    offset: f64,
+    origin: &str,
+) -> Result<Value> {
     let text = clean(v["text"].as_str().unwrap_or(""));
     ensure!(
         !text.is_empty(),
@@ -101,10 +112,10 @@ fn parse(v: &Value, model: &str, timed: bool, offset: f64) -> Result<Value> {
         !timed || !segments.is_empty(),
         "TIMESTAMPS_UNAVAILABLE: no valid speech segments"
     );
-    Ok(json!({"text":text,"origin":"external","model":model,"segments":segments}))
+    Ok(json!({"text":text,"origin":origin,"model":model,"segments":segments}))
 }
 
-async fn extract(bytes: &[u8]) -> Result<(Vec<u8>, f64)> {
+pub(super) async fn extract(bytes: &[u8]) -> Result<(Vec<u8>, f64)> {
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("video");
     let output = dir.path().join("audio.mp3");
@@ -195,8 +206,14 @@ async fn extract(bytes: &[u8]) -> Result<(Vec<u8>, f64)> {
     Ok((fs::read(output).await?, offset))
 }
 
+pub(super) fn video(bytes: &[u8], mime: &str) -> bool {
+    mime.starts_with("video/")
+        || bytes.get(4..8) == Some(b"ftyp")
+        || bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+}
+
 pub(super) enum Mode {
-    Explicit { timed: bool },
+    Explicit { timed: bool, force: bool },
     Background,
 }
 
@@ -208,7 +225,7 @@ pub(super) async fn recognize(
     mime: &str,
     mode: Mode,
 ) -> Result<Option<Value>> {
-    let timed = matches!(mode, Mode::Explicit { timed: true });
+    let timed = matches!(mode, Mode::Explicit { timed: true, .. });
     let cfg = &app.config;
     let key = cfg
         .get("TELEGRAM_TRANSCRIBE_OPENAI_API_KEY")
@@ -223,12 +240,7 @@ pub(super) async fn recognize(
     } else {
         ordinary
     };
-    ensure!(bytes.len() <= MAX_BYTES, "MEDIA_TOO_LARGE");
-    ensure!(!bytes.is_empty(), "NO_AUDIO");
-    let (audio, mime, offset) = if mime.starts_with("video/")
-        || bytes.get(4..8) == Some(b"ftyp")
-        || bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
-    {
+    let (audio, mime, offset) = if video(bytes, mime) {
         let _permit = app.decoder.acquire().await?;
         let (audio, offset) = extract(bytes).await?;
         (audio, "audio/mpeg", offset)
@@ -236,6 +248,7 @@ pub(super) async fn recognize(
         ensure!(mime.starts_with("audio/"), "NO_AUDIO: unknown audio format");
         (bytes.to_vec(), mime, 0.)
     };
+    let mime = mime.split(';').next().unwrap_or(mime).trim();
     let ext = match mime {
         "audio/mpeg" => "mp3",
         "audio/ogg" => "ogg",
@@ -269,6 +282,7 @@ pub(super) async fn recognize(
         .bearer_auth(key)
         .multipart(form)
         .timeout(Duration::from_secs(120));
+    let force = matches!(mode, Mode::Explicit { force: true, .. });
     let action = match mode {
         Mode::Explicit { .. } => "transcribe",
         Mode::Background => {
@@ -283,7 +297,20 @@ pub(super) async fn recognize(
             "auto_transcribe"
         }
     };
-    app.audit("media", &a.label, r.chat, action)?;
+    // A dropped request may already have reached the billing endpoint.
+    // Hold off ordinary retries until the result is durable or the window ends.
+    let key = (a.label.clone(), r.chat, r.id, r.source);
+    {
+        let now = Instant::now();
+        let mut recent = app.events.speech().recent.lock().unwrap();
+        recent.retain(|_, until| *until > now);
+        ensure!(
+            force || !recent.contains_key(&key),
+            "TRANSCRIBE_RETRY_LATER: previous upload may have been billed, retry after two minutes"
+        );
+        app.audit("media", &a.label, r.chat, action)?;
+        recent.insert(key, now + Duration::from_secs(120));
+    }
     let http_error =
         |_: reqwest::Error| anyhow::anyhow!("TRANSCRIBE_HTTP_ERROR: speech endpoint unavailable");
     let mut resp = req.send().await.map_err(http_error)?;

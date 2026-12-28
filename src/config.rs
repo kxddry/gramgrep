@@ -288,6 +288,17 @@ impl Config {
             ),
             "invalid TELEGRAM_TRANSCRIBE_PRIORITY"
         );
+        match cfg.speech_provider() {
+            "local" => {
+                crate::models::selected(&cfg)?;
+            }
+            "external" => ensure!(
+                cfg.get("TELEGRAM_TRANSCRIBE_OPENAI_API_KEY").is_some(),
+                "external speech requires a provider key"
+            ),
+            "off" => {}
+            _ => bail!("invalid TELEGRAM_TRANSCRIBE_PROVIDER"),
+        }
         if let Some(raw) = cfg.get("TELEGRAM_TRANSCRIBE_OPENAI_URL") {
             let url = url::Url::parse(raw).context("invalid speech provider URL")?;
             let local = match url.host() {
@@ -313,9 +324,9 @@ impl Config {
             );
             ensure!(
                 provider == "telegram"
-                    || (provider == "external"
-                        && cfg.get("TELEGRAM_TRANSCRIBE_OPENAI_API_KEY").is_some()),
-                "configure a speech provider and its credentials"
+                    || (matches!(provider, "local" | "external")
+                        && provider == cfg.speech_provider()),
+                "select the same local or external provider for media and background speech, or use telegram for background speech"
             );
             for rule in rules.split(',').map(str::trim) {
                 let mut fields = rule.split(':');
@@ -338,6 +349,18 @@ impl Config {
             }
         }
         Ok(cfg)
+    }
+
+    // Profiles predating the provider switch opted into uploads via the key.
+    // An explicit choice always wins, even with an inherited environment key.
+    pub fn speech_provider(&self) -> &str {
+        self.get("TELEGRAM_TRANSCRIBE_PROVIDER").unwrap_or_else(|| {
+            if self.get("TELEGRAM_TRANSCRIBE_OPENAI_API_KEY").is_some() {
+                "external"
+            } else {
+                "off"
+            }
+        })
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {

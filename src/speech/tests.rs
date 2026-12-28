@@ -389,3 +389,146 @@ fn telegram_document_identity_and_direction() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn voice_hint_and_explicit_cloud_request_share_the_cache() -> Result<()> {
+    use axum::{Router, body::Bytes, http::HeaderMap, routing::post};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}/v1", listener.local_addr()?);
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let router = Router::new().route(
+        "/v1/audio/transcriptions",
+        post(move |headers: HeaderMap, body: Bytes| async move {
+            assert_eq!(headers["authorization"], "Bearer fixture-only");
+            let body = String::from_utf8_lossy(&body);
+            for expected in ["whisper-1", "speech.ogg", "audio/ogg", "OggS"] {
+                assert!(body.contains(expected));
+            }
+            let text = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                "test speech"
+            } else {
+                ""
+            };
+            axum::Json(json!({"text":text}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (_dir, app, account) = offline(&[
+        ("TELEGRAM_TRANSCRIBE_OPENAI_API_KEY", "fixture-only"),
+        ("TELEGRAM_TRANSCRIBE_OPENAI_URL", &endpoint),
+        ("TG_TOOL_PREFIX", "test_"),
+        ("TELEGRAM_ALLOWED_CHAT_IDS", "37:7"),
+    ])
+    .await?;
+    assert!(!app.config.allow_download);
+    let row = json!({"chat_id":37,"id":4,"topic_id":7,"text":"","out":false,"media":{"type":"voice","source_id":6,"duration":78}});
+    app.mirror
+        .upsert_messages("default", std::slice::from_ref(&row))?;
+    let messages = Messages {
+        include: Some(vec![Include::TranscriptSource]),
+        ..Default::default()
+    };
+    let mut before = row.clone();
+    read_scope(enrich(&app, &account, &mut before, &messages)).await;
+    assert_eq!(
+        before["transcribe"],
+        json!({
+            "tool":"test_media","provider":"external","uploads_audio":true,
+            "args":{"action":"transcribe","chat":37,"msg_id":4,"account":"default","topic_id":7}
+        })
+    );
+    assert!(before.get("transcript_source").is_none());
+    let health = app.call("health", json!({})).await?.data;
+    assert_eq!(health["speech"]["provider"], "external");
+    assert!(!health.to_string().contains("fixture-only"));
+    assert!(app.instructions().contains("test_media(action=transcribe"));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    let args: Media = serde_json::from_value(before["transcribe"]["args"].clone())?;
+    let r = Recording::document(37, 4, 6);
+    let request = || transcribe(&app, &account, r, b"OggS", "audio/ogg; codecs=opus", &args);
+    let (a, b) = tokio::try_join!(request(), request())?;
+    assert_ne!(a["cached"], b["cached"]);
+    let mut after = row.clone();
+    enrich(&app, &account, &mut after, &messages).await;
+    assert_eq!(after["transcript"], "test speech");
+    assert_eq!(after["transcript_source"], "external");
+    assert!(after.get("transcribe").is_none());
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    // Empty provider output must not overwrite a successful transcript or
+    // cause a second bill when the same uncached document is requested again.
+    let mut force = args.clone();
+    force.force = Some(true);
+    assert!(
+        transcribe(&app, &account, r, b"OggS", "audio/ogg", &force)
+            .await
+            .is_err()
+    );
+    assert_eq!(request().await?["transcript"], "test speech");
+    let other = Recording::document(37, 5, 7);
+    for code in ["EMPTY_TRANSCRIPT", "TRANSCRIBE_RETRY_LATER"] {
+        let err = transcribe(&app, &account, other, b"OggS", "audio/ogg", &args)
+            .await
+            .unwrap_err();
+        assert_eq!(crate::failure(&err)["error"]["code"], code);
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_and_disabled_modes_never_fall_back_to_an_inherited_key() -> Result<()> {
+    for provider in ["off", "local"] {
+        let (_dir, app, account) = offline(&[
+            ("TELEGRAM_TRANSCRIBE_OPENAI_API_KEY", "fixture-only"),
+            ("TELEGRAM_TRANSCRIBE_OPENAI_URL", "http://127.0.0.1:1"),
+            ("TELEGRAM_TRANSCRIBE_PROVIDER", provider),
+            ("TELEGRAM_TRANSCRIBE_LOCAL_MODEL", "base"),
+        ])
+        .await?;
+        let r = Recording::document(37, 4, 6);
+        let err = transcribe(
+            &app,
+            &account,
+            r,
+            b"invalid",
+            "audio/ogg",
+            &Media::default(),
+        )
+        .await
+        .unwrap_err();
+        let code = crate::failure(&err)["error"]["code"].clone();
+        assert!(
+            matches!(
+                code.as_str(),
+                Some("NO_AUDIO" | "FFMPEG_UNAVAILABLE" | "TRANSCRIBE_UNCONFIGURED")
+            ),
+            "{err}"
+        );
+        assert!(!app.config.data_dir.join("audit.jsonl").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn background_recognition_requires_a_matching_active_provider() {
+    let base = "TELEGRAM_TRANSCRIBE_PROVIDER=local\nTELEGRAM_TRANSCRIBE_LOCAL_MODEL=base\nTELEGRAM_TRANSCRIBE_OPENAI_API_KEY=fixture\nTG_MIRROR_AUTO_STT=default:37\n";
+    for (provider, ok) in [
+        ("local", true),
+        ("telegram", true),
+        ("external", false),
+        ("off", false),
+    ] {
+        let profile = format!("{base}TG_MIRROR_AUTO_STT_PROVIDER={provider}");
+        let cfg = crate::Config::from_profile_str(&profile, std::path::Path::new("test.env"));
+        assert_eq!(cfg.is_ok(), ok);
+    }
+    assert!(crate::Config::from_profile_str(base, std::path::Path::new("test.env")).is_err());
+}

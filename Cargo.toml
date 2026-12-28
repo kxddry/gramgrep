@@ -17,6 +17,7 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
+flate2 = { version = "1", optional = true }
 futures = "0.3"
 grammers-client = { version = "0.12", features = ["html", "markdown", "parse_invite_link"] }
 grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
@@ -44,10 +45,12 @@ serde_path_to_error = "0.1"
 sha2 = "0.10"
 subtle = "2"
 tempfile = "3"
+tinyasr = { version = "=0.1.0", optional = true }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+transcribe-cpp = "0.6"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 zip = { version = "6", default-features = false, features = ["deflate"] }
@@ -71,3 +74,6 @@ incremental = false
 lto = "thin"
 strip = true
 opt-level = "s"
+
+[features]
+tinyasr = ["dep:tinyasr", "dep:flate2"]

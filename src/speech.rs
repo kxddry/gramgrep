@@ -21,6 +21,9 @@ use tokio::{
 
 mod background;
 mod external;
+mod local;
+pub(crate) const UNCONFIGURED: &str =
+    "TRANSCRIBE_UNCONFIGURED: configure Voice transcription in 'tdotme setup'";
 mod telegram;
 pub use background::{health, worker};
 pub use telegram::update;
@@ -30,6 +33,8 @@ pub(crate) struct State {
     stats: Mutex<background::Stats>,
     flights: Mutex<telegram::Flights>,
     uploads: Mutex<external::Uploads>,
+    recent: Mutex<HashMap<external::Key, Instant>>,
+    engine: std::sync::Arc<tokio::sync::Mutex<Option<local::Engine>>>,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -217,6 +222,37 @@ fn media_fields(mut data: Value, cached: bool, timed: bool) -> Value {
     out
 }
 
+async fn recognize(
+    app: &App,
+    account: &Account,
+    r: Recording,
+    bytes: &[u8],
+    mime: &str,
+    mode: external::Mode,
+) -> Result<Option<Value>> {
+    let provider = app.config.speech_provider();
+    ensure!(provider != "off", UNCONFIGURED);
+    ensure!(bytes.len() <= external::MAX_BYTES, "MEDIA_TOO_LARGE");
+    ensure!(!bytes.is_empty(), "NO_AUDIO");
+    if provider == "local" {
+        let timed = matches!(mode, external::Mode::Explicit { timed: true, .. });
+        return local::recognize(app, bytes, mime, timed).await.map(Some);
+    }
+    app.audited(external::recognize(app, account, r, bytes, mime, mode))
+        .await
+}
+
+fn saved(app: &App, label: &str, r: Recording, data: &Value) {
+    if data["origin"] == "external" {
+        app.events.speech().recent.lock().unwrap().remove(&(
+            label.to_owned(),
+            r.chat,
+            r.id,
+            r.source,
+        ));
+    }
+}
+
 pub(crate) async fn transcribe(
     app: &App,
     account: &Account,
@@ -232,13 +268,16 @@ pub(crate) async fn transcribe(
         return Ok(hit);
     }
     let timed = args.timestamps.unwrap_or_default();
-    let mode = external::Mode::Explicit { timed };
-    let data = app
-        .audited(external::recognize(app, account, r, bytes, mime, mode))
+    let mode = external::Mode::Explicit {
+        timed,
+        force: args.force.unwrap_or(false),
+    };
+    let data = recognize(app, account, r, bytes, mime, mode)
         .await?
         .context("TRANSCRIBE_FAILED")?;
     app.mirror
         .save_transcript(&account.label, r.chat, r.id, r.source, &data)?;
+    saved(app, &account.label, r, &data);
     Ok(media_fields(data, false, timed))
 }
 
@@ -316,6 +355,23 @@ fn read_error(error: &Value) -> Option<&str> {
     }
 }
 
+fn suggest(app: &App, account: &Account, row: &mut Value, r: Recording) {
+    let provider = app.config.speech_provider();
+    if provider == "off" {
+        row["transcript_skipped"] = json!("unconfigured");
+        return;
+    }
+    let mut args =
+        json!({"action":"transcribe","account":account.label,"chat":r.chat,"msg_id":r.id});
+    if let Some(topic) = r.topic {
+        args["topic_id"] = json!(topic);
+    }
+    row["transcribe"] = json!({
+        "tool":format!("{}media",app.config.prefix), "args":args,
+        "provider":provider, "uploads_audio":provider=="external"
+    });
+}
+
 pub(crate) async fn enrich(app: &App, account: &Account, row: &mut Value, args: &Messages) {
     if !app.config.flag("TELEGRAM_INCLUDE_TRANSCRIPTS", true)
         || !matches!(
@@ -333,41 +389,54 @@ pub(crate) async fn enrich(app: &App, account: &Account, row: &mut Value, args: 
     }
     let sync = args.sync_to_db.unwrap_or(true);
     let current = || r.current(app, &account.label, sync, false);
-    let mut data = if let Ok(Some(v)) = r.for_read(app, account, false) {
-        v
-    } else {
-        if r.note != Some(Note::Voice)
-            || !app.enabled("messages")
-            || !app.enabled("media")
-            || !app.config.flag("TELEGRAM_TRANSCRIBE_ON_READ", false)
-        {
+    let mut data = match r.for_read(app, account, false) {
+        Ok(Some(data)) => data,
+        Err(_) => {
+            row["transcript_error"] = json!("TRANSCRIPT_CACHE_FAILED");
             return;
         }
-        if current().is_err() {
-            row["transcript_error"] = json!("STALE_RECORDING");
-            return;
-        }
-        let tool_timeout =
-            Duration::from_secs(app.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as u64);
-        let Some(left) = READ
-            .try_with(|b| b.lock().unwrap().remaining(tool_timeout))
-            .ok()
-            .flatten()
-        else {
-            row["transcript_skipped"] = json!("limit");
-            return;
-        };
-        match timeout(left, recognize_on_read(app, account, r, sync)).await {
-            Ok(Ok(data)) => data,
-            Ok(Err(error)) => {
-                if let Some(code) = read_error(&error) {
-                    row["transcript_error"] = json!(code);
-                }
+        Ok(None) => {
+            if r.note.is_none() || !app.enabled("messages") || !app.enabled("media") {
                 return;
             }
-            Err(_) => {
-                row["transcript_skipped"] = json!("timeout");
+            if current().is_err() {
+                row["transcript_error"] = json!("STALE_RECORDING");
                 return;
+            }
+            if r.note != Some(Note::Voice) || !app.config.flag("TELEGRAM_TRANSCRIBE_ON_READ", false)
+            {
+                suggest(app, account, row, r);
+                return;
+            }
+            let tool_timeout =
+                Duration::from_secs(app.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as u64);
+            let Some(left) = READ
+                .try_with(|b| b.lock().unwrap().remaining(tool_timeout))
+                .ok()
+                .flatten()
+            else {
+                suggest(app, account, row, r);
+                row["transcript_skipped"] = json!("limit");
+                return;
+            };
+            match timeout(left, recognize_on_read(app, account, r, sync)).await {
+                Ok(Ok(data)) => data,
+                Ok(Err(error)) => {
+                    if error["code"] != "STALE_RECORDING" && current().is_ok() {
+                        suggest(app, account, row, r);
+                    }
+                    if let Some(code) = read_error(&error) {
+                        row["transcript_error"] = json!(code);
+                    }
+                    return;
+                }
+                Err(_) => {
+                    if current().is_ok() {
+                        suggest(app, account, row, r);
+                    }
+                    row["transcript_skipped"] = json!("timeout");
+                    return;
+                }
             }
         }
     };

@@ -817,7 +817,7 @@ impl Mirror {
         ensure!(!text.is_empty(), "EMPTY_TRANSCRIPT: empty speech");
         let origin = v["origin"].as_str().unwrap_or("external");
         ensure!(
-            matches!(origin, "external" | "telegram"),
+            matches!(origin, "external" | "local" | "telegram"),
             "INVALID_ARGUMENT: unknown transcript origin"
         );
         let segments = v["segments"]
@@ -853,7 +853,7 @@ impl Mirror {
         if origin == "telegram"
             && tx.execute(
                 "UPDATE transcripts SET telegram_text=? WHERE account=? AND chat_id=? AND msg_id=?
-             AND source_id=? AND origin='external'",
+             AND source_id=? AND origin IN ('external','local')",
                 params![text, label, chat_id, msg_id, source],
             )? > 0
         {
@@ -863,7 +863,7 @@ impl Mirror {
         tx.execute("INSERT INTO transcripts(account,chat_id,msg_id,source_id,model,origin,text,segments_json,created_at,telegram_text)
         VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(account,chat_id,msg_id) DO UPDATE SET
         telegram_text=coalesce(excluded.telegram_text,
-            CASE WHEN excluded.origin='external' AND excluded.source_id=transcripts.source_id
+            CASE WHEN excluded.origin IN ('external','local') AND excluded.source_id=transcripts.source_id
             THEN CASE WHEN transcripts.origin='telegram' THEN transcripts.text ELSE transcripts.telegram_text END END),
         source_id=excluded.source_id,model=excluded.model,origin=excluded.origin,text=excluded.text,segments_json=excluded.segments_json,created_at=excluded.created_at",
         params![label,chat_id,msg_id,source,v["model"].as_str(),origin,text,segments,chrono::Utc::now().to_rfc3339(),v["telegram_text"].as_str().map(clean)])?;

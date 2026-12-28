@@ -14,6 +14,7 @@ pub mod events;
 mod history;
 mod media;
 pub mod mirror;
+pub mod models;
 mod preview;
 mod rate;
 mod record;
@@ -145,6 +146,13 @@ impl App {
             "name":"tdotme","version":env!("CARGO_PKG_VERSION"),"accounts":accounts,
             "default_account":cfg.default_account,"tools":cfg.tools,"prefix":cfg.prefix,
             "restricted":cfg.restricted(),"allow_download":cfg.allow_download,"allow_upload":cfg.allow_upload,
+            "speech":{
+                "provider":if self.enabled("media") {cfg.speech_provider()} else {"off"},
+                "local_model":if cfg.speech_provider()=="local" {cfg.get("TELEGRAM_TRANSCRIBE_LOCAL_MODEL")} else {None},
+                "include_transcripts":cfg.flag("TELEGRAM_INCLUDE_TRANSCRIPTS",true),
+                "telegram_on_read":self.enabled("messages") && self.enabled("media") && cfg.flag("TELEGRAM_INCLUDE_TRANSCRIPTS",true) && cfg.flag("TELEGRAM_TRANSCRIBE_ON_READ",false),
+                "background":cfg.get("TG_MIRROR_AUTO_STT").map(|_|cfg.get("TG_MIRROR_AUTO_STT_PROVIDER").unwrap_or("external"))
+            },
             "boot_id":self.events.boot_id(),"last_seq":self.events.last_seq(),
             "syncer":{"auto_stt":speech::health(&self.events)},
             "video_cache":self.video.stats(),
