@@ -49,7 +49,7 @@ An agent can pass message text, contact details, filenames, transcripts and inli
 
 - `chats` with `include=["drafts"]` can expose draft text without the `draft` grant. Live reads and background updates can populate the local mirror.
 - `sql` can read **every retained account** in the mirror, including offline or previously configured accounts. Queries run on a separate read-only SQLite connection with query-only mode, a statement authorizer and limits on execution and result size.
-- `media` can fetch and decode files for previews. With an external speech key configured, even the default preset can upload audio and incur fees.
+- `media` can fetch and decode files for previews. With external speech active, even the default preset can upload audio and incur fees.
 - `batch` checks the enabled tools and permitted actions for each step. An eligible `media` step can transcribe. Projection reduces the response after execution, so it cannot prevent an upload.
 
 ### Additional capabilities
@@ -93,7 +93,7 @@ Retention does not expire sessions, drafts, contacts, watch rules, audit records
 
 Set `TELEGRAM_ALLOWED_ROOTS` to a comma-separated list of existing, dedicated directories. Use absolute paths outside application state. Keep secrets, executable search paths and folders writable by untrusted users outside those roots.
 
-Uploads need `send` and can read eligible files from any approved root. Persistent downloads need an explicit `media` grant or `all`. They use the first root, followed by `TELEGRAM_DOWNLOAD_SUBDIR` and the request's `subdir` when supplied. File transfer roots do not restrict inline previews or speech requests.
+Uploads need `send` and can read eligible files from any approved root. Persistent downloads need an explicit `media` grant or `all`. They use the first root, followed by `TELEGRAM_DOWNLOAD_SUBDIR` and the request's `subdir` when supplied. The exact profile value `.` selects the root itself. Transfer roots do not restrict inline previews or speech requests.
 
 ## Network access
 
@@ -109,11 +109,15 @@ The stdio proxy sends the profile's token to its configured loopback HTTP endpoi
 
 Live operation connects to Telegram for account access, updates and sync. Telegram Premium recognition uses Telegram. `TELEGRAM_TRANSCRIBE_ON_READ=true` can request recognition while reading eligible voice notes.
 
-Setting `TELEGRAM_TRANSCRIBE_OPENAI_API_KEY` enables audio uploads for explicit transcription and full audio or video inspection. The provider receives audio and the configured key. The default base URL is `https://api.openai.com/v1`. Verify `TELEGRAM_TRANSCRIBE_OPENAI_URL` before adding a key. Custom endpoints require HTTPS except for local HTTP.
+History reads never submit audio to the external provider. A missing transcript can include a suggested `media` call. Treat its `uploads_audio` flag as a disclosure and follow the user's upload policy.
+
+Local mode processes speech on the server. Setup downloads pinned files over HTTPS from Hugging Face or, for optional TinyASR, GitHub. The downloader checks the exact byte count and SHA-256 before atomic replacement. The server verifies files on first load and never fetches models on demand. Keep `TG_DATA_DIR/models` private and writable only by the operator. Telegram Ogg voice notes pass through FFmpeg pipes. Video extraction uses a temporary directory. Resulting text and timings can persist in SQLite and reach the MCP client.
+
+Selecting `external` enables audio uploads for explicit transcription and full audio or video inspection. A key alone still enables this behavior if `TELEGRAM_TRANSCRIBE_PROVIDER` is unset. The provider receives audio and the configured key. The default base URL is `https://api.openai.com/v1`. Verify `TELEGRAM_TRANSCRIBE_OPENAI_URL` before adding a key. Custom endpoints require HTTPS except for local HTTP.
 
 - For visual-only video inspection, specify `at_sec`, `start_sec`, `end_sec` or `frames`. These controls skip audio uploads. `timestamps=true` alone can still send audio.
-- Background recognition requires `TG_MIRROR_AUTO_STT`, sync and `media`. The default external provider requires an exact account and chat selector, optionally scoped to a topic. Only the Telegram provider accepts an account-wide wildcard.
-- To prevent external speech requests, clear the external key and any automatic recognition rules that depend on it. Check environment overrides as well as the profile.
+- Background recognition requires `TG_MIRROR_AUTO_STT`, sync and `media`. Local and external providers require an exact account and chat selector, optionally scoped to a topic. Only the Telegram provider accepts an account-wide wildcard.
+- To prevent external speech requests, choose `local` or `off` and clear any automatic rules that use `external`. An unused key may remain in the private profile. Check environment overrides as well as the profile.
 
 ### Webhooks
 

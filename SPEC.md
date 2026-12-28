@@ -242,10 +242,14 @@ Video inspection uses `ffmpeg` and `ffprobe`. Check the frame manifest and any f
 | Trigger | Provider and conditions |
 | --- | --- |
 | History read | `TELEGRAM_INCLUDE_TRANSCRIPTS` defaults to true. With `messages` and `media` enabled, `TELEGRAM_TRANSCRIBE_ON_READ=true` can request Telegram Premium recognition for eligible voice notes. |
-| Explicit transcription or full inspection | `TELEGRAM_TRANSCRIBE_OPENAI_API_KEY` enables an external provider. `timestamps=true` requires a single message or story without visual controls and uses `TELEGRAM_TRANSCRIBE_TIMED_MODEL` or a compatible ordinary model. |
-| New incoming voice or round video note | `TG_MIRROR_AUTO_STT` requires sync and `media`. Use selectors such as `work:123` or `work:-1001234567890:42`. `TG_MIRROR_AUTO_STT_PROVIDER` defaults to `external`. Only `telegram` accepts `work:*`. |
+| Explicit transcription or full inspection | `TELEGRAM_TRANSCRIBE_PROVIDER` selects `local`, `external` or `off`. If omitted, a nonempty `TELEGRAM_TRANSCRIBE_OPENAI_API_KEY` selects external, otherwise off. `timestamps=true` requires a single message or story without visual controls. Local engines retain segments. External timing uses `TELEGRAM_TRANSCRIBE_TIMED_MODEL` or a compatible ordinary model. |
+| New incoming voice or round video note | `TG_MIRROR_AUTO_STT` requires sync and `media`. Use selectors such as `work:123` or `work:-1001234567890:42`. `TG_MIRROR_AUTO_STT_PROVIDER` defaults to `external`. Local and external rules must match the selected media provider. Only `telegram` accepts `work:*`. |
 
-The transcript cache checks account, chat, message or story and document identity. `TELEGRAM_TRANSCRIBE_PRIORITY` selects the preferred text when both providers have a transcript. With `inspect` or `transcribe`, `force=true` bypasses cached results and can trigger another upload. Review [network access](SECURITY.md#network-access) before enabling recognition.
+Read `health.data.speech` for the effective media provider, local model, history, Telegram on-read and background settings. These are configuration indicators. `syncer.auto_stt` counts background outcomes. No key, endpoint or selectors are exposed.
+
+On an eligible uncached voice or video note, `messages` can return a server-generated `transcribe` object with the prefixed tool name in `tool`, ready-to-use `args` (action, account, chat, msg_id and optional topic_id), `provider` and `uploads_audio`. Respect the client's upload policy. The action returns `data.transcript`. It needs `media` and ordinary chat access. Neither transfer roots nor persistent download permission are required. On a hit, history includes `transcript`. Add `include:["transcript_source"]` to label it `local`, `external` or `telegram`. This field never requests a new recognition. Setting `TELEGRAM_INCLUDE_TRANSCRIPTS=false` skips this enrichment.
+
+The transcript cache checks account, chat, message or story and document identity. `TELEGRAM_TRANSCRIBE_PRIORITY=telegram` prefers cached Telegram text. The default `external` prefers the primary local or external result. Timed reads need segments. A request for missing timestamps may cost another upload. A pending or failed cloud upload blocks ordinary duplicate submissions in this process for up to two minutes from dispatch (`TRANSCRIBE_RETRY_LATER`). A successful cache write clears that guard. `force=true` bypasses both safeguards and can incur another fee. See [voice setup](docs/voice.md) and [network access](SECURITY.md#network-access).
 
 ## Authorized changes
 

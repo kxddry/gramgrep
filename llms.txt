@@ -6,6 +6,8 @@ Start with health and tools/list. A fresh profile enables nine read tools plus d
 
 Use account, chat_id and id together to identify a live message. In SQL the message ID column is msg_id. Check mirror coverage and filter is_deleted=0. Batch up to eight reads and return only relevant fields. Inspect errors and truncation before drawing conclusions. Verify uncertain writes before retrying.
 
+For a voice note, read transcript or use the server-provided transcribe.tool and transcribe.args when authorized. Check uploads_audio. Local and external transcription work without Premium or file export. Avoid force and reuse cached text.
+
 ## Documentation
 
 - [Overview](https://github.com/kxddry/tdotme#readme): Quickstart, examples and measured performance.

@@ -10,7 +10,7 @@ Search personal Telegram accounts, read the replies around a decision and inspec
 
 | 0.80 ms | 28.3 MiB | 8 steps |
 | :--- | :--- | :--- |
-| Median local search for 20 ID pairs across 100,000 messages | Stripped macOS arm64 executable | Maximum per `batch` call, with references between steps |
+| Median local search for 20 ID pairs across 100,000 messages | Stripped macOS arm64 executable (0.1.0) | Maximum per `batch` call, with references between steps |
 
 [Benchmark details](benchmarks/README.md) · Warm SQLite FTS5 reads over MCP stdio on Apple silicon. A separate idle server with an empty offline mirror used 15 MiB of resident memory. Live Telegram requests depend on the network.
 
@@ -102,6 +102,7 @@ Check `data.results.context`, `data.errors` and `meta.truncated`. One MCP call c
 - **Limit tool discovery.** The full 15-tool catalog fits in 14.5 KiB of compact JSON. Set `TELEGRAM_EXPOSED_TOOLS=search,messages,batch` to advertise just those tools and `health`.
 - **Choose live or local data.** Use `search` for live Telegram results. Use `sql` for joins, counts and full-text search across cached messages and voice transcripts. Check coverage before counting. The mirror retains 90 days by default and can be incomplete.
 - **Read only what changed.** Resume `wait` with a cursor or fetch new messages from up to 20 chats using per-chat offsets. Track each message by account, chat and message ID.
+- **Transcribe voice notes.** Choose [local models or a cloud provider](docs/voice.md) in `tdotme setup`. Use `media` with `action="transcribe"` without Telegram Premium or a download directory.
 - **Inspect attachments selectively.** Read metadata, preview documents, view a contact sheet or request one frame from a video. Video decoding and audio extraction use optional FFmpeg tools.
 
 ## Choose the tools your agent gets

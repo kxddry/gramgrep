@@ -49,7 +49,7 @@ Launch `tdotme serve --offline --transport stdio --env-file /absolute/path/to/re
 
 ## Docker
 
-Build from a checkout. Add `--build-arg WITH_FFMPEG=true` to include video processing and audio extraction.
+Build from a checkout. Add `--build-arg WITH_FFMPEG=true` to include video processing, audio extraction and [local voice recognition](voice.md). Run `setup --local-model gigaam-v4 --languages ru,en --env-file /data/tdotme.env` with that image and the same private volume to install a model.
 
 ```sh
 docker build -t tdotme .

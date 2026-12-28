@@ -14,11 +14,14 @@ The server supplies tool schemas and brief operating instructions during discove
 | --- | --- | --- |
 | What did I miss since lunch? | `telegram://inbox` for cached unread dialogs, or `chats` for live counts | `messages` with `from_date` and a small limit |
 | Who approved the change? | `search` with the distinctive phrase | `messages` with `around_id`, then follow `reply_to` to check the original proposal |
+| What does this voice note say? | Read `messages` and check `transcript` | If missing, use the returned `transcribe.tool` and `transcribe.args` when authorized. Check `uploads_audio` before calling. |
 | Which voice note mentioned the deadline? | Search `transcripts_fts` through `sql` | Read the matching message and check the date. Transcripts may be incomplete or inaccurate. |
 | Is the new layout in the demo? | `media` with `action="info"` | Use `inspect` with `at_sec` for a frame, or `start_sec` and `end_sec` for a window |
 | Did the team reply while I was working? | `wait` with a saved cursor | Recover gaps with bounded history and deduplicate by account, chat and message ID |
 
 Resources and tools depend on the profile. A chat allowlist disables local SQL and the inbox resource.
+
+For voice without text, `media` with `action="transcribe"`, `account`, `chat` and `msg_id` works without Telegram Premium when [local or external speech](voice.md) is configured. Keep `topic_id` when supplied. Read `data.transcript` and reuse it. Omit `force`. An empty message body or missing `transcript_source` says nothing about whether speech recognition is available. See `health.data.speech`. Exporting the file and opening the GUI are unnecessary.
 
 ## Find a question and its direct replies
 

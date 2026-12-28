@@ -4,7 +4,7 @@ For a bug report, include the output of `tdotme --version`, your OS, the transpo
 
 ## Run locally
 
-Use stable Rust with Cargo, rustfmt and Clippy. Install ShellCheck for the Bash installer and both `ffmpeg` and `ffprobe` for media tests. Run these commands from a checkout.
+Use stable Rust with Cargo, rustfmt, Clippy, CMake and a C++ toolchain. Install ShellCheck for the Bash installer and both `ffmpeg` and `ffprobe` for media tests. Run these commands from a checkout.
 
 ```sh
 cargo fmt --all -- --check
@@ -15,6 +15,8 @@ shellcheck install.sh
 ```
 
 The tests use temporary profiles, synthetic Telegram records, generated media and loopback HTTP. They run without a Telegram login. A quick first run is `cargo test --locked --test examples`. The [benchmark](benchmarks/README.md) runs the release executable over stdio against a disposable SQLite mirror.
+
+For an opt-in test with real weights and generated Ogg/Opus audio, see [voice checks](docs/voice.md#test-a-build).
 
 ## Find the right module
 

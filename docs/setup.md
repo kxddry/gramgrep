@@ -15,7 +15,7 @@ First-time installs open `tdotme setup` in an interactive terminal. Reinstalling
 
 ## Install from a checkout
 
-Use Git and the current stable Rust toolchain with Cargo.
+Use Git, stable Rust with Cargo, CMake and a C++ toolchain. The native speech library builds with the executable.
 
 ```sh
 git clone https://github.com/kxddry/tdotme.git
@@ -56,7 +56,10 @@ TELEGRAM_EXPOSED_TOOLS=search,messages
 1. Create an application at [my.telegram.org/apps](https://my.telegram.org/apps) for your Telegram user account.
 2. Run `tdotme setup` in a private terminal. For phone login, use `tdotme setup --phone`. Enter the application's API ID and hash when prompted.
 3. In Telegram on your phone, open **Settings → Devices → Link Desktop Device** and scan the QR code. For phone login, enter your number with country code and the verification code. Enter your two-step verification password if prompted.
-4. Choose your client. Setup checks local files and prints the configuration or offers to register Codex.
+4. Review chat access and tools, synchronization, [Voice transcription](voice.md) and the MCP client and transport. Each group starts with a yes/no question. Skip a group to keep its current values. You can defer sign-in and install a model first.
+5. For a selected client, setup prints the configuration or offers to register Codex. Run setup again to change a group. Restart your server when you want the updated settings to take effect.
+
+Without a terminal, setup retains its existing client configuration behavior and needs an authenticated profile for client setup. The standalone `setup --local-model` option works without a session. `--list-clients`, `--client`, `--connect` and `--disconnect` skip the settings wizard.
 
 Keep credentials and codes private. To sign in without configuring a client, use `tdotme auth` or `tdotme auth --phone`.
 
