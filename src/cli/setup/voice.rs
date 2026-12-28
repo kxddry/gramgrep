@@ -1,10 +1,14 @@
-use anyhow::{Context, Result, bail, ensure};
-use tdotme::{Config, models};
+use anyhow::{Result, bail, ensure};
+use tdotme::Config;
+#[cfg(feature = "local-asr")]
+use tdotme::models;
 
 use super::{Edit, Questions, SYNC};
 
 const PROVIDER: &str = "TELEGRAM_TRANSCRIBE_PROVIDER";
+#[cfg(feature = "local-asr")]
 const MODEL: &str = "TELEGRAM_TRANSCRIBE_LOCAL_MODEL";
+#[cfg(feature = "local-asr")]
 const LANGUAGES: &str = "TELEGRAM_TRANSCRIBE_LANGUAGES";
 const ON_READ: &str = "TELEGRAM_TRANSCRIBE_ON_READ";
 const API_KEY: &str = "TELEGRAM_TRANSCRIBE_OPENAI_API_KEY";
@@ -36,6 +40,7 @@ fn select(edit: &mut Edit<'_>, cfg: &Config, provider: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "local-asr")]
 pub(super) fn local(
     edit: &mut Edit<'_>,
     cfg: &Config,
@@ -43,16 +48,14 @@ pub(super) fn local(
     languages: Option<&str>,
 ) -> Result<()> {
     let languages = languages.or_else(|| cfg.get(LANGUAGES)).unwrap_or("auto");
-    ensure!(
-        models::choices(languages)?.iter().any(|m| m.id == id),
-        "unknown or incompatible local model for these languages. English-only models require --languages en"
-    );
+    models::resolve(id, languages)?;
     select(edit, cfg, "local")?;
     edit.set(LANGUAGES, languages)?;
     edit.set(MODEL, id)?;
     Ok(())
 }
 
+#[cfg(feature = "local-asr")]
 fn choose_model(edit: &mut Edit<'_>, cfg: &Config, q: &mut impl Questions) -> Result<bool> {
     let current = cfg
         .get(LANGUAGES)
@@ -63,9 +66,7 @@ fn choose_model(edit: &mut Edit<'_>, cfg: &Config, q: &mut impl Questions) -> Re
     ))?;
     let languages = if reply.is_empty() { current } else { &reply };
     let choices = models::choices(languages)?;
-    let recommended = choices
-        .first()
-        .context("no compatible local models in this build")?;
+    let recommended = choices[0];
     for model in &choices {
         let label = if model.id == recommended.id {
             " (recommended)"
@@ -76,7 +77,7 @@ fn choose_model(edit: &mut Edit<'_>, cfg: &Config, q: &mut impl Questions) -> Re
             "  {}{}  {:.1} MiB  {}",
             model.id,
             label,
-            model.bytes as f64 / (1 << 20) as f64,
+            model.bytes() as f64 / (1 << 20) as f64,
             model.description
         );
     }
@@ -193,16 +194,22 @@ pub(super) fn configure(edit: &mut Edit<'_>, q: &mut impl Questions) -> Result<b
         cfg.speech_provider(),
         cfg.flag(ON_READ, false)
     );
-    eprintln!("  local     Run a downloaded model on this device with ffmpeg.
-  external  Transcribe and full audio/video inspection upload uncached audio to an OpenAI-compatible service and may incur fees.
-  telegram  Include transcripts and request Telegram Premium recognition on read.
-  off       Disable transcription, including background rules.
-History reads never submit audio to the external provider. Background recognition is a separate choice.");
+    eprintln!("  external  OpenAI API or a compatible service. Transcription and full inspection may upload audio and incur fees.
+  telegram  Request Telegram Premium recognition on read.
+  off       Stop new transcription and remove background rules.");
+    #[cfg(feature = "local-asr")]
+    eprintln!("  local     Choose and download a model for this machine. Requires ffmpeg.");
+    eprintln!(
+        "History reads never upload audio to an external provider. Background recognition is a separate choice."
+    );
     let choice = q
         .ask("Voice transcription mode [keep]: ")?
         .to_ascii_lowercase();
     match choice.as_str() {
         "" | "keep" => return Ok(false),
+        #[cfg(not(feature = "local-asr"))]
+        "local" => bail!(tdotme::LOCAL_ASR_UNAVAILABLE),
+        #[cfg(feature = "local-asr")]
         "local" => {
             if !choose_model(edit, &cfg, q)? {
                 return Ok(false);
@@ -219,7 +226,7 @@ History reads never submit audio to the external provider. Background recognitio
             select(edit, &cfg, "off")?;
             return Ok(false);
         }
-        _ => bail!("expected local, external, telegram or off"),
+        _ => bail!("choose a listed voice transcription mode"),
     }
     background(edit, &choice, q)?;
     Ok(choice == "local")

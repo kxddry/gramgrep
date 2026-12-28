@@ -5,7 +5,7 @@ mod voice;
 use std::path::Path;
 
 use anyhow::{Result, bail, ensure};
-use tdotme::{Config, models};
+use tdotme::Config;
 
 use super::{
     Serve, Setup, TOKEN,
@@ -180,7 +180,10 @@ async fn save(edit: Edit<'_>, install: bool) -> Result<Config> {
     let candidate = edit.config()?;
     Serve::default().endpoint(&candidate)?;
     if install {
-        models::install(&candidate).await?;
+        #[cfg(not(feature = "local-asr"))]
+        bail!(tdotme::LOCAL_ASR_UNAVAILABLE);
+        #[cfg(feature = "local-asr")]
+        tdotme::models::install(&candidate).await?;
     }
     edit.save()?;
     Ok(candidate)
@@ -201,6 +204,11 @@ async fn setup(file: &Path, args: Setup, interactive: bool, q: &mut impl Questio
 
     let mut edit = Edit::open(file)?;
     let cfg = edit.config()?;
+    #[cfg(not(feature = "local-asr"))]
+    if args.local_model.is_some() {
+        bail!(tdotme::LOCAL_ASR_UNAVAILABLE);
+    }
+    #[cfg(feature = "local-asr")]
     if let Some(id) = args.local_model {
         voice::local(&mut edit, &cfg, &id, args.languages.as_deref())?;
         save(edit, true).await?;

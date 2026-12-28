@@ -115,7 +115,11 @@ fn local(cfg: &Config) -> Vec<Check> {
         Serve::default().endpoint(cfg).map(|_| "valid"),
     )];
     if cfg.speech_provider() == "local" {
-        checks.push(Check::new("local speech", tdotme::models::verify(cfg)));
+        #[cfg(feature = "local-asr")]
+        let result = tdotme::models::verify(cfg);
+        #[cfg(not(feature = "local-asr"))]
+        let result = Err(anyhow::anyhow!(tdotme::LOCAL_ASR_UNAVAILABLE));
+        checks.push(Check::new("local speech", result));
     }
     for label in &cfg.labels {
         checks.push(Check::new(label, session(cfg, label)));

@@ -20,13 +20,13 @@ fn local_install_is_an_explicit_standalone_action() -> Result<()> {
     for args in [
         &["--languages", "ru,en"][..],
         &["--local-model"],
-        &["--local-model", "base", "--phone"],
-        &["--local-model", "base", "--account", "work"],
-        &["--local-model", "base", "--mode", "proxy"],
-        &["--local-model", "base", "--list-clients"],
-        &["--local-model", "base", "--client", "t3"],
-        &["--local-model", "base", "--connect", "codex"],
-        &["--local-model", "base", "--disconnect", "codex"],
+        &["--local-model", "parakeet_v3", "--phone"],
+        &["--local-model", "parakeet_v3", "--account", "work"],
+        &["--local-model", "parakeet_v3", "--mode", "proxy"],
+        &["--local-model", "parakeet_v3", "--list-clients"],
+        &["--local-model", "parakeet_v3", "--client", "t3"],
+        &["--local-model", "parakeet_v3", "--connect", "codex"],
+        &["--local-model", "parakeet_v3", "--disconnect", "codex"],
     ] {
         let output = setup(&profile).args(args).output()?;
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -79,12 +79,12 @@ fn rejects_unknown_or_incompatible_models_before_installation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let profile = dir.path().join("config/.env");
     for (model, languages) in [
-        ("../base", "auto"),
-        ("base\nTELEGRAM_EXPOSED_TOOLS=all", "en"),
-        ("base.en", "ru,en"),
-        ("base", ""),
-        ("base", "ru,ru"),
-        ("base", "ru\nTG_MIRROR_AUTO_STT=default:123"),
+        ("../parakeet_v3", "auto"),
+        ("parakeet_v3\nTELEGRAM_EXPOSED_TOOLS=all", "en"),
+        ("parakeet_unified_en", "ru,en"),
+        ("parakeet_v3", ""),
+        ("parakeet_v3", "ru,ru"),
+        ("parakeet_v3", "ru\nTG_MIRROR_AUTO_STT=default:123"),
     ] {
         let output = setup(&profile)
             .args(["--local-model", model, "--languages", languages])
@@ -101,7 +101,7 @@ fn rejects_unknown_or_incompatible_models_before_installation() -> Result<()> {
 }
 
 #[test]
-fn missing_ffmpeg_never_commits_or_opens_a_session() -> Result<()> {
+fn unavailable_local_speech_never_commits_or_opens_a_session() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let profile = dir.path().join("test.env");
     let original = "# legacy external background recognition\n\
@@ -116,12 +116,16 @@ fn missing_ffmpeg_never_commits_or_opens_a_session() -> Result<()> {
         let output = setup(&profile)
             .env("TELEGRAM_TRANSCRIBE_PROVIDER", "invalid-override")
             .env("TG_DATA_DIR", "ignored")
-            .args(["--local-model", "base", "--languages", "ru,en"])
+            .args(["--local-model", "parakeet_v3", "--languages", "ru,en"])
             .output()?;
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
         let error = String::from_utf8(output.stderr)?;
-        assert!(error.contains("ffmpeg"), "{error}");
+        if cfg!(feature = "local-asr") {
+            assert!(error.contains("ffmpeg"), "{error}");
+        } else {
+            assert!(error.contains("LOCAL_ASR_UNAVAILABLE"), "{error}");
+        }
         assert!(!error.contains("synthetic-") && !error.contains("terminal"));
         assert_eq!(dir.path().read_dir()?.count(), usize::from(existing));
         if existing {
@@ -137,7 +141,9 @@ fn invalid_profile_does_not_disclose_a_secret() -> Result<()> {
     let profile = dir.path().join("test.env");
     let original = "TELEGRAM_TRANSCRIBE_OPENAI_API_KEY=\"synthetic-secret";
     fs::write(&profile, original)?;
-    let output = setup(&profile).args(["--local-model", "base"]).output()?;
+    let output = setup(&profile)
+        .args(["--local-model", "parakeet_v3"])
+        .output()?;
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(!String::from_utf8(output.stderr)?.contains("synthetic-secret"));
@@ -157,7 +163,9 @@ fn installation_rejects_linked_profiles_before_invoking_the_installer() -> Resul
     let parent = dir.path().join("alias");
     symlink(dir.path(), &parent)?;
     for file in [link, parent.join("real.env")] {
-        let output = setup(&file).args(["--local-model", "base"]).output()?;
+        let output = setup(&file)
+            .args(["--local-model", "parakeet_v3"])
+            .output()?;
         assert!(!output.status.success());
         assert!(!String::from_utf8(output.stderr)?.contains("ffmpeg"));
     }

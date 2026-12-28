@@ -138,6 +138,9 @@ impl App {
 
     async fn open(cfg: Config, offline: bool, workers: bool) -> Result<Self> {
         if cfg.speech_provider() == "local" {
+            #[cfg(not(feature = "local-asr"))]
+            anyhow::bail!(crate::LOCAL_ASR_UNAVAILABLE);
+            #[cfg(feature = "local-asr")]
             crate::models::selected(&cfg)?;
         }
         let mut dir = fs::DirBuilder::new();

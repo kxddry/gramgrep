@@ -55,16 +55,19 @@ async fn setup_recovers_a_profile_from_a_different_build() -> Result<()> {
         &file,
         "TELEGRAM_TRANSCRIBE_PROVIDER=local\nTELEGRAM_TRANSCRIBE_LOCAL_MODEL=tinyasr\nTELEGRAM_TRANSCRIBE_LANGUAGES=ru,en\n",
     )?;
-    let mut edit = Edit::open(&file)?;
-    let cfg = edit.config()?;
+    let cfg = Config::profile(&file)?;
     if !cfg!(feature = "tinyasr") {
         assert!(tdotme::App::start(cfg.clone(), true).await.is_err());
     }
-    voice::local(&mut edit, &cfg, "base", None)?;
-    assert_eq!(
-        edit.config()?.get("TELEGRAM_TRANSCRIBE_LOCAL_MODEL"),
-        Some("base")
-    );
+    #[cfg(feature = "local-asr")]
+    {
+        let mut edit = Edit::open(&file)?;
+        voice::local(&mut edit, &cfg, "parakeet_v3", None)?;
+        assert_eq!(
+            edit.config()?.get("TELEGRAM_TRANSCRIBE_LOCAL_MODEL"),
+            Some("parakeet_v3")
+        );
+    }
     let cfg = wizard(&file, &["n", "", "", "y", "off", ""], None).await?;
     assert_eq!(cfg.speech_provider(), "off");
     Ok(())
@@ -86,6 +89,7 @@ async fn deferred_login_can_configure_premium_and_keep_the_profile() -> Result<(
     Ok(())
 }
 
+#[cfg(feature = "local-asr")]
 #[tokio::test]
 async fn local_choice_requires_explicit_install_and_fresh_background_consent() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -93,21 +97,24 @@ async fn local_choice_requires_explicit_install_and_fresh_background_consent() -
     fs::write(&file, LEGACY)?;
     wizard(
         &file,
-        &["n", "", "", "y", "local", "ru,en", "base", "", ""],
+        &["n", "", "", "y", "local", "ru,en", "parakeet_v3", "", ""],
         None,
     )
     .await?;
     assert_eq!(fs::read_to_string(&file)?, LEGACY);
     let mut edit = Edit::open(&file)?;
     let mut q = Answers {
-        replies: &["y", "local", "ru,en", "base", "yes", ""],
+        replies: &["y", "local", "ru,en", "parakeet_v3", "yes", ""],
         key: None,
     };
     assert!(voice::configure(&mut edit, &mut q)?);
     let cfg = edit.config()?;
     assert_eq!(cfg.speech_provider(), "local");
     assert_eq!(cfg.get("TELEGRAM_TRANSCRIBE_LANGUAGES"), Some("ru,en"));
-    assert_eq!(cfg.get("TELEGRAM_TRANSCRIBE_LOCAL_MODEL"), Some("base"));
+    assert_eq!(
+        cfg.get("TELEGRAM_TRANSCRIBE_LOCAL_MODEL"),
+        Some("parakeet_v3")
+    );
     assert!(!cfg.flag("TELEGRAM_TRANSCRIBE_ON_READ", false));
     assert!(cfg.get("TG_MIRROR_AUTO_STT").is_none());
     assert!(cfg.restricted() && !cfg.allow_download && !cfg.tools.contains("draft"));
@@ -211,6 +218,7 @@ async fn voice_never_expands_a_restricted_tool_set() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "local-asr")]
 #[test]
 fn local_background_only_uses_newly_entered_selectors() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -225,11 +233,11 @@ fn local_background_only_uses_newly_entered_selectors() -> Result<()> {
     let cfg = edit.config()?;
     assert_eq!(
         cfg.get("TELEGRAM_TRANSCRIBE_LOCAL_MODEL"),
-        Some(models::choices("en")?[0].id)
+        Some("parakeet_unified_en")
     );
     assert_eq!(cfg.get("TG_MIRROR_AUTO_STT_PROVIDER"), Some("local"));
     assert_eq!(cfg.get("TG_MIRROR_AUTO_STT"), Some("default:42:7"));
-    voice::local(&mut edit, &cfg, "base", None)?;
+    voice::local(&mut edit, &cfg, "parakeet_v3", None)?;
     let cfg = edit.config()?;
     assert_eq!(cfg.get("TG_MIRROR_AUTO_STT"), Some("default:42:7"));
     assert_eq!(cfg.get("TELEGRAM_TRANSCRIBE_LANGUAGES"), Some("en"));

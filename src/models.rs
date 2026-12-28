@@ -16,159 +16,102 @@ struct Asset {
     sha256: &'static str,
 }
 
+mod catalog;
+use catalog::MODELS;
+
 pub struct Model {
     pub id: &'static str,
     pub description: &'static str,
-    pub bytes: u64,
+    languages: &'static [&'static str],
+    accepts_hint: bool,
+    base: &'static str,
     files: &'static [Asset],
 }
 
-const GIGAAM: &str = "https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf/resolve/442d9ac7b0e71f6db48ad8021600a51bf48509c8";
-const WHISPER: &str =
-    "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1";
-#[cfg(feature = "tinyasr")]
-const TINYASR: &str = "https://raw.githubusercontent.com/dkaraush/tinyasr/fd0f28d69037f8910ae432377334c790bdc21016/models";
-
-const fn model(id: &'static str, description: &'static str, files: &'static [Asset]) -> Model {
-    let mut bytes = 0;
-    let mut i = 0;
-    while i < files.len() {
-        bytes += files[i].bytes;
-        i += 1;
+impl Model {
+    pub fn bytes(&self) -> u64 {
+        self.files.iter().map(|file| file.bytes).sum()
     }
-    Model {
-        id,
-        description,
-        bytes,
-        files,
+
+    fn supports(&self, codes: &[&str]) -> bool {
+        if codes.is_empty() {
+            self.languages.len() > 1
+        } else {
+            codes.iter().all(|code| self.languages.contains(code))
+        }
+    }
+
+    // Hex's runtime_language_hint: Parakeet v3/Ultra and GigaAM v3 have no
+    // prompt input. Qwen's forced Chinese prompt transliterates English words.
+    pub(crate) fn hint(&self, languages: &str) -> Option<String> {
+        (self.accepts_hint
+            && languages != "auto"
+            && !languages.contains(',')
+            && !(self.id == "qwen3_asr_06_b" && languages == "zh"))
+            .then(|| languages.trim().to_owned())
     }
 }
 
-const MODELS: &[Model] = &[
-    model(
-        "gigaam-v4",
-        "GigaAM v4, Russian and English, CPU or Metal, punctuation",
-        &[Asset {
-            name: "gigaam-v4-e2e-rnnt-Q8_0.gguf",
-            bytes: 255_076_352,
-            sha256: "debd6179b9948beba5c60c0944285e577f732610dd50dee1233884e4b46e3e29",
-        }],
-    ),
-    model(
-        "base.en",
-        "Whisper Base English only, light CPU",
-        &[Asset {
-            name: "ggml-base.en-q5_1.bin",
-            bytes: 59_721_011,
-            sha256: "4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f",
-        }],
-    ),
-    model(
-        "base",
-        "Whisper Base multilingual, low memory, lower accuracy",
-        &[Asset {
-            name: "ggml-base-q5_1.bin",
-            bytes: 59_707_625,
-            sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
-        }],
-    ),
-    model(
-        "small",
-        "Whisper Small multilingual, balanced CPU and accuracy",
-        &[Asset {
-            name: "ggml-small-q5_1.bin",
-            bytes: 190_085_487,
-            sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
-        }],
-    ),
-    model(
-        "turbo",
-        "Whisper Large v3 Turbo multilingual, higher accuracy, most RAM and CPU",
-        &[Asset {
-            name: "ggml-large-v3-turbo-q5_0.bin",
-            bytes: 574_041_195,
-            sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
-        }],
-    ),
-    #[cfg(feature = "tinyasr")]
-    model(
-        "tinyasr",
-        "TinyASR + Silero VAD (GPL), en/ru/uk only, switches between phrases, low memory",
-        &[
-            Asset {
-                name: "en-ru-uk.tzf.gz",
-                bytes: 33_400_935,
-                sha256: "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53",
-            },
-            Asset {
-                name: "silero_vad.onnx.gz",
-                bytes: 1_936_861,
-                sha256: "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
-            },
-        ],
-    ),
-];
-
-// Whisper language tokens, in model order. Only v3 and later have yue.
-const LANGUAGES: &str = "en zh de es ru ko fr ja pt tr pl ca nl ar sv it id
-    hi fi vi he uk el ms cs ro da hu ta no th ur hr bg lt la mi ml cy sk te fa
-    lv bn sr az sl kn et mk br eu is hy ne mn bs kk sq sw gl mr pa si km sn yo so
-    af oc ka be tg sd gu am yi lo uz fo ht ps tk nn mt sa lb my bo tl mg as tt
-    haw ln ha ba jw su yue";
-
-/// A single language fixes the decoder. Multiple codes describe the expected
-/// languages for model selection. Whisper then detects the dominant language.
-pub fn choices(languages: &str) -> Result<Vec<&'static Model>> {
-    let langs: Vec<_> = languages.split(',').map(str::trim).collect();
-    if languages != "auto" {
-        for (i, code) in langs.iter().enumerate() {
-            ensure!(
-                !langs[..i].contains(code)
-                    && LANGUAGES.split_whitespace().any(|token| token == *code),
-                "use auto or distinct Whisper language codes such as ru,en"
-            );
-        }
+fn language_codes(languages: &str) -> Result<Vec<&str>> {
+    if languages == "auto" {
+        return Ok(Vec::new());
     }
-    let regional = langs.iter().all(|l| matches!(*l, "en" | "ru" | "uk"));
-    let bilingual = langs.iter().all(|l| matches!(*l, "en" | "ru"));
-    let small_cpu = std::thread::available_parallelism().is_ok_and(|n| n.get() <= 2);
-    let recommended = if langs == ["en"] {
-        "base.en"
-    } else if cfg!(feature = "tinyasr") && regional && (small_cpu || langs.contains(&"uk")) {
-        "tinyasr"
-    } else if bilingual {
-        "gigaam-v4"
-    } else if langs.contains(&"yue")
-        || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
-            && (languages == "auto" || langs.len() > 1))
-    {
-        "turbo"
-    } else if small_cpu {
-        "base"
-    } else {
-        "small"
+    let codes: Vec<_> = languages.split(',').map(str::trim).collect();
+    for (i, code) in codes.iter().enumerate() {
+        ensure!(
+            !codes[..i].contains(code) && MODELS.iter().any(|m| m.languages.contains(code)),
+            "use auto or distinct language codes supported by a local model, e.g. ru,en"
+        );
+    }
+    Ok(codes)
+}
+
+pub fn choices(languages: &str) -> Result<Vec<&'static Model>> {
+    let codes = language_codes(languages)?;
+    // Hex 3.9.1 choices_for_runtime for explicit languages. VoiceInk's
+    // Parakeet Ultra recommendation covers Auto and mixed European speech.
+    let preferred = match codes.as_slice() {
+        ["en"] => "parakeet_unified_en",
+        ["ru"] => "gigaam_v3",
+        ["ar" | "el"] => "cohere_transcribe_2",
+        ["zh" | "yue" | "ko" | "vi"] => "qwen3_asr_06_b",
+        [_] => "parakeet_v3",
+        _ => "parakeet_ultra",
     };
-    let mut options: Vec<_> = MODELS
-        .iter()
-        .filter(|model| match model.id {
-            "gigaam-v4" => bilingual || languages == "auto",
-            "base.en" => langs == ["en"],
-            "base" | "small" => !langs.contains(&"yue"),
-            "tinyasr" => regional || languages == "auto",
-            _ => true,
-        })
-        .collect();
-    options.sort_by_key(|m| m.id != recommended);
+    let mut options: Vec<_> = MODELS.iter().filter(|m| m.supports(&codes)).collect();
+    ensure!(
+        !options.is_empty(),
+        "no local model covers all selected languages"
+    );
+    options.sort_by_key(|m| m.id != preferred);
     Ok(options)
+}
+
+pub fn resolve(id: &str, languages: &str) -> Result<&'static Model> {
+    let codes = language_codes(languages)?;
+    let model = MODELS
+        .iter()
+        .find(|m| m.id == id)
+        .context("unknown local model in this build, run 'tdotme setup'")?;
+    ensure!(
+        model.supports(&codes),
+        "incompatible languages for {id}, supported codes: {}",
+        model.languages.join(",")
+    );
+    Ok(model)
 }
 
 pub(crate) fn selected(cfg: &Config) -> Result<&'static Model> {
     let name = cfg
         .get("TELEGRAM_TRANSCRIBE_LOCAL_MODEL")
         .context("select a local speech model with 'tdotme setup'")?;
-    choices(cfg.get("TELEGRAM_TRANSCRIBE_LANGUAGES").unwrap_or("auto"))?
-        .into_iter().find(|m| m.id == name)
-        .context("local speech model unavailable for this build or language selection, run 'tdotme setup'")
+    let languages = cfg.get("TELEGRAM_TRANSCRIBE_LANGUAGES").unwrap_or("auto");
+    if name == catalog::LEGACY_GIGAAM.id
+        && catalog::LEGACY_GIGAAM.supports(&language_codes(languages)?)
+    {
+        return Ok(&catalog::LEGACY_GIGAAM);
+    }
+    resolve(name, languages)
 }
 
 impl Asset {
@@ -261,12 +204,6 @@ pub async fn install(cfg: &Config) -> Result<()> {
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(30 * 60))
         .build()?;
-    let base = match model.id {
-        "gigaam-v4" => GIGAAM,
-        #[cfg(feature = "tinyasr")]
-        "tinyasr" => TINYASR,
-        _ => WHISPER,
-    };
     for asset in model.files {
         if asset.verified(&dir)?.is_some() {
             eprintln!("Reusing verified {}", asset.name);
@@ -278,7 +215,7 @@ pub async fn install(cfg: &Config) -> Result<()> {
             asset.bytes as f64 / (1 << 20) as f64
         );
         let response = client
-            .get(format!("{base}/{}", asset.name))
+            .get(format!("{}/{}", model.base, asset.name))
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
@@ -297,23 +234,37 @@ mod tests {
     use super::*;
     #[test]
     fn recommends_compatible_models_only() -> Result<()> {
-        assert_eq!(choices("en")?[0].id, "base.en");
-        assert_eq!(choices("yue")?[0].id, "turbo");
-        for bad in ["", "en,", "ru,ru", "auto,en", "xx", "english", "RU"] {
+        for (langs, recommended) in [
+            ("en", "parakeet_unified_en"),
+            ("ru", "gigaam_v3"),
+            ("ru, en", "parakeet_ultra"),
+            ("auto", "parakeet_ultra"),
+            ("uk", "parakeet_v3"),
+            ("zh", "qwen3_asr_06_b"),
+            ("ar", "cohere_transcribe_2"),
+        ] {
+            assert_eq!(choices(langs)?[0].id, recommended);
+        }
+        for bad in [
+            "", "en,", "ru,ru", "auto,en", "xx", "english", "RU", "uk,zh",
+        ] {
             assert!(choices(bad).is_err());
         }
-        let mixed = choices("ru, en")?;
-        assert!(matches!(mixed[0].id, "gigaam-v4" | "tinyasr"));
-        assert!(!mixed.iter().any(|m| m.id == "base.en"));
+        let mixed = choices("en,ru")?;
+        assert!(
+            !mixed
+                .iter()
+                .any(|m| m.id.starts_with("gigaam") || m.id == "parakeet_unified_en")
+        );
         assert_eq!(
             mixed.iter().any(|m| m.id == "tinyasr"),
             cfg!(feature = "tinyasr")
         );
-        assert!(
-            !choices("fr,en")?
-                .iter()
-                .any(|m| matches!(m.id, "tinyasr" | "gigaam-v4"))
-        );
+        assert!(resolve("parakeet_v3", "ru")?.hint("ru").is_none());
+        assert!(resolve("parakeet_ultra", "en")?.hint("en").is_none());
+        assert!(resolve("qwen3_asr_06_b", "zh")?.hint("zh").is_none());
+        assert!(resolve("gigaam_v3", "en").is_err());
+        assert!(resolve("base", "auto").is_err());
         for model in MODELS {
             for file in model.files {
                 assert_eq!(hex::decode(file.sha256)?.len(), 32);

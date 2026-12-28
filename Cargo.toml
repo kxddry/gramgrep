@@ -50,7 +50,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-transcribe-cpp = "0.6"
+transcribe-cpp = { version = "0.6", optional = true }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 zip = { version = "6", default-features = false, features = ["deflate"] }
@@ -76,4 +76,5 @@ strip = true
 opt-level = "s"
 
 [features]
-tinyasr = ["dep:tinyasr", "dep:flate2"]
+local-asr = ["dep:transcribe-cpp"]
+tinyasr = ["local-asr", "dep:tinyasr", "dep:flate2"]

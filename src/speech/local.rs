@@ -2,10 +2,13 @@ use super::*;
 use crate::{Config, models};
 use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use transcribe_cpp::{CancelToken, Model, RunOptions, SessionOptions, TimestampKind};
+use transcribe_cpp::{CancelToken, DeviceType, Model, RunOptions, SessionOptions, TimestampKind};
+
+mod hex;
 
 const RATE: usize = 16_000;
 const MAX_SAMPLES: usize = RATE * 3600;
+#[cfg(feature = "tinyasr")]
 const MAX_THREADS: usize = 4;
 const INVALID: &str = "NO_AUDIO: could not decode audio";
 const UNAVAILABLE: &str =
@@ -77,6 +80,7 @@ pub(super) enum Engine {
     Tiny(Box<tinyasr::Models>),
 }
 
+#[cfg(feature = "tinyasr")]
 fn threads() -> usize {
     std::thread::available_parallelism()
         .map_or(1, usize::from)
@@ -85,7 +89,7 @@ fn threads() -> usize {
 
 // GigaAM returns timed SentencePiece tokens without words or segments.
 // Keep punctuation with its sentence and start a new segment after a pause.
-fn token_segments(tokens: &[transcribe_cpp::Token]) -> Vec<Value> {
+fn token_segments(tokens: &[transcribe_cpp::Token], offset: f64) -> Vec<Value> {
     const PAUSE_MS: i64 = 600;
     tokens
         .chunk_by(|a, b| !a.text.ends_with(['.', '?', '!']) && b.t0_ms - a.t1_ms < PAUSE_MS)
@@ -95,8 +99,8 @@ fn token_segments(tokens: &[transcribe_cpp::Token]) -> Vec<Value> {
                 .map(|t| t.text.as_str())
                 .collect::<String>()
                 .replace('▁', " ");
-            let start = part[0].t0_ms as f64 / 1000.;
-            let end = part.last().unwrap().t1_ms as f64 / 1000.;
+            let start = offset + part[0].t0_ms as f64 / 1000.;
+            let end = offset + part.last().unwrap().t1_ms as f64 / 1000.;
             json!({"start":start,"end":end,"text":text.trim()})
         })
         .collect()
@@ -129,42 +133,24 @@ impl Engine {
         Ok(Self::Native(Model::load(&files[0])?))
     }
 
-    fn run(&self, audio: &[f32], languages: &str, cancel: &CancelToken) -> Result<Value> {
-        let mut segments = Vec::new();
-        let text = match self {
-            Self::Native(model) => {
-                let mut session = model.session_with(&SessionOptions {
-                    n_threads: threads() as i32,
-                    ..Default::default()
-                })?;
-                session.set_cancel_token(cancel);
-                let options = RunOptions {
-                    language: (!languages.contains(',') && languages != "auto")
-                        .then(|| languages.trim().to_owned()),
-                    timestamps: TimestampKind::Auto,
-                    ..Default::default()
-                };
-                let result = session.run(audio, &options)?;
-                ensure!(
-                    !session.was_truncated() && !session.was_aborted(),
-                    "incomplete speech recognition"
-                );
-                if result.segments.is_empty() {
-                    segments = token_segments(&result.tokens);
-                }
-                for s in result.segments {
-                    segments.push(json!({"text":s.text, "start":s.t0_ms as f64/1000., "end":s.t1_ms as f64/1000.}));
-                }
-                result.text
-            }
+    fn run(
+        &self,
+        audio: Vec<f32>,
+        definition: &models::Model,
+        languages: &str,
+        cancel: &CancelToken,
+    ) -> Result<Value> {
+        match self {
+            Self::Native(model) => native(model, definition, audio, languages, cancel),
             #[cfg(feature = "tinyasr")]
             Self::Tiny(m) => {
+                let mut segments = Vec::new();
                 let langs: Vec<_> = languages
                     .split(',')
                     .map(str::trim)
                     .filter(|s| *s != "auto")
                     .collect();
-                for words in tinyasr::Transcription::new(m, audio, &langs, tinyasr::DEFAULT_BEAM) {
+                for words in tinyasr::Transcription::new(m, &audio, &langs, tinyasr::DEFAULT_BEAM) {
                     ensure!(!cancel.is_cancelled(), "cancelled");
                     if let (Some(first), Some(last)) = (words.first(), words.last()) {
                         let mut text = String::new();
@@ -177,15 +163,72 @@ impl Engine {
                         segments.push(json!({"text":text,"start":first.start,"end":last.end}));
                     }
                 }
-                segments
+                let text = segments
                     .iter()
                     .filter_map(|s| s["text"].as_str())
                     .collect::<Vec<_>>()
-                    .join(" ")
+                    .join(" ");
+                Ok(json!({"text":text,"segments":segments}))
             }
-        };
-        Ok(json!({"text":text,"segments":segments}))
+        }
     }
+}
+
+fn native(
+    model: &Model,
+    definition: &models::Model,
+    mut audio: Vec<f32>,
+    languages: &str,
+    cancel: &CancelToken,
+) -> Result<Value> {
+    let caps = model.capabilities()?;
+    // Follow Hex's gguf_session: on GPU the decoder runs on the calling thread.
+    let mut options = SessionOptions::default();
+    if matches!(
+        model.device()?.device_type,
+        DeviceType::Gpu | DeviceType::Igpu
+    ) {
+        options.n_threads = 1;
+    }
+    let mut session = model.session_with(&options)?;
+    session.set_cancel_token(cancel);
+    let run = RunOptions {
+        language: definition.hint(languages),
+        timestamps: match caps.max_timestamp_kind {
+            TimestampKind::None => TimestampKind::None,
+            _ => TimestampKind::Auto,
+        },
+        ..Default::default()
+    };
+    hex::prepare(&mut audio, definition.id == "parakeet_unified_en");
+    let mut segments = Vec::new();
+    let mut texts = Vec::new();
+    for range in hex::timed_ranges(&audio, caps.max_audio_ms) {
+        ensure!(!cancel.is_cancelled(), "cancelled");
+        let offset = range.start as f64 / RATE as f64;
+        let piece = &audio[range];
+        if piece.iter().all(|sample| *sample == 0.) {
+            continue;
+        }
+        let result = session.run(piece, &run)?;
+        ensure!(
+            !session.was_truncated() && !session.was_aborted(),
+            "incomplete speech recognition"
+        );
+        if !result.text.trim().is_empty() {
+            texts.push(result.text);
+        }
+        if result.segments.is_empty() {
+            segments.extend(token_segments(&result.tokens, offset));
+        }
+        for s in result.segments {
+            let start = offset + s.t0_ms.max(0) as f64 / 1000.;
+            let end = offset + s.t1_ms.max(s.t0_ms).max(0) as f64 / 1000.;
+            segments.push(json!({"text":s.text,"start":start,"end":end}));
+        }
+    }
+    let text = texts.iter().map(|s| s.trim()).collect::<Vec<_>>().join(" ");
+    Ok(json!({"text":text,"segments":segments}))
 }
 
 struct CancelOnDrop(CancelToken);
@@ -198,6 +241,10 @@ impl Drop for CancelOnDrop {
 pub(super) async fn recognize(app: &App, bytes: &[u8], mime: &str, timed: bool) -> Result<Value> {
     let cfg = app.config.clone();
     let model = models::selected(&cfg)?;
+    ensure!(
+        !timed || model.id != "qwen3_asr_06_b",
+        "TIMESTAMPS_UNAVAILABLE: Qwen3-ASR provides text only"
+    );
     // Serialize decoding and inference per profile. Moving the guard into the
     // blocking task keeps that bound even if the request times out.
     let mut engine = app.events.speech().engine.clone().lock_owned().await;
@@ -227,7 +274,8 @@ pub(super) async fn recognize(app: &App, bytes: &[u8], mime: &str, timed: bool) 
             .as_ref()
             .unwrap()
             .run(
-                &audio,
+                audio,
+                model,
                 cfg.get("TELEGRAM_TRANSCRIBE_LANGUAGES").unwrap_or("auto"),
                 &cancel,
             )
@@ -255,7 +303,7 @@ fn joins_timestamped_tokens_at_punctuation_and_pauses() {
         token("▁question", 1240),
     ];
     assert_eq!(
-        token_segments(&tokens),
+        token_segments(&tokens, 0.),
         vec![
             json!({"start":0.0,"end":0.12,"text":"Доброе утро!"}),
             json!({"start":0.24,"end":0.28,"text":"Next"}),

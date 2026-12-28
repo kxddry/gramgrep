@@ -21,6 +21,7 @@ use tokio::{
 
 mod background;
 mod external;
+#[cfg(feature = "local-asr")]
 mod local;
 mod telegram;
 pub use background::{health, worker};
@@ -35,6 +36,7 @@ pub(crate) struct State {
     flights: Mutex<telegram::Flights>,
     uploads: Mutex<external::Uploads>,
     recent: Mutex<HashMap<external::Key, Instant>>,
+    #[cfg(feature = "local-asr")]
     engine: std::sync::Arc<tokio::sync::Mutex<Option<local::Engine>>>,
 }
 
@@ -241,12 +243,20 @@ async fn recognize(
         .unwrap_or(mime)
         .trim()
         .to_ascii_lowercase();
-    if provider == "local" {
-        let timed = matches!(mode, external::Mode::Explicit { timed: true, .. });
-        return local::recognize(app, bytes, &mime, timed).await.map(Some);
+    match provider {
+        "external" => {
+            app.audited(external::recognize(app, account, r, bytes, &mime, mode))
+                .await
+        }
+        #[cfg(feature = "local-asr")]
+        "local" => {
+            let timed = matches!(mode, external::Mode::Explicit { timed: true, .. });
+            local::recognize(app, bytes, &mime, timed).await.map(Some)
+        }
+        #[cfg(not(feature = "local-asr"))]
+        "local" => bail!(crate::LOCAL_ASR_UNAVAILABLE),
+        _ => bail!(UNCONFIGURED),
     }
-    app.audited(external::recognize(app, account, r, bytes, &mime, mode))
-        .await
 }
 
 fn saved(app: &App, label: &str, r: Recording, data: &Value) {

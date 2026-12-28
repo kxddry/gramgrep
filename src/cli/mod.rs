@@ -87,9 +87,11 @@ enum Command {
 struct Setup {
     #[command(flatten)]
     login: Login,
+    #[cfg_attr(not(feature = "local-asr"), arg(hide = true))]
     /// Install and verify a local speech model without signing in (requires ffmpeg)
     #[arg(long, group = "action", value_name = "ID", conflicts_with_all = ["account", "phone", "mode"])]
     local_model: Option<String>,
+    #[cfg_attr(not(feature = "local-asr"), arg(hide = true))]
     /// Expected speech languages, e.g. ru,en or auto (default: keep the profile or auto)
     #[arg(long, requires = "local_model", value_name = "CODES")]
     languages: Option<String>,

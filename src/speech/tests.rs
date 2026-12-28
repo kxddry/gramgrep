@@ -486,13 +486,24 @@ async fn voice_hint_and_explicit_cloud_request_share_the_cache() -> Result<()> {
 #[tokio::test]
 async fn local_and_disabled_modes_never_fall_back_to_an_inherited_key() -> Result<()> {
     for provider in ["off", "local"] {
-        let (_dir, app, account) = offline(&[
+        let profile = offline(&[
             ("TELEGRAM_TRANSCRIBE_OPENAI_API_KEY", "fixture-only"),
             ("TELEGRAM_TRANSCRIBE_OPENAI_URL", "http://127.0.0.1:1"),
             ("TELEGRAM_TRANSCRIBE_PROVIDER", provider),
-            ("TELEGRAM_TRANSCRIBE_LOCAL_MODEL", "base"),
+            ("TELEGRAM_TRANSCRIBE_LOCAL_MODEL", "parakeet_v3"),
         ])
-        .await?;
+        .await;
+        if provider == "local" && !cfg!(feature = "local-asr") {
+            assert!(
+                profile
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("LOCAL_ASR_UNAVAILABLE")
+            );
+            continue;
+        }
+        let (_dir, app, account) = profile?;
         let r = Recording::document(37, 4, 6);
         let err = transcribe(
             &app,
@@ -519,7 +530,7 @@ async fn local_and_disabled_modes_never_fall_back_to_an_inherited_key() -> Resul
 
 #[test]
 fn background_recognition_requires_a_matching_active_provider() {
-    let base = "TELEGRAM_TRANSCRIBE_PROVIDER=local\nTELEGRAM_TRANSCRIBE_LOCAL_MODEL=base\nTELEGRAM_TRANSCRIBE_OPENAI_API_KEY=fixture\nTG_MIRROR_AUTO_STT=default:37\n";
+    let base = "TELEGRAM_TRANSCRIBE_PROVIDER=local\nTELEGRAM_TRANSCRIBE_LOCAL_MODEL=parakeet_v3\nTELEGRAM_TRANSCRIBE_OPENAI_API_KEY=fixture\nTG_MIRROR_AUTO_STT=default:37\n";
     for (provider, ok) in [
         ("local", true),
         ("telegram", true),

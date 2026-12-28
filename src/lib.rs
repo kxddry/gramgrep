@@ -14,6 +14,7 @@ pub mod events;
 mod history;
 mod media;
 pub mod mirror;
+#[cfg(feature = "local-asr")]
 pub mod models;
 mod preview;
 mod rate;
@@ -30,6 +31,8 @@ mod watch;
 use anyhow::{Result, bail, ensure};
 use catalog::{Person, Request, Scope};
 pub use config::Config;
+#[cfg(not(feature = "local-asr"))]
+pub const LOCAL_ASR_UNAVAILABLE: &str = "LOCAL_ASR_UNAVAILABLE: install the local speech build (--features local-asr) or choose another provider in 'tdotme setup'";
 use grammers_client::{Client, InvocationError};
 use serde_json::{Value, json};
 use std::{
@@ -147,6 +150,7 @@ impl App {
             "default_account":cfg.default_account,"tools":cfg.tools,"prefix":cfg.prefix,
             "restricted":cfg.restricted(),"allow_download":cfg.allow_download,"allow_upload":cfg.allow_upload,
             "speech":{
+                "local_asr":cfg!(feature="local-asr"),
                 "provider":if self.enabled("media") {cfg.speech_provider()} else {"off"},
                 "local_model":if cfg.speech_provider()=="local" {cfg.get("TELEGRAM_TRANSCRIBE_LOCAL_MODEL")} else {None},
                 "include_transcripts":cfg.flag("TELEGRAM_INCLUDE_TRANSCRIPTS",true),
