@@ -80,10 +80,10 @@ Never run a restored copy and its original against Telegram simultaneously. For 
 
 ## Update or uninstall
 
-`tdotme update --changelog` reads bundled notes. `tdotme update` checks GitHub for stable `tdotme-vX.Y.Z` releases. If there are no native assets yet, use the [source installation](setup.md#install-from-a-checkout).
+`tdotme update --changelog` reads bundled notes. `tdotme update` checks GitHub for stable `tdotme-vX.Y.Z` releases. For other platforms, use the [source installation](setup.md#install-from-a-checkout).
 
 - **Cargo.** Stop the server, then run `cargo install --locked --force --git https://github.com/kxddry/tdotme.git tdotme`. Use `cargo uninstall tdotme` to remove it.
-- **Standalone.** Once native builds are available, the [Bash](../install.sh) and [PowerShell](../install.ps1) installers download a platform binary and verify its SHA-256 digest. `TDOTME_VERSION=X.Y.Z` pins a version. Run `tdotme update --apply` after stopping any running instances. Use `bash install.sh --uninstall` or `.\install.ps1 -Uninstall` from the checkout with the same `TDOTME_BIN_DIR`. The scripts check the adjacent installation receipt before replacement or removal.
+- **Standalone.** The [Bash](../install.sh) and [PowerShell](../install.ps1) installers download a platform binary and verify its SHA-256 digest. `TDOTME_VERSION=X.Y.Z` pins a version. Run `tdotme update --apply` after stopping any running instances. Use `bash install.sh --uninstall` or `.\install.ps1 -Uninstall` from a checkout or release with the same `TDOTME_BIN_DIR`. The scripts check the adjacent installation receipt before replacement or removal.
 - **Docker.** Rebuild the image, stop the old container and start the new image with the same private volume.
 
 Before removing the executable, disconnect any registered client. `tdotme setup --disconnect codex` removes an unchanged Codex entry created by setup. Remove manually added entries in their clients. Uninstalling the binary leaves your profile, sessions and cached data in place. To retire an account, revoke its authorization in **Telegram → Settings → Devices**.

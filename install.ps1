@@ -1,6 +1,9 @@
-# .\install.ps1 [-Uninstall]  (TDOTME_VERSION=X.Y.Z pins a release)
-[CmdletBinding()]
-param([switch]$Uninstall)
+# .\install.ps1 [-NoSetup | -Uninstall]  (TDOTME_VERSION=X.Y.Z pins a release)
+[CmdletBinding(DefaultParameterSetName='Install')]
+param(
+    [Parameter(ParameterSetName='Install')][switch]$NoSetup,
+    [Parameter(ParameterSetName='Remove')][switch]$Uninstall
+)
 
 $ErrorActionPreference = 'Stop'
 $dir = $env:TDOTME_BIN_DIR
@@ -63,4 +66,14 @@ try {
     if (Test-Path -LiteralPath $tmpReceipt) { Remove-Item -LiteralPath $tmpReceipt }
 }
 Write-Host "Installed $dest"
-Write-Host "Run & '$dest' setup"
+if (($env:Path -split ';') -notcontains $dir) {
+    Write-Host "Add $dir to your user PATH to run tdotme by name."
+}
+if (!$existing -and !$NoSetup -and [Environment]::UserInteractive -and
+    ![Console]::IsInputRedirected -and ![Console]::IsOutputRedirected -and ![Console]::IsErrorRedirected) {
+    & $dest setup
+    if ($LASTEXITCODE -ne 0) { throw 'Installed tdotme, but setup did not finish.' }
+} else {
+    $escapedDest = $dest.Replace("'", "''")
+    Write-Host "To configure a client, run & '$escapedDest' setup"
+}

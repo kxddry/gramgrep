@@ -1,5 +1,18 @@
 # Connect Telegram to an MCP client
 
+## Install a native binary
+
+The [one-command installer](../README.md#quickstart) supports macOS and Linux with glibc on arm64 and x86_64, and Windows x64. You need neither Cargo nor Python. Video processing and audio extraction additionally use `ffmpeg` and `ffprobe`.
+
+| Platform | Default location | Install without signing in |
+| --- | --- | --- |
+| macOS and Linux | `~/.local/bin/tdotme` | `bash install.sh --no-setup` |
+| Windows | `%LOCALAPPDATA%\Programs\tdotme\tdotme.exe` | `.\install.ps1 -NoSetup` |
+
+Use the [release assets](https://github.com/kxddry/tdotme/releases/latest) to download and review either script first. Set `TDOTME_BIN_DIR` to an absolute directory to change the destination. The installer leaves shell profiles alone. If needed, add the printed directory to your user PATH.
+
+First-time installs open `tdotme setup` in an interactive terminal. Reinstalling a managed copy or running without a terminal skips the wizard. Run `tdotme setup` at any time to resume. For updates and removal, see [operations](operations.md#update-or-uninstall).
+
 ## Install from a checkout
 
 Use Git and the current stable Rust toolchain with Cargo.
@@ -15,7 +28,17 @@ If your shell cannot find `tdotme`, add Cargo's binary directory (usually `~/.ca
 
 ## Choose what the client can read
 
-**Read-only access includes all cloud chats, attachments and drafts on every connected account.** To accept that default, start with [sign-in](#sign-in). To limit access before the first sync, run `tdotme init`. It creates a private profile offline and preserves any existing file.
+**Read-only access includes all cloud chats, attachments and drafts on every connected account.** To accept that default, start with [sign-in](#sign-in). For a narrower scope, skip automatic setup with the flag above or the corresponding command below.
+
+```sh
+curl -fsSL https://github.com/kxddry/tdotme/releases/latest/download/install.sh | bash -s -- --no-setup
+```
+
+```powershell
+& ([scriptblock]::Create((Invoke-RestMethod https://raw.githubusercontent.com/kxddry/tdotme/main/install.ps1))) -NoSetup
+```
+
+Run `tdotme init` before signing in. It creates a private profile offline and preserves any existing file.
 
 For search and reading in one forum topic, edit `~/.config/tdotme/.env` using your own IDs.
 

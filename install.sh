@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bash install.sh [--uninstall]  (TDOTME_VERSION=X.Y.Z pins a release)
+# bash install.sh [--no-setup | --uninstall]  (TDOTME_VERSION=X.Y.Z pins a release)
 set -euo pipefail
 
 tdotme_sha256() {
@@ -45,9 +45,15 @@ main() (
     if [[ $# == 1 && $1 == --uninstall ]]; then
         rm -f -- "$dest" "$receipt"
         exit 0
-    elif [[ $# != 0 ]]; then
-        echo 'Usage: bash install.sh [--uninstall]' >&2
+    elif [[ $# != 0 && ! ( $# == 1 && $1 == --no-setup ) ]]; then
+        echo 'Usage: bash install.sh [--no-setup | --uninstall]' >&2
         exit 2
+    fi
+    setup=false
+    # A piped installer consumes stdin. Only prompt on a first install with
+    # a controlling terminal, and let the wizard read directly from it.
+    if [[ $# == 0 && ! -e "$dest" && -t 1 && -t 2 ]] && { true </dev/tty; } 2>/dev/null; then
+        setup=true
     fi
 
     case "$(uname -m)" in
@@ -83,6 +89,14 @@ main() (
     tdotme_check_destination "$dest" "$receipt"
     mv -f "$tmp/tdotme" "$dest"
     mv -f "$tmp/receipt" "$receipt"
-    printf 'Installed %s\nRun "%s" setup\n' "$dest" "$dest"
+    printf 'Installed %s\n' "$dest"
+    if [[ ":${PATH:-}:" != *":$dir:"* ]]; then
+        printf "To use tdotme in this shell, run\n  export PATH=%q:\"\$PATH\"\n" "$dir"
+    fi
+    if [[ "$setup" == true ]]; then
+        "$dest" setup </dev/tty
+    else
+        printf 'To configure a client, run\n  %q setup\n' "$dest"
+    fi
 )
 main "$@"

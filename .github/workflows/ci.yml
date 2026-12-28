@@ -66,6 +66,8 @@ jobs:
           ffmpeg -version
           ffprobe -version
       - run: cargo +stable test --locked
+        env:
+          RUST_BACKTRACE: "1"
       - name: Test Unix installer with local fixtures
         if: runner.os != 'Windows'
         shell: bash
@@ -96,7 +98,7 @@ jobs:
           mkdir -p "$TDOTME_BIN_DIR"
           expect_preserved
           rm -- "$exe"
-          source ./install.sh
+          source ./install.sh --no-setup
           source ./install.sh
           [[ "$(< "$fixture_receipt")" == "$hash" ]]
           expect_preserved
@@ -138,7 +140,7 @@ jobs:
           [void][IO.Directory]::CreateDirectory($env:TDOTME_BIN_DIR)
           Assert-TdotmePreserved
           Remove-Item -LiteralPath $exe
-          & .\install.ps1
+          & .\install.ps1 -NoSetup
           & .\install.ps1
           if ([IO.File]::ReadAllText($receipt) -cne $hash) { throw 'Wrong installation receipt' }
           Assert-TdotmePreserved
@@ -178,6 +180,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: tdotme-*
@@ -187,6 +192,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sha256sum tdotme-* > SHA256SUMS
+          assets=(
+            tdotme-aarch64-apple-darwin tdotme-x86_64-apple-darwin
+            tdotme-aarch64-unknown-linux-gnu tdotme-x86_64-unknown-linux-gnu
+            tdotme-x86_64-pc-windows-msvc.exe install.sh install.ps1
+          )
+          for asset in "${assets[@]}"; do test -s "$asset"; done
+          sha256sum "${assets[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes --latest SHA256SUMS tdotme-*
+            --verify-tag --latest --title "tdotme ${GITHUB_REF_NAME#tdotme-v}" \
+            --notes-file CHANGELOG.md SHA256SUMS "${assets[@]}"

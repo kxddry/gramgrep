@@ -2,6 +2,22 @@
 
 The first Rust edition of tdotme brings Telegram to AI agents through the Model Context Protocol. The server, account login, local index, HTTP proxy and diagnostics ship in one executable.
 
+## Install
+
+**macOS and Linux** (arm64 and x86_64, glibc on Linux)
+
+```sh
+curl -fsSL https://github.com/kxddry/tdotme/releases/latest/download/install.sh | bash
+```
+
+**Windows** (x64 PowerShell)
+
+```powershell
+& ([scriptblock]::Create((Invoke-RestMethod https://raw.githubusercontent.com/kxddry/tdotme/main/install.ps1)))
+```
+
+The installer checks the binary against `SHA256SUMS` and opens setup on a first interactive install. Have your Telegram [API ID and hash](https://my.telegram.org/apps) ready. Read-only access includes all cloud chats by default. To choose a smaller scope before login, [skip setup and configure the profile](https://github.com/kxddry/tdotme/blob/main/docs/setup.md#choose-what-the-client-can-read).
+
 ## For people upgrading
 
 This starts a new version line. The older Python releases used different session files, database schemas and installation tools. Keep their data separate. Start with a new profile, sign in with `tdotme setup` and reconnect your client. Native releases use tags of the form `tdotme-vX.Y.Z`.

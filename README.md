@@ -16,17 +16,26 @@ Search personal Telegram accounts, read the replies around a decision and inspec
 
 ## Quickstart
 
-Install from source with Git and stable Rust. Get an API ID and hash at [my.telegram.org/apps](https://my.telegram.org/apps).
+Get an API ID and hash at [my.telegram.org/apps](https://my.telegram.org/apps). Run one command in a private terminal. The installer downloads the native binary, checks its SHA-256 digest and opens setup on the first interactive install.
+
+**macOS or Linux** · Apple silicon, Intel and 64-bit ARM or x86 Linux with glibc
 
 ```sh
-cargo install --locked --git https://github.com/kxddry/tdotme.git tdotme
-tdotme setup
+curl -fsSL https://github.com/kxddry/tdotme/releases/latest/download/install.sh | bash
 ```
+
+**Windows** · x64 PowerShell
+
+```powershell
+& ([scriptblock]::Create((Invoke-RestMethod https://raw.githubusercontent.com/kxddry/tdotme/main/install.ps1)))
+```
+
+[Review Bash](install.sh) · [Review PowerShell](install.ps1) · [Download binaries](https://github.com/kxddry/tdotme/releases/latest) · [Build from source](docs/setup.md#install-from-a-checkout)
 
 Enter your credentials in the terminal, scan the QR code in **Telegram → Settings → Devices → Link Desktop Device**, then choose your MCP client. Use `tdotme setup --phone` for phone login.
 
 > [!IMPORTANT]
-> By default the client can read **all cloud chats** on connected accounts, including attachments and drafts. For a smaller scope, run `tdotme init` **before setup** and [allow specific chats or forum topics](docs/setup.md#choose-what-the-client-can-read). Keep credentials and session files private.
+> By default the client can read **all cloud chats** on connected accounts, including attachments and drafts. For a smaller scope, [skip setup and restrict access before login](docs/setup.md#choose-what-the-client-can-read). Keep credentials and session files private.
 
 | Client | Connect |
 | --- | --- |
