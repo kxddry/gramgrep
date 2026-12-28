@@ -2,6 +2,7 @@ mod clients;
 mod doctor;
 mod profile;
 mod server;
+mod setup;
 
 use std::path::{Path, PathBuf};
 
@@ -42,7 +43,7 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Sign in, check local files and connect an MCP client
+    /// Configure sign-in, access, sync, voice transcription and an MCP client
     Setup(Setup),
     /// Create a private profile without contacting Telegram
     Init,
@@ -86,6 +87,12 @@ enum Command {
 struct Setup {
     #[command(flatten)]
     login: Login,
+    /// Install and verify a local speech model without signing in (requires ffmpeg)
+    #[arg(long, group = "action", value_name = "ID", conflicts_with_all = ["account", "phone", "mode"])]
+    local_model: Option<String>,
+    /// Expected speech languages, e.g. ru,en or auto (default: keep the profile or auto)
+    #[arg(long, requires = "local_model", value_name = "CODES")]
+    languages: Option<String>,
     /// Print instructions for one client
     #[arg(long, value_enum, group = "action")]
     client: Option<Client>,
@@ -98,9 +105,9 @@ struct Setup {
     /// Remove an unchanged entry previously registered by tdotme
     #[arg(long, group = "action", value_name = "CLIENT", value_parser = ["codex", "all"])]
     disconnect: Option<String>,
-    /// Use proxy when several clients share a single HTTP server
-    #[arg(long, value_enum, default_value = "stdio")]
-    mode: Mode,
+    /// Use proxy when several clients share a single HTTP server (default stdio)
+    #[arg(long, value_enum)]
+    mode: Option<Mode>,
 }
 
 #[derive(Args)]
@@ -194,7 +201,7 @@ impl Cli {
             Command::Stop => server::stop(&Config::load(env)?.data_dir).await,
             Command::Init => profile::init(&profile_path(env)?),
             Command::Auth(login) => profile::auth(&profile_path(env)?, login).await,
-            Command::Setup(args) => profile::setup(&profile_path(env)?, args).await,
+            Command::Setup(args) => setup::run(&profile_path(env)?, args).await,
             Command::Config { client, mode } => clients::print(&profile_path(env)?, client, mode),
             Command::Proxy => {
                 let cfg = profile::proxy_config(&profile_path(env)?)?;

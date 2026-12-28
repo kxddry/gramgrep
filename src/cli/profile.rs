@@ -4,15 +4,11 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use tdotme::{Config, session, transport};
 use tempfile::NamedTempFile;
 
-use super::{
-    Login, Setup, TOKEN,
-    clients::{self, Client, Mode},
-    doctor,
-};
+use super::{Login, TOKEN};
 
 pub(super) fn private_dir(dir: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
@@ -116,7 +112,7 @@ fn publish(file: &Path, before: Option<&str>, tmp: NamedTempFile) -> Result<()> 
     if before.is_some() {
         ensure!(
             current(file)?.as_deref() == before,
-            "profile changed during sign-in, leaving it untouched"
+            "profile changed while editing, leaving it untouched"
         );
         tmp.persist(file).context("could not save the profile")?;
     } else {
@@ -143,8 +139,86 @@ pub(super) fn init(file: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) struct Edit<'a> {
+    file: &'a Path,
+    before: Option<String>,
+    contents: String,
+}
+
+impl<'a> Edit<'a> {
+    pub(super) fn open(file: &'a Path) -> Result<Self> {
+        // Model installation can write below this directory before stage().
+        ensure!(
+            !file.parent().is_some_and(Path::is_symlink),
+            "expected a real profile directory"
+        );
+        let before = current(file)?;
+        let contents = before.clone().unwrap_or_else(template);
+        Ok(Self {
+            file,
+            before,
+            contents,
+        })
+    }
+
+    pub(super) fn config(&self) -> Result<Config> {
+        Config::from_profile_str(&self.contents, self.file)
+    }
+
+    pub(super) fn exists(&self) -> bool {
+        self.before.is_some()
+    }
+
+    // Replace every assignment to a changed key, including stale secrets and
+    // shadowed selectors. Let the profile parser identify multiline records.
+    pub(super) fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        let parse = |text: &str| {
+            mise_dotenv::parse(text, false, [])
+                .map_err(|_| anyhow::anyhow!("invalid environment file"))
+        };
+        let mut expected = parse(&self.contents)?;
+        let current = expected.iter().rev().find(|(k, _)| k == key);
+        if current.map_or("", |(_, v)| v.as_str()) == value {
+            return Ok(());
+        }
+        expected.retain(|(k, _)| k != key);
+        let mut result = String::new();
+        let mut record = String::new();
+        for line in self.contents.split_inclusive('\n') {
+            record.push_str(line);
+            if let Ok(pairs) = parse(&record) {
+                if !pairs.iter().any(|(k, _)| k == key) {
+                    result.push_str(&record);
+                }
+                record.clear();
+            }
+        }
+        if !value.is_empty() {
+            append(&mut result, key, &mise_dotenv::render_value(value)?);
+            expected.push((key.to_owned(), value.to_owned()));
+        }
+        ensure!(
+            record.is_empty() && parse(&result)? == expected,
+            "could not safely edit the profile"
+        );
+        self.contents = result;
+        Ok(())
+    }
+
+    pub(super) fn save(self) -> Result<()> {
+        if self.before.as_deref() != Some(&self.contents) {
+            publish(
+                self.file,
+                self.before.as_deref(),
+                stage(self.file, &self.contents)?,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 fn append(content: &mut String, key: &str, value: &str) {
-    if !content.ends_with('\n') {
+    if !content.is_empty() && !content.ends_with('\n') {
         content.push('\n');
     }
     content.push_str(&format!("{key}={value}\n"));
@@ -175,7 +249,7 @@ fn add_account(content: &mut String, cfg: &Config, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn prompt(text: &str) -> Result<String> {
+pub(super) fn prompt(text: &str) -> Result<String> {
     eprint!("{text}");
     io::stderr().flush()?;
     let mut line = String::new();
@@ -215,7 +289,7 @@ fn credentials(content: &mut String, cfg: &Config, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn interactive() -> bool {
+pub(super) fn interactive() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
 }
 
@@ -225,16 +299,15 @@ pub(super) async fn auth(file: &Path, login: Login) -> Result<()> {
         "run 'tdotme auth' in a private terminal to sign in"
     );
     private_dir(file.parent().context("missing profile directory")?)?;
-    let before = current(file)?;
-    let mut contents = before.clone().unwrap_or_else(template);
-    let cfg = Config::from_profile_str(&contents, file)?;
+    let mut edit = Edit::open(file)?;
+    let cfg = edit.config()?;
     let label = login.account.as_deref().unwrap_or(&cfg.default_account);
     eprintln!("Signing in to '{label}' using {}.", file.display());
-    add_account(&mut contents, &cfg, label)?;
-    credentials(&mut contents, &cfg, label)?;
+    add_account(&mut edit.contents, &cfg, label)?;
+    credentials(&mut edit.contents, &cfg, label)?;
     // Keep newly entered credentials in memory until login completes. Ctrl+C
     // during a QR or password prompt must not leave a partial profile on disk.
-    let candidate = Config::from_profile_str(&contents, file)?;
+    let candidate = edit.config()?;
     ensure!(
         candidate.labels.iter().any(|s| s == label),
         "account missing from the new profile"
@@ -251,9 +324,7 @@ pub(super) async fn auth(file: &Path, login: Login) -> Result<()> {
         None
     };
     session::login(&candidate, label, phone.as_deref()).await?;
-    if before.as_deref() != Some(contents.as_str()) {
-        publish(file, before.as_deref(), stage(file, &contents)?)?;
-    }
+    edit.save()?;
     eprintln!("Signed in to '{label}'.");
     Ok(())
 }
@@ -262,85 +333,19 @@ pub(super) async fn auth(file: &Path, login: Login) -> Result<()> {
 // process variables must not redirect a bearer token to a different port.
 pub(super) fn proxy_config(file: &Path) -> Result<Config> {
     let cfg = Config::profile(file)?;
-    transport::validate_http_token(&cfg)?;
+    validate_proxy(&cfg)?;
+    Ok(cfg)
+}
+
+pub(super) fn validate_proxy(cfg: &Config) -> Result<()> {
+    transport::validate_http_token(cfg)?;
     ensure!(
         cfg.get("MCP_HOST")
             .is_none_or(|host| matches!(host, "127.0.0.1" | "::1" | "[::1]")
                 || host.eq_ignore_ascii_case("localhost")),
         "proxy requires a loopback MCP_HOST"
     );
-    Ok(cfg)
-}
-
-pub(super) async fn setup(file: &Path, args: Setup) -> Result<()> {
-    if args.list_clients {
-        clients::list();
-        return Ok(());
-    }
-    if args.disconnect.is_some() {
-        return clients::change(file, None).await;
-    }
-    let existing = current(file)?.is_some();
-    let sign_in = if existing {
-        let cfg = Config::profile(file)?;
-        let label = args
-            .login
-            .account
-            .as_deref()
-            .unwrap_or(&cfg.default_account);
-        !cfg.labels.iter().any(|s| s == label) || !cfg.session_path(label).try_exists()?
-    } else {
-        true
-    };
-    if sign_in {
-        if args.connect.is_some() && !interactive() {
-            bail!("sign in with 'tdotme setup' before connecting a client");
-        }
-        auth(file, args.login).await?;
-    }
-    let cfg = Config::profile(file)?;
-    doctor::check_profile(&cfg)?;
-    if !cfg.restricted() {
-        eprintln!(
-            "The client can read all cloud chats. Limit access with TELEGRAM_ALLOWED_CHAT_IDS."
-        );
-    }
-    if cfg.tools.contains("draft") {
-        eprintln!("The client can save, replace and clear Telegram drafts.");
-    }
-    match args.mode {
-        Mode::Proxy => {
-            proxy_config(file)?;
-            eprintln!(
-                "Start 'tdotme serve --transport http' with this profile before connecting clients."
-            );
-        }
-        Mode::Stdio => eprintln!("Use one stdio client at a time for this profile."),
-    }
-    if args.connect.is_some() {
-        return clients::change(file, Some(args.mode)).await;
-    }
-    let client = match args.client {
-        Some(client) => client,
-        None if interactive() => {
-            clients::list();
-            let reply = prompt("Client [all]: ")?;
-            if reply.is_empty() {
-                Client::All
-            } else {
-                let selected = clients::parse(&reply)?;
-                if selected == Client::Codex {
-                    let reply = prompt("Register tdotme in your Codex configuration now? [y/N] ")?;
-                    if matches!(reply.to_ascii_lowercase().as_str(), "y" | "yes") {
-                        return clients::change(file, Some(args.mode)).await;
-                    }
-                }
-                selected
-            }
-        }
-        None => Client::All,
-    };
-    clients::print(file, client, args.mode)
+    Ok(())
 }
 
 #[cfg(test)]
