@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bash install.sh [--no-setup | --uninstall]  (TDOTME_VERSION=X.Y.Z pins a release)
+# bash install.sh [--local-asr] [--no-setup] | --uninstall  (TDOTME_VERSION=X.Y.Z pins a release)
 set -euo pipefail
 
 tdotme_sha256() {
@@ -13,7 +13,7 @@ tdotme_sha256() {
 }
 
 tdotme_check_destination() {
-    local dest="$1" receipt="$2" digest
+    local dest="$1" receipt="$2" digest record size
     if [[ -L "$dest" || -L "$receipt" ]]; then
         echo "Refusing a linked installation or receipt: $dest" >&2
         exit 1
@@ -21,11 +21,15 @@ tdotme_check_destination() {
     if [[ ! -e "$dest" && ! -e "$receipt" ]]; then
         return
     fi
-    if [[ -f "$dest" && -f "$receipt" && "$(wc -c < "$receipt")" -eq 64 ]]; then
+    if [[ -f "$dest" && -f "$receipt" ]]; then
+        size="$(wc -c < "$receipt")" || exit 1
         digest="$(tdotme_sha256 "$dest")" || exit 1
-        if [[ "$digest" == "$(< "$receipt")" ]]; then
-            return
-        fi
+        for record in "$digest" "$digest  local-asr"; do
+            if [[ "$size" -eq ${#record} && "$(< "$receipt")" == "$record" ]]; then
+                printf '%s' "$record"
+                return
+            fi
+        done
     fi
     echo "Unmanaged or changed installation, leaving $dest and $receipt untouched" >&2
     exit 1
@@ -41,18 +45,24 @@ main() (
         echo "Unsafe installation path: $dest" >&2
         exit 1
     fi
-    tdotme_check_destination "$dest" "$receipt"
+    previous="$(tdotme_check_destination "$dest" "$receipt")" || exit 1
     if [[ $# == 1 && $1 == --uninstall ]]; then
         rm -f -- "$dest" "$receipt"
         exit 0
-    elif [[ $# != 0 && ! ( $# == 1 && $1 == --no-setup ) ]]; then
-        echo 'Usage: bash install.sh [--no-setup | --uninstall]' >&2
-        exit 2
     fi
+    local_asr=false
+    no_setup=false
+    for opt in "$@"; do
+        case "$opt" in
+            --local-asr) local_asr=true ;;
+            --no-setup) no_setup=true ;;
+            *) echo 'Usage: bash install.sh [--local-asr] [--no-setup] | --uninstall' >&2; exit 2 ;;
+        esac
+    done
     setup=false
     # A piped installer consumes stdin. Only prompt on a first install with
     # a controlling terminal, and let the wizard read directly from it.
-    if [[ $# == 0 && ! -e "$dest" && -t 1 && -t 2 ]] && { true </dev/tty; } 2>/dev/null; then
+    if [[ "$no_setup" == false && ! -e "$dest" && -t 1 && -t 2 ]] && { true </dev/tty; } 2>/dev/null; then
         setup=true
     fi
 
@@ -67,6 +77,11 @@ main() (
         *) echo 'Use install.ps1 on Windows' >&2; exit 1 ;;
     esac
     asset="tdotme-$arch-$target"
+    suffix=''
+    if [[ "$local_asr" == true || "$previous" == *'  local-asr' ]]; then
+        asset="tdotme-local-$arch-$target"
+        suffix='  local-asr'
+    fi
     releases=https://github.com/kxddry/tdotme/releases
     base="$releases/latest/download"
     if [[ -n ${TDOTME_VERSION:-} ]]; then
@@ -85,8 +100,9 @@ main() (
     actual="$(tdotme_sha256 "$tmp/tdotme")"
     [[ "$actual" == "$expected" ]] || { echo 'Checksum mismatch' >&2; exit 1; }
     chmod 755 "$tmp/tdotme"
-    printf '%s' "$expected" > "$tmp/receipt"
-    tdotme_check_destination "$dest" "$receipt"
+    printf '%s%s' "$expected" "$suffix" > "$tmp/receipt"
+    current="$(tdotme_check_destination "$dest" "$receipt")" || exit 1
+    [[ "$current" == "$previous" ]] || { echo 'Installation changed during download' >&2; exit 1; }
     mv -f "$tmp/tdotme" "$dest"
     mv -f "$tmp/receipt" "$receipt"
     printf 'Installed %s\n' "$dest"

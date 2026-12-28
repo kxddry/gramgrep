@@ -20,6 +20,9 @@ const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const RELEASES: &str = "https://api.github.com/repos/kxddry/tdotme/releases?per_page=100";
 const METADATA_LIMIT: usize = 16 << 20;
 const BINARY_LIMIT: usize = 128 << 20;
+const LOCAL_ASR: bool = cfg!(feature = "local-asr");
+// install.sh uses the suffix to keep the selected build on a reinstall.
+const RECEIPT_SUFFIX: &str = if LOCAL_ASR { "  local-asr" } else { "" };
 
 #[derive(Deserialize)]
 struct Release {
@@ -117,9 +120,16 @@ pub(crate) async fn daily(app: App) {
 
 fn artifact() -> Result<String> {
     use std::env::consts::{ARCH, EXE_SUFFIX, OS};
+    ensure!(
+        !cfg!(feature = "tinyasr"),
+        "update TinyASR builds from source with --features tinyasr"
+    );
     let platform = match OS {
         "macos" => "apple-darwin",
         "linux" if cfg!(target_env = "gnu") => "unknown-linux-gnu",
+        "windows" if LOCAL_ASR => {
+            anyhow::bail!("update Windows local ASR builds from source with --features local-asr")
+        }
         "windows" if ARCH == "x86_64" => "pc-windows-msvc",
         _ => anyhow::bail!("no native release for this target"),
     };
@@ -127,7 +137,8 @@ fn artifact() -> Result<String> {
         matches!(ARCH, "aarch64" | "x86_64"),
         "unsupported architecture"
     );
-    Ok(format!("tdotme-{ARCH}-{platform}{EXE_SUFFIX}"))
+    let name = if LOCAL_ASR { "tdotme-local" } else { "tdotme" };
+    Ok(format!("{name}-{ARCH}-{platform}{EXE_SUFFIX}"))
 }
 
 fn checksum<'a>(manifest: &'a str, asset: &str) -> Result<&'a str> {
@@ -160,13 +171,16 @@ fn installation_receipt(exe: &Path) -> Result<Option<PathBuf>> {
         result => result?,
     };
     ensure!(
-        info.is_file() && info.len() == 64 && exe.symlink_metadata()?.is_file(),
+        info.is_file()
+            && info.len() == 64 + RECEIPT_SUFFIX.len() as u64
+            && exe.symlink_metadata()?.is_file(),
         "invalid tdotme installation or receipt"
     );
     let mut digest = Sha256::new();
     io::copy(&mut fs::File::open(exe)?, &mut digest)?;
     ensure!(
-        fs::read_to_string(&receipt)? == hex::encode(digest.finalize()),
+        fs::read_to_string(&receipt)?
+            == format!("{}{RECEIPT_SUFFIX}", hex::encode(digest.finalize())),
         "tdotme binary differs from its installation receipt, leaving it untouched"
     );
     Ok(Some(receipt))
@@ -177,6 +191,7 @@ pub async fn cli(apply: bool, changelog: bool) -> Result<()> {
         print!("{CHANGELOG}");
         return Ok(());
     }
+    let asset = apply.then(artifact).transpose()?;
     let client = Client::builder()
         .https_only(true)
         .timeout(Duration::from_secs(120))
@@ -186,10 +201,12 @@ pub async fn cli(apply: bool, changelog: bool) -> Result<()> {
         return Ok(());
     };
     println!("tdotme {CURRENT}, latest {latest}");
-    if !apply || latest <= Version::parse(CURRENT)? {
+    let Some(asset) = asset else {
+        return Ok(());
+    };
+    if latest <= Version::parse(CURRENT)? {
         return Ok(());
     }
-    let asset = artifact()?;
     let base = format!(
         "{}/releases/download/tdotme-v{latest}",
         env!("CARGO_PKG_REPOSITORY")
@@ -229,7 +246,7 @@ pub async fn cli(apply: bool, changelog: bool) -> Result<()> {
         let mut tmp = tempfile::NamedTempFile::new_in(
             path.parent().context("missing installation directory")?,
         )?;
-        tmp.write_all(hash.as_bytes())?;
+        write!(tmp, "{hash}{RECEIPT_SUFFIX}")?;
         tmp.as_file().sync_all()?;
         Some((tmp, path))
     } else {
@@ -245,6 +262,29 @@ pub async fn cli(apply: bool, changelog: bool) -> Result<()> {
 }
 
 #[test]
+fn updater_preserves_the_compiled_speech_features() -> Result<()> {
+    use std::env::consts::ARCH;
+    if cfg!(feature = "tinyasr") || cfg!(all(windows, feature = "local-asr")) {
+        assert!(artifact().is_err());
+    } else if cfg!(windows) && ARCH == "x86_64" {
+        assert_eq!(artifact()?, "tdotme-x86_64-pc-windows-msvc.exe");
+    } else if matches!(ARCH, "aarch64" | "x86_64")
+        && cfg!(any(
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        ))
+    {
+        let prefix = if cfg!(feature = "local-asr") {
+            "tdotme-local"
+        } else {
+            "tdotme"
+        };
+        assert!(artifact()?.starts_with(&format!("{prefix}-{ARCH}-")));
+    }
+    Ok(())
+}
+
+#[test]
 fn installer_receipt_is_optional_and_bound_to_the_binary() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let exe = dir
@@ -253,7 +293,11 @@ fn installer_receipt_is_optional_and_bound_to_the_binary() -> Result<()> {
     let receipt = dir.path().join(".tdotme.sha256");
     fs::write(&exe, "original")?;
     assert_eq!(installation_receipt(&exe)?, None);
-    fs::write(&receipt, hex::encode(Sha256::digest("original")))?;
+    let hash = hex::encode(Sha256::digest("original"));
+    let other = if LOCAL_ASR { "" } else { "  local-asr" };
+    fs::write(&receipt, format!("{hash}{other}"))?;
+    assert!(installation_receipt(&exe).is_err());
+    fs::write(&receipt, format!("{hash}{RECEIPT_SUFFIX}"))?;
     assert_eq!(installation_receipt(&exe)?.as_ref(), Some(&receipt));
     fs::write(&exe, "replaced")?;
     assert!(installation_receipt(&exe).is_err());
