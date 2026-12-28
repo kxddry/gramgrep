@@ -7,6 +7,14 @@ use std::{
 };
 
 #[cfg(any(unix, windows))]
+fn download_base(cfg: &Config) -> &Path {
+    match cfg.get("TELEGRAM_DOWNLOAD_SUBDIR") {
+        None | Some(".") => Path::new(""),
+        Some(base) => Path::new(base),
+    }
+}
+
+#[cfg(any(unix, windows))]
 fn reserved_paths(cfg: &Config) -> impl Iterator<Item = PathBuf> + '_ {
     let files = [
         "TG_ENV_FILE",
@@ -194,7 +202,7 @@ mod platform {
             );
             relative(Path::new(name))?;
             let root = &roots(cfg)?[0];
-            let base = Path::new(cfg.get("TELEGRAM_DOWNLOAD_SUBDIR").unwrap_or(""));
+            let base = download_base(cfg);
             relative(base)?;
             relative(Path::new(subdir))?;
             let rel = base.join(subdir);
@@ -352,4 +360,70 @@ pub use windows::{Stage, upload};
 #[cfg(not(any(unix, windows)))]
 pub fn upload(_: &Config, _: &str) -> Result<File> {
     anyhow::bail!("UPLOAD_DISABLED: descriptor sandbox unavailable")
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+    use std::{fs, io::Write};
+
+    fn config(root: &Path, base: &str) -> Result<Config> {
+        Config::from_values(
+            [
+                ("TELEGRAM_ALLOWED_ROOTS".into(), root.display().to_string()),
+                ("TELEGRAM_DOWNLOAD_SUBDIR".into(), base.into()),
+                ("TELEGRAM_EXPOSED_TOOLS".into(), "media".into()),
+            ]
+            .into(),
+            &root.join("settings.env"),
+        )
+    }
+
+    fn check_download(base: &str, subdir: &str, expected: &str) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let cfg = config(root, base)?;
+        let mut stage = Stage::new(&cfg, subdir, "media.bin")?;
+        stage.file.write_all(b"sample")?;
+        let path = stage.commit(&cfg)?;
+        assert_eq!(path.canonicalize()?, root.join(expected).canonicalize()?);
+        assert_eq!(fs::read(path)?, b"sample");
+        Ok(())
+    }
+
+    #[test]
+    fn dot_downloads_to_root() -> Result<()> {
+        check_download(".", "", "media.bin")
+    }
+
+    #[test]
+    fn dot_preserves_request_subdir() -> Result<()> {
+        check_download(".", "chat/audio", "chat/audio/media.bin")
+    }
+
+    #[test]
+    fn empty_and_nested_download_bases() -> Result<()> {
+        check_download("", "chat", "chat/media.bin")?;
+        check_download("telegram/files", "chat", "telegram/files/chat/media.bin")
+    }
+
+    #[test]
+    fn rejects_escapes_in_download_base_and_request() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        fs::create_dir(&root)?;
+        let cfg = config(&root, ".")?;
+        for path in ["../outside", r"..\outside", dir.path().to_str().unwrap()] {
+            assert!(Stage::new(&cfg, path, "media.bin").is_err(), "{path}");
+            let invalid = config(&root, path)?;
+            assert!(Stage::new(&invalid, "", "media.bin").is_err(), "{path}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path(), root.join("link"))?;
+            assert!(Stage::new(&cfg, "link/outside", "media.bin").is_err());
+        }
+        assert!(!dir.path().join("outside").exists());
+        Ok(())
+    }
 }

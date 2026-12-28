@@ -216,7 +216,7 @@ impl Stage {
         );
         component(name.as_ref())?;
         let root = &roots(cfg)?[0];
-        let base = Path::new(cfg.get("TELEGRAM_DOWNLOAD_SUBDIR").unwrap_or(""));
+        let base = download_base(cfg);
         relative(base)?;
         relative(Path::new(subdir))?;
         let rel = base.join(subdir);
