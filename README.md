@@ -102,7 +102,7 @@ Check `data.results.context`, `data.errors` and `meta.truncated`. One MCP call c
 - **Limit tool discovery.** The full 15-tool catalog fits in 14.5 KiB of compact JSON. Set `TELEGRAM_EXPOSED_TOOLS=search,messages,batch` to advertise just those tools and `health`.
 - **Choose live or local data.** Use `search` for live Telegram results. Use `sql` for joins, counts and full-text search across cached messages and voice transcripts. Check coverage before counting. The mirror retains 90 days by default and can be incomplete.
 - **Read only what changed.** Resume `wait` with a cursor or fetch new messages from up to 20 chats using per-chat offsets. Track each message by account, chat and message ID.
-- **Transcribe voice notes.** Choose [local models or a cloud provider](docs/voice.md) in `tdotme setup`. Use `media` with `action="transcribe"` without Telegram Premium or a download directory.
+- **Transcribe voice notes.** Use `media` with `action="transcribe"` and your OpenAI-compatible provider without Premium or file export. [Local models](docs/voice.md) require a separate opt-in build.
 - **Inspect attachments selectively.** Read metadata, preview documents, view a contact sheet or request one frame from a video. Video decoding and audio extraction use optional FFmpeg tools.
 
 ## Choose the tools your agent gets

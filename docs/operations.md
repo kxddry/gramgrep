@@ -49,7 +49,7 @@ Launch `tdotme serve --offline --transport stdio --env-file /absolute/path/to/re
 
 ## Docker
 
-Build from a checkout. Add `--build-arg WITH_FFMPEG=true` to include video processing, audio extraction and [local voice recognition](voice.md). Run `setup --local-model gigaam-v4 --languages ru,en --env-file /data/tdotme.env` with that image and the same private volume to install a model.
+Build from a checkout. The default image supports OpenAI-compatible speech and Telegram Premium. Add `--build-arg WITH_FFMPEG=true` for video processing and audio extraction. To include [local speech](voice.md) and FFmpeg, build with `--build-arg WITH_LOCAL_ASR=true`. With that image and the same private volume, explicitly install and select a model using `setup --local-model parakeet_ultra --languages ru,en --env-file /data/tdotme.env`.
 
 ```sh
 docker build -t tdotme .
@@ -83,7 +83,7 @@ Never run a restored copy and its original against Telegram simultaneously. For 
 `tdotme update --changelog` reads bundled notes. `tdotme update` checks GitHub for stable `tdotme-vX.Y.Z` releases. For other platforms, use the [source installation](setup.md#install-from-a-checkout).
 
 - **Cargo.** Stop the server, then run `cargo install --locked --force --git https://github.com/kxddry/tdotme.git tdotme`. Use `cargo uninstall tdotme` to remove it.
-- **Standalone.** The [Bash](../install.sh) and [PowerShell](../install.ps1) installers download a platform binary and verify its SHA-256 digest. `TDOTME_VERSION=X.Y.Z` pins a version. Run `tdotme update --apply` after stopping any running instances. Use `bash install.sh --uninstall` or `.\install.ps1 -Uninstall` from a checkout or release with the same `TDOTME_BIN_DIR`. The scripts check the adjacent installation receipt before replacement or removal.
+- **Standalone.** The [Bash](../install.sh) and [PowerShell](../install.ps1) installers download a platform binary and verify its SHA-256 digest. `TDOTME_VERSION=X.Y.Z` pins a version. Run `tdotme update --apply` after stopping any running instances. Use `bash install.sh --uninstall` or `.\install.ps1 -Uninstall` from a checkout or release with the same `TDOTME_BIN_DIR`. The scripts check the adjacent installation receipt before replacement or removal. The Bash installer and updater preserve the local speech variant. To switch back, choose another provider first, uninstall and reinstall the standard binary.
 - **Docker.** Rebuild the image, stop the old container and start the new image with the same private volume.
 
 Before removing the executable, disconnect any registered client. `tdotme setup --disconnect codex` removes an unchanged Codex entry created by setup. Remove manually added entries in their clients. Uninstalling the binary leaves your profile, sessions and cached data in place. To retire an account, revoke its authorization in **Telegram → Settings → Devices**.

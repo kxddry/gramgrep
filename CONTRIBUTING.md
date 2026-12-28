@@ -4,7 +4,7 @@ For a bug report, include the output of `tdotme --version`, your OS, the transpo
 
 ## Run locally
 
-Use stable Rust with Cargo, rustfmt, Clippy, CMake and a C++ toolchain. Install ShellCheck for the Bash installer and both `ffmpeg` and `ffprobe` for media tests. Run these commands from a checkout.
+Use stable Rust with Cargo, rustfmt and Clippy. For `--features local-asr`, add CMake and a C++ toolchain. Install ShellCheck for the Bash installer and both `ffmpeg` and `ffprobe` for media tests. Run these commands from a checkout.
 
 ```sh
 cargo fmt --all -- --check

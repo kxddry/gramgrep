@@ -15,7 +15,7 @@ First-time installs open `tdotme setup` in an interactive terminal. Reinstalling
 
 ## Install from a checkout
 
-Use Git, stable Rust with Cargo, CMake and a C++ toolchain. The native speech library builds with the executable.
+Use Git and stable Rust with Cargo. The [optional local speech build](voice.md#optional-local-speech) also needs CMake and a C++ toolchain.
 
 ```sh
 git clone https://github.com/kxddry/tdotme.git
@@ -59,7 +59,7 @@ TELEGRAM_EXPOSED_TOOLS=search,messages
 4. Review chat access and tools, synchronization, [Voice transcription](voice.md) and the MCP client and transport. Each group starts with a yes/no question. Skip a group to keep its current values. You can defer sign-in and install a model first.
 5. For a selected client, setup prints the configuration or offers to register Codex. Run setup again to change a group. Restart your server when you want the updated settings to take effect.
 
-Without a terminal, setup retains its existing client configuration behavior and needs an authenticated profile for client setup. The standalone `setup --local-model` option works without a session. `--list-clients`, `--client`, `--connect` and `--disconnect` skip the settings wizard.
+Without a terminal, setup retains its existing client configuration behavior and needs an authenticated profile for client setup. In a local speech build, the standalone `setup --local-model` option works without a session. `--list-clients`, `--client`, `--connect` and `--disconnect` skip the settings wizard.
 
 Keep credentials and codes private. To sign in without configuring a client, use `tdotme auth` or `tdotme auth --phone`.
 

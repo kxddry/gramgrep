@@ -1,35 +1,46 @@
 # Voice transcription
 
-Run `tdotme setup` in a private terminal, skip any unrelated groups and choose **Voice transcription**. Choose `local` for offline recognition, `external` for an OpenAI-compatible endpoint, `telegram` for Premium recognition while reading, or `off` to stop new transcription. Enter keeps the current mode. You can install a model before signing in.
+## OpenAI and Telegram
 
-For a headless server with Russian and English messages, install FFmpeg and run the following command using the same profile and filesystem as the server.
+The standard build includes OpenAI-compatible transcription and Telegram Premium. It has no local inference engine or model downloads. Existing profiles with a speech API key keep using their configured endpoint and model. Telegram Ogg voice notes can go directly to the configured endpoint without FFmpeg, a download directory or Premium.
+
+To set up a new profile, run `tdotme setup` in a private terminal, open **Voice transcription**, choose `external`, verify the service URL and enter the key at the hidden prompt. Choose `telegram` for Premium recognition on read, or `off` to stop new transcription. Enter keeps the current settings. Full inspection and explicit recognition can incur external provider fees.
+
+## Optional local speech
+
+On Linux or macOS choose the separate `tdotme-local-<target>` release with `bash install.sh --local-asr` when available. The installer and self-updater preserve that choice. For a build from source, including Windows, use Git, stable Rust, CMake and a C++ toolchain.
 
 ```sh
-tdotme setup --env-file "$HOME/.config/tdotme/.env" --local-model gigaam-v4 --languages ru,en
+cargo build --release --locked --features local-asr
+target/release/tdotme setup
 ```
 
-This standalone action installs only the selected model, sets local recognition and turns off Telegram recognition on read. Switching providers clears incompatible background rules. A key left in the profile cannot trigger an upload in local mode. Restart your server when ready. The running process keeps its original settings. Check for environment overrides, especially `TG_DATA_DIR`, and inspect `health.data.speech`.
+Install FFmpeg on the server. In **Voice transcription**, choose `local`, enter the expected languages, choose a model and confirm its download. The local build keeps using your existing provider until you change it. Skipping the group or declining the download preserves the voice settings. To install a model directly without a terminal or Telegram login, pass the model ID and language codes.
 
-## Choose a model
+```sh
+tdotme setup --env-file "$HOME/.config/tdotme/.env" --local-model parakeet_ultra --languages ru,en
+```
 
-Enter one language code, multiple comma-separated codes or `auto`. The wizard filters out incompatible models, marks a recommendation and keeps a compatible previous selection as the default. Pick the ID explicitly to override it.
+This command explicitly installs and selects one model, and turns off Telegram recognition on read. Switching providers clears incompatible background rules. A key left in the profile cannot trigger an upload in local mode. Restart your server when ready. Check for environment overrides, especially `TG_DATA_DIR`. In `health.data.speech`, `local_asr` reports build support and `provider` reports what media requests actually use.
 
-| ID | Download | Use it for |
+## Local catalog
+
+The [catalog](../src/models/catalog.rs) uses [Hex 3.9.1's pinned files](https://github.com/anomalyco/hex/blob/v3.9.1/src/transcription/artifacts.rs), [language hints](https://github.com/anomalyco/hex/blob/v3.9.1/src/transcription/definitions.rs) and [language-specific choices](https://github.com/anomalyco/hex/blob/v3.9.1/src/transcription/models.rs#L239-L322). For Auto and mixed European speech, tdotme offers [VoiceInk's Parakeet Ultra pick](https://tryvoiceink.com/docs/recommended-models) first. Hex lists Ultra under Labs. See the [Hex license](../src/models/HEX-LICENSE).
+
+| ID | Download | Language selection and weights |
 | --- | ---: | --- |
-| `gigaam-v4` | 243.3 MiB | Russian, English or a combination. The usual recommendation for `ru` and `ru,en`. Includes punctuation. |
-| `base.en` | 57.0 MiB | English only. Select `en` explicitly. |
-| `base` | 56.9 MiB | Multilingual speech on a small CPU server. Expect more errors. |
-| `small` | 181.3 MiB | Multilingual speech with a moderate CPU and RAM budget. |
-| `turbo` | 547.4 MiB | Whisper Large v3 Turbo for a larger language mix, recommended for auto on Apple silicon. Highest memory demand here. |
-| `tinyasr` | 33.7 MiB | Optional build. English, Russian and Ukrainian in one pack with Silero VAD. Useful on a small server or for Ukrainian. |
+| `parakeet_ultra` | 706.1 MiB | Auto or a mix such as `ru,en`. [Moondream's Parakeet Ultra](https://huggingface.co/handy-computer/parakeet-ultra-gguf) covers 25 European languages. CC BY 4.0. |
+| `parakeet_v3` | 705.3 MiB | [NVIDIA Parakeet TDT v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), the same 25 languages. CC BY 4.0. |
+| `parakeet_unified_en` | 697.5 MiB | English only (`en`). [NVIDIA Open Model License](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf). |
+| `gigaam_v3` | 261.0 MiB | Russian only (`ru`). [GigaAM v3 E2E](https://huggingface.co/handy-computer/gigaam-v3-e2e-rnnt-gguf), MIT. |
+| `cohere_transcribe_2_nano` | 503.3 MiB | [Cohere Transcribe 2 Nano](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf), 14 languages including Arabic, Japanese and Chinese. Apache 2.0. |
+| `cohere_transcribe_2` | 2243.4 MiB | [Cohere Transcribe 2](https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf), the larger model for the same 14 languages. Apache 2.0. |
+| `qwen3_asr_06_b` | 811.0 MiB | [Qwen3-ASR 0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B), 30 languages. Text only in this runtime. Apache 2.0. |
+| `tinyasr` | 33.7 MiB | Separate source feature. English, Russian and Ukrainian with Silero VAD. GPL-3.0-or-later. |
 
-The default build uses [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp/tree/v0.6.0) via its [Rust bindings](https://docs.rs/transcribe-cpp/0.6.0/transcribe_cpp/). It runs on CPU on Linux and supports Metal on macOS. [GigaAM v4](https://huggingface.co/ai-sage/GigaAM-v4) uses [Q8_0 GGUF](https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf). [Whisper](https://github.com/openai/whisper#available-models-and-languages) uses [quantized GGML files](https://huggingface.co/ggerganov/whisper.cpp). Both model families have MIT-licensed weights. No Python runtime, model server or GUI is required.
+The wizard lists models that cover every selected language. Parakeet v3 and Ultra infer speech from the recording. A list such as `ru,en` filters the menu and leaves automatic recognition enabled. A single language supplies a hint to models that accept one. If a previous local model is unavailable, choose a new one in setup. Existing `gigaam-v4` profiles can still run with their installed weights. A missing model never causes a silent switch to another provider.
 
-A single code supplies a language hint. Several codes guide the choice of model. Whisper detects the dominant language and may normalize short foreign phrases into it. GigaAM v4 uses its bilingual mode for `ru,en`. TinyASR evaluates candidate languages per speech fragment in the pinned crate. No model guarantees exact switches within a sentence. Check names, numbers and short code switches against the recording where possible.
-
-Models load lazily. One server holds one model and serializes local jobs. Each job uses up to four CPU threads. The 25 MiB input limit also applies to local requests. Decoding is limited to one hour of mono 16 kHz audio, about 220 MiB of float samples at the limit, plus decoder buffers and model memory. On a small server start with short clips. For longer jobs tune `TELEGRAM_TOOL_TIMEOUT_SECONDS` (default 55) and the MCP client's timeout. Video extraction also needs `ffprobe`.
-
-For scale, the release test below ran on macOS arm64 (Apple M6) with a 78-second synthetic Russian/English Ogg/Opus message. In separate processes, `/usr/bin/time -l` reported peak resident sizes of 153 MiB for GigaAM v4, 234 MiB for Base, 237 MiB for TinyASR, 423 MiB for Small and 798 MiB for Turbo. Each run included opening a disposable mirror, checking the model, recognition and cached reads. These are single-run process measurements. Allow additional memory for GPU allocations, FFmpeg and live accounts. An English-only clip was used to check Base English separately.
+The local build uses [transcribe.cpp](https://docs.rs/transcribe-cpp/0.6.0/transcribe_cpp/) with Q8_0 GGUF files on CPU or Metal on macOS. It reuses Hex's [timed transcription approach](https://github.com/anomalyco/hex/blob/v3.9.1/src/transcription/local_transcriber.rs#L956-L1011), including cuts near pauses and timestamps relative to the original clip. The model loads on first use. A server serializes local jobs. Allow RAM for the model, decoder and up to an hour of 16 kHz audio, about 220 MiB of float samples at the limit. The input limit is 25 MiB. For longer jobs tune `TELEGRAM_TOOL_TIMEOUT_SECONDS` (default 55) and the MCP client's timeout. Video extraction also needs `ffprobe`.
 
 ### Telegram and TinyASR
 
@@ -42,13 +53,7 @@ cargo build --release --locked --features tinyasr
 target/release/tdotme setup --local-model tinyasr --languages ru,en
 ```
 
-Use the same feature-enabled executable to serve that profile. To return to a standard binary, run its setup with a standard model. The wizard can replace a selection from another build. [Telegram's cloud API](https://core.telegram.org/api/transcribe) has separate eligibility and quota rules. tdotme keeps its Premium check and leaves free Telegram trial quotas untouched.
-
-### How this compares with Hex
-
-[Hex](https://anoma.ly/hex/) supports local dictation on desktop and mobile, including Apple Speech on the Mac. Its [3.9.1 recommendation table](https://github.com/anomalyco/hex/blob/v3.9.1/src/transcription/models.rs#L239-L322) includes Parakeet Unified English for English, GigaAM v3 for Russian and Whisper Turbo for general use. Other choices there include [Parakeet TDT v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) (25 languages, CC BY 4.0) and [Qwen3-ASR 0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) (30 languages, Apache 2.0). Both cover Russian.
-
-The tdotme catalog targets headless Linux and macOS with a single native runtime for standard models. GigaAM v4 covers both English and Russian. The smaller Whisper variants keep the download manageable on a CPU server.
+Use the same feature-enabled executable to serve that profile. Before returning to the standard binary, select `external`, `telegram` or `off` in setup. TinyASR builds update from source. [Telegram's cloud API](https://core.telegram.org/api/transcribe) has separate eligibility and quota rules. tdotme keeps its Premium check and leaves free Telegram trial quotas untouched.
 
 ## Installation and recovery
 
@@ -63,10 +68,10 @@ Setup shows download sizes, asks for confirmation interactively, and verifies th
 
 ## Test a build
 
-Use a disposable setup profile with the default tools, a synthetic Ogg/Opus clip containing “доброе утро” and, for GigaAM v4, “библиотека” and “meeting”. For `base.en` use English speech containing “meeting”. The opt-in test supplies the document bytes at the Telegram transport boundary, runs transcription, then requests history and timed media again with a disconnected account. It checks that no export permission or cloud credential is needed.
+The normal test suite requires no weights. For an optional integration test, use a disposable profile with the default tools and a synthetic Ogg/Opus clip. The test supplies bytes at the Telegram transport boundary and exercises transcription and cached reads with a disconnected account.
 
 ```sh
-target/release/tdotme setup --env-file ./fixture/.env --local-model gigaam-v4 --languages ru,en
+target/release/tdotme setup --env-file ./fixture/.env --local-model parakeet_ultra --languages ru,en
 TDOTME_TEST_PROFILE=./fixture/.env TDOTME_TEST_OGG=./fixture/voice.ogg \
-  cargo test --release --locked --lib local_voice_roundtrip -- --ignored --nocapture
+  cargo test --release --locked --features local-asr --lib local_voice_roundtrip -- --ignored
 ```
