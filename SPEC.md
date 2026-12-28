@@ -1,53 +1,112 @@
-# Server contract
+# tdotme server contract
 
-tdotme serves MCP over stdio or stateless Streamable HTTP. Both transports use the Rust MCP SDK and the same tools, validation and permissions. Diagnostics go to stderr.
+tdotme serves MCP over stdio and stateless Streamable HTTP. Both transports use the same Rust types for discovery, argument validation and dispatch. Diagnostics go to stderr.
+
+[Discovery](#discovery) · [Identity](#account-and-message-identity) · [Live reads](#live-telegram-data) · [Events](#events-and-recovery) · [SQL](#local-analysis) · [Sync](#mirror-updates) · [Batch](#batch-reads) · [Media](#media) · [Writes](#authorized-changes)
 
 ## Discovery
 
-Use `tools/list` to discover the enabled subset of 15 tools and their input schemas. Tool names include any configured `TG_TOOL_PREFIX`. Discovery returns private five-minute cache hints. Restart the server and reconnect clients after changing the profile.
+Use `tools/list` for the enabled subset of 15 tools and their input schemas. Call the exact names returned, including `TG_TOOL_PREFIX`. Discovery and list responses carry private five-minute cache hints. Restart the server and reconnect clients after profile changes.
 
-The JSON examples show the `params` for MCP `tools/call` with no prefix. Send `arguments` as an object. The same Rust types define the schemas and parse direct calls and resolved batch arguments. Unknown fields and type mismatches fail validation. Use JSON booleans and string enum values such as `"my_chats"`. Keep `ids` and `include` as arrays even for a single value.
+The examples below are MCP `tools/call` parameters with no prefix. Send `arguments` as an object. Unknown fields and type mismatches fail validation. Use JSON booleans, string enums such as `"my_chats"` and arrays for `ids` and `include`, even with one element.
 
-A tool returns a JSON text block followed by any JPEG blocks. The JSON envelope has `ok`, `meta` and either `data` or `error`. Check `error.code`, `error.message` and any `error.retry_after_sec` before retrying. Partial success can include item and account errors. The deadline covers the whole call and defaults to 55 seconds. A timeout leaves the outcome of a write uncertain.
+| Resource | What it returns | Requires |
+| --- | --- | --- |
+| `telegram://health` | Account status, tools, permissions, event position, sync and rate state | Always available |
+| `telegram://changelog` | Markdown release notes bundled with the binary | Always available |
+| `telegram://schema` | SQLite tables, keys, coverage fields and FTS joins | `sql` |
+| `telegram://inbox` | Up to 100 unread or manually marked, non-archived dialogs from the mirror | `sql` |
 
-| Resource | Contents |
+JSON resources return their content directly. Clients using the discovery lifecycle can subscribe to health and inbox updates when available. Read the resource again on notification.
+
+### Results and partial success
+
+Parse the first text block as JSON. Any following image blocks contain JPEGs in manifest order. Handle MCP errors separately, including an unknown tool name.
+
+| Signal | Client action |
 | --- | --- |
-| `telegram://health` | Account readiness, capabilities, event position, sync and rate state |
-| `telegram://changelog` | Release notes embedded in the binary |
-| `telegram://schema` | Mirror schema, identity and coverage information. Requires SQL |
-| `telegram://inbox` | Local unread conversations. Requires SQL |
+| `ok=false` | Read `error.code`, `error.message` and optional `error.detail`. Respect `error.retry_after_sec`. |
+| `ok=true` | Read `data` and `meta`. Check `data.errors` and `meta.account_errors` before treating a result as complete. |
+| `meta.truncated=true` | Check limits, `meta.stopped_reason` and any continuation. Some scans and size limits have no cursor. |
+| `meta.next_cursor` | Repeat the original arguments with `cursor` set to this token. On `INVALID_CURSOR`, restart the query and deduplicate. |
+
+Dialog and search cursors live in memory for up to 15 minutes. A restart, eviction or changed account page can invalidate a cursor earlier. Under a chat allowlist, a scan can reach its limit before finding another visible result.
+
+The default call deadline is 55 seconds (`TELEGRAM_TOOL_TIMEOUT_SECONDS`), including all steps of a batch. Rate limits apply per account and operation, with extra limits for some peers. One tool call can make several Telegram requests. Check `health` for rate state. After a write timeout, [verify the result before retrying](#delivery-and-retries).
+
+## Account and message identity
+
+Read `data.accounts` and `data.default_account` from the `health` tool. Each account reports `label`, `ready` and `error`. Use the label as `account`. For example, `TELEGRAM_SESSION_NAME_WORK=office` defines the label `work` and the session file `office.session`. Set `TG_DEFAULT_ACCOUNT` to pin the default. Otherwise the server prefers `personal`, then `default`, then the first label in sorted order.
+
+| Entity | Stable key within a mirror |
+| --- | --- |
+| Account | Label bound to the Telegram user ID on connection |
+| Chat | `account`, signed 64-bit `chat_id` |
+| Message | `account`, `chat_id`, `id` in live message rows or `msg_id` in SQL and events |
+| Forum topic | `account`, `chat_id`, `topic_id`. General is topic 1. |
+
+Message, story and topic IDs in tool requests are positive signed 32-bit integers. An ordinary group reply thread does not count as a forum topic.
+
+Peer arguments such as `chat` accept a signed dialog ID, a username, a Telegram link, a phone number starting with `+`, a local alias or `"me"`. A bare name can match an alias first. Use `@username` to bypass aliases. A message link resolves the peer. Supply the message ID separately.
+
+### Across accounts
+
+Use `account="all"` for dialog lists, a single `normal` chat history, `my_chats` search, `people` with `action="aliases"` or `draft` with `action="list"`. Merged history excludes comments, Saved Messages filters and multi-chat requests. Pass an explicit account for a write.
+
+Merged results carry `account` on each row. The server applies the overall limit after merging. `data.accounts` lists successful sources. If some fail, inspect `meta.account_errors` and any `meta.account_retry_after_sec` by label. The combined `meta.retry_after_sec` is the longest reported delay. If every source fails, the call fails.
 
 ## Live Telegram data
 
-Read each account's `label` and `ready` from `health.data.accounts`. Pass the label as `account` in tool calls. Start a listener with `health.data.boot_id` and `health.data.last_seq` to include events that arrive while the client finishes setup.
+| Tool | Selection | Default / maximum limit |
+| --- | --- | --- |
+| `chats` | List dialogs or pass `chat` to inspect one. Use `include` for topics, participants, admins, drafts, saved sections or full details. | 30 / 200 |
+| `messages` | Read history, `ids`, context around `around_id`, or filter by `query`, `from_user` or `topic_id`. | 30 / 200 for a single scan |
+| `search` | Search `my_chats` by default. `public_chats` discovers peers without pagination. `public_posts` uses Telegram's search quota. | 20 / 100 |
+| `people` | Resolve `query` or inspect profiles, contacts, aliases, common chats, photos and stories. Alias lists also work offline. | 50 / 200, up to 1,000 for contacts |
 
-For new messages and edits, `wait` events and messages in `watch` webhooks include a boolean `service`. A value of `true` identifies a Telegram service notification such as a pinned message. Clients can skip these notifications without inspecting message text.
+For dialog lists, omit `archived` or pass `false` for the main folder. Pass `true` for the archive or explicit JSON `null` for both. With `public_posts`, use `check_only=true` to inspect `data.quota`. The server does not authorize paid search.
 
-The server runs one update listener per available account. On a closed stream or temporary connection failure it marks that account offline and retries after `TELEGRAM_CONNECTION_CHECK_INTERVAL` seconds (default 60), respecting Telegram flood waits. Identity and authorization errors require intervention. A live `doctor` check opens connections without launching sync, speech or webhook workers.
+For `messages`, `kind` also supports `pinned`, `scheduled`, `photos`, `files`, `voice`, `links` and `calls`. Choose one of calls, `comments_of` or Saved Messages filters (`saved_peer`, `saved_tag`) per request. These modes take one account, ID or date bounds and a limit. Use `meta.next_before_id` as `before_id` when returned.
 
-Identify a message by account label, signed dialog ID and message ID. Peer fields such as `chat` take a signed 64-bit dialog ID or a string. Strings can be usernames, Telegram links, phone numbers starting with `+`, local aliases or `"me"`. Message, topic and story IDs are positive signed 32-bit integers. General is topic 1 in a forum. Threads in ordinary groups do not grant forum access.
-
-- `chats` lists dialogs or inspects a chat. For lists, omitting `archived` or passing `false` selects the main folder. Pass `true` for the archive or explicit JSON `null` for both. When inspecting one chat, use `include` for topics, administrators, members, drafts, saved sections or full details.
-- `messages` reads history, specific IDs, an interval around a message, comments, Saved Messages or a list of chats with incremental offsets. Special modes include pinned messages, scheduled messages, photos, files, voice notes, links and calls.
-- `search` defaults to the current account's chats. Use `public_chats` for discovery, or `public_posts` for Telegram's quota-controlled search. Pass `check_only=true` to inspect post search availability. The server does not authorize paid search.
-- `people` resolves peers, profiles, contacts, aliases, mutual chats, photos and stories.
-- `wait` reads a buffer of 2,000 events. It defaults to future messages across accounts (`after_seq=-1`, `kinds=["new"]`). A chat name narrows the search to the selected or default account. To resume, pass `data.boot_id` as `boot_id` and `data.last_seq` as `after_seq`. If `data.gap` or `data.reset` is true, use a bounded history query to recover missing messages.
-
-Use `account="all"` for dialog lists, a single normal chat history, search in your own chats, aliases and draft lists. Inspect `meta.account_errors` for unavailable accounts. Use `meta.next_cursor` with the original arguments for another page. Dialog and search cursors expire after 15 minutes or a restart. Results under a chat restriction can be incomplete when the scan budget runs out.
+By default, `messages` saves returned history to the mirror except for scheduled messages. Set `sync_to_db=false` to skip that snapshot. The setting affects this request only. Live updates and periodic refresh run independently.
 
 ### Incremental history
 
-Use `after_id` and `before_id` as exclusive bounds. With only a lower bound, messages default to ascending order. Date filters `from_date` and `to_date` accept `YYYY-MM-DD` or ISO 8601 timestamps. Dates without a time zone use UTC. For `account="all"`, the server merges results before applying the overall limit.
+- `after_id` and `before_id` are exclusive. A lower bound alone defaults to ascending order. Set `reverse=true` for oldest first or `false` for newest first.
+- `from_date` and `to_date` are inclusive. Supply `YYYY-MM-DD` or ISO 8601 timestamps. A date covers the whole day and a missing time zone means UTC.
+- `ids` takes up to the first 200 IDs in a single chat. Use `around_id` separately. `context_size` defaults to 5 on each side and caps at 50, allowing up to 101 messages per chat.
 
-For several chats, pass `chats` to `messages`. The server processes the first 20 entries. Ordinary scans return up to 30 messages per chat and `ids` lookups use the first 30 IDs. With `around_id`, `context_size` sets the number of messages on each side of the selected message (default 5, maximum 50). This allows up to 101 messages per chat even in a multi-chat request.
+For independent offsets, send `messages` with `chats` instead of `chat`. The server processes the first 20 entries. Ordinary scans and ID lists cap at 30 per chat. The `around_id` context limit still applies separately.
 
-Each entry is a peer or an object with exactly one of `chat`, `chat_id` or `id`. Omit `account`, `topic_id` or `after_id` to inherit the outer value. Pass `null` to clear an inherited topic or lower bound. An explicit `account` must be a single account label. Multi-chat reads reject `account="all"`.
+1. Supply a peer or an object with exactly one of `chat`, `chat_id` or `id`. For example, `{"chat":101,"account":"work","after_id":42,"topic_id":null}`.
+2. Omitted `account`, `topic_id` and `after_id` inherit the outer values. Explicit `null` clears an inherited topic or offset. Each account must be a single label. The outer request also rejects `account="all"`.
+3. Use `after_map` to fill missing lower bounds, for example `{"work:101":42,"202":0}`. An account-qualified match takes priority over a plain key. With no `chats`, the map keys select the chats and each key supplies its own offset.
+4. Save progress separately for each account, chat and topic. Check `data.chats`, `data.errors`, `meta.truncated`, `meta.skipped_timeout` and `meta.skipped_rate_limited`. Keep the prior offset for failed or skipped chats.
 
-Use `after_map` to supply missing lower bounds. It maps chat identifiers such as `"work:101"` to nonnegative integer offsets. If you omit `chats`, the keys select the chats. Check `data.errors` and `meta.truncated` before advancing your offsets.
+## Events and recovery
+
+`wait` reads a shared in-memory buffer of 2,000 events. By default it waits up to 30 seconds for future `new` events across accounts (`after_seq=-1`) and returns up to 50 events, with a maximum of 200. Other `kinds` are `edit`, `delete` and `reaction`. A numeric chat ID can span accounts. Resolving a chat name selects the specified or default account.
+
+1. Capture `data.boot_id` and `data.last_seq` from `health` before setup or an initial history read.
+2. Pass those values to `wait` as `boot_id` and `after_seq`. After each response, save the returned pair even if `data.events` is empty.
+3. If `data.gap` or `data.reset` is true, reconcile with bounded history reads. The buffer cannot reconstruct every missed edit, deletion or reaction.
+
+New messages and edits in `wait` and `watch` include a `service` boolean for Telegram service notifications. Sync checkpoints the Telegram update position after a whole batch. A failed batch can replay events after reconnect. Deduplicate new messages by account, chat and message ID.
 
 ## Local analysis
 
-The mirror stores messages and transcripts separately. FTS5 indexes are maintained by SQLite triggers in the same transaction. Each index joins to its own table by rowid. Join other tables by account and peer. Check `chats.in_dialogs`, `history_complete`, `oldest_synced_date_utc` and `synced_messages_count` before reporting totals. Exclude deleted messages explicitly.
+Use `sql` to query the local SQLite mirror, including when Telegram is offline. Inspect `telegram://schema` first. SQL spans every retained account. Bind an account filter when you need one identity. A nonempty chat allowlist disables SQL and its resources.
+
+| Before reporting a total | Check |
+| --- | --- |
+| Dialog membership | `chats.in_dialogs` covers the main folder and archive. Partial scans preserve unseen membership. |
+| History coverage | `history_complete`, `oldest_synced_date_utc` and `synced_messages_count`. The count includes retained service messages and excludes deleted rows. |
+| Forum unread counts | Look for `sync_state.key` equal to `topics:<account>:<chat_id>` with value `1` updated within ten minutes. |
+| Deletions | Filter `messages.is_deleted=0` explicitly. A tombstone can retain text. |
+
+SQLite triggers maintain `messages_fts` and `transcripts_fts` in the same transaction as their source tables. Join each index by `rowid` only to its own table. Join transcripts to messages on `account`, `chat_id` and `msg_id`. Story transcripts use negative IDs. Double-quote FTS5 terms containing `-`, `@`, `:`, `/` or `+` inside the bound search expression.
+
+This search returns up to ten matching messages across retained accounts, newest first.
 
 ```json
 {
@@ -59,17 +118,40 @@ The mirror stores messages and transcripts separately. FTS5 indexes are maintain
 }
 ```
 
-Send one read-only `SELECT` or `WITH` statement. Bind `params` as an array for positional parameters or an object for named parameters. Values can be strings, numbers, booleans or `null`. Integers must fit in a signed 64-bit value. SQL results contain `columns` and positional `rows`. The default limits are 200 rows and 65,536 bytes. Check `meta.truncated` before using the results.
+Send one read-only `SELECT` or `WITH` statement, up to 65,536 bytes. Bind `params` as an array for positional parameters or an object for named parameters. Values may be strings, numbers, booleans or `null`. Integers must fit in a signed 64-bit value. Results contain `columns` and positional `rows`. Blobs use base64.
+
+The default budgets are 200 rows (`TG_SQL_MAX_ROWS`), 65,536 result bytes (`TG_SQL_MAX_BYTES`) and 500,000 SQLite steps (`TG_SQL_STEP_LIMIT`). Set `max_rows` per query up to the configured cap. Row and byte limits can set `meta.truncated`. A step limit interrupts the query with `SQL_STEP_LIMIT`.
+
+## Mirror updates
+
+A live server runs one update listener per available account. A closed stream or temporary connection failure triggers a reconnect after `TELEGRAM_CONNECTION_CHECK_INTERVAL` (default 60 seconds), subject to flood waits. Authorization and identity errors require operator action. A live `doctor` check connects without starting sync, speech or webhook workers.
+
+Periodic refresh runs per connected account. It prunes old rows, refreshes drafts and scans dialogs, topics, history and pins. History writes check for intervening edits. The worker sleeps between passes.
+
+| Setting | Default | Scope |
+| --- | --- | --- |
+| `TG_MIRROR_REFRESH_SEC` | 300 | Seconds between passes, minimum effective delay 30 |
+| `TG_MIRROR_DIALOG_LIMIT` | 1,000 | Dialog scan budget per folder |
+| `TG_MIRROR_BOOT_CHATS` | 40 | Ordinary chats for history per pass. Zero skips dialog scans after draft refresh. |
+| `TG_MIRROR_BOOT_MSGS` | 30 | History page size, capped at 100. Zero skips history and pin refresh. |
+| `TG_MIRROR_RETENTION_DAYS` | 90 | Age cutoff for dated messages, their transcripts and old orphan transcripts |
+
+A recorded deletion marks the message deleted and removes the corresponding transcript. Pruning clears history completeness for affected chats. Disconnected accounts keep their rows. To stop periodic refresh and pruning, clear `TG_MIRROR_AUTO_STT` and set `TG_MIRROR_SYNC_ENABLED=false`. Live updates and reads can still write to the mirror.
 
 ## Batch reads
 
-`batch` runs one to eight steps in order. Each step needs a unique `id` and an enabled `tool`. Use 1 to 64 ASCII letters, digits or underscores for the ID. The names `item` and `index` are reserved. Pass tool arguments in `args`. Nested batches, waits, mutations and persistent file transfers are forbidden.
+`batch` runs one to eight steps in order under one deadline. Give each step a unique `id` of 1 to 64 ASCII letters, digits or underscores. `item` and `index` are reserved. Supply a literal `tool` and an `args` object. Each tool must be enabled.
 
-Use `chats`, `messages`, `people`, `search` and `sql` with their usual arguments. A `health` step takes no arguments. For `draft`, use `list` with optional `account` and `chat`. For `media`, use `info`, `sheet` or `transcribe` with target and pagination fields. Omit `action` for the default (`list` or `info`). An explicit `null` action is invalid in a batch. Transcription can send audio to the configured provider.
+| Eligible tool | Batch arguments |
+| --- | --- |
+| `chats`, `messages`, `people`, `search`, `sql` | Usual arguments |
+| `health` | No arguments |
+| `draft` | `list` only, with optional `account` and `chat` |
+| `media` | `info`, `sheet` or `transcribe` with target, date and pagination fields. Transcription can upload audio. |
 
-A reference such as `$step.field` reads the step's `data` and preserves its JSON type. A missing field resolves to `null`. Each call allows up to 4 MiB of substitutions. Use `select` to keep fields and `where` to filter object rows. Filter positional SQL rows in the query itself. With `for_each`, `$item` is the current element and `$index` is its zero-based index. The step's `limit` ranges from 1 to 15 items and defaults to 15.
+Omit `action` for the default `list` or `info`. An explicit `null` action fails. Nested batches, waits, mutations and persistent file transfers are excluded.
 
-This example reads the latest mirrored messages for up to five local aliases, even while Telegram is offline.
+This example reads the latest mirrored messages for up to five local aliases, even while Telegram is offline. It binds both the account and chat so identical chat IDs stay separate.
 
 ```json
 {
@@ -96,37 +178,94 @@ This example reads the latest mirrored messages for up to five local aliases, ev
 }
 ```
 
-Read `data.results` by step ID. For ordinary tool errors, `continue_on_error` defaults to `true` with `for_each` and `false` otherwise. Check `data.errors` for failed iterations and `meta.stopped_reason` for time or rate limits.
+### References and iteration
 
-`max_bytes` controls the JSON response budget. It defaults to 96,000 bytes, with a minimum of 4,096 and a maximum of 200,000. Up to two JPEGs can follow the JSON block. Check `meta.truncated` for omitted results or images.
+Only values inside `args` expand as templates. References read a prior step's projected `data` directly. The server validates each resolved request before dispatch.
 
-## Mirror updates
+| Form | Meaning |
+| --- | --- |
+| `$peers.aliases[0].user_id` | An exact reference preserves the JSON type. Indexes start at zero. `[-1]` selects the last item. |
+| `"from {$item.alias}"` or `"from ${item.alias}"` | Interpolate a scalar into a string. Null becomes empty text. Arrays and objects fail. |
+| `"for_each":"$peers.aliases"` | Run once per selected element. `$item` holds the element and `$index` its zero-based position after source filtering. |
+| `$item[0]` | Read the first column when iterating over SQL rows. |
 
-Telegram updates feed the mirror, events, optional speech workers and webhooks. Background refresh scans dialogs, topics, drafts, pins and recent history with per-account limits. A partial scan preserves unseen membership. History writes check for intervening edits. Deleted rows retain tombstones. The default retention window is 90 days. To skip periodic scans, clear `TG_MIRROR_AUTO_STT` and set `TG_MIRROR_SYNC_ENABLED=false`. Live updates still run.
+A missing field in `args` resolves to `null`. An unknown step raises `BATCH_REF_ERROR`. A price such as `$100` stays literal unless step `100` exists. A `for_each` source must be an exact reference to an array or an explicit null, which produces no iterations. A missing source fails. Each resolved invocation has a 4 MiB substitution budget.
+
+### Filtering and projection
+
+`where` filters a list of objects. Without a loop it filters the output. With `for_each`, the server checks each filter key against the source rows. If every key or its first path component occurs somewhere in those rows, the entire filter applies to the source before the step `limit` (default 15, clamped to 1 through 15). Otherwise it applies to each call's output.
+
+All conditions must match. For example, adding `"where":{"account":"work"}` to the `recent` step above runs SQL only for work aliases already returned by `peers`.
+
+| Condition | Match |
+| --- | --- |
+| `{"out":false}` | Exact equality |
+| `{"id":{"gte":10,"lt":20}}` | A range. Other comparisons are `gt`, `lte` and `ne`. |
+| `{"account":{"in":["work","default"]}}` | Membership in a list |
+| `{"reply_to_id":{"exists":true}}` | A non-null value |
+| `{"text":{"contains":"folder"}}` | Case-insensitive substring for strings, exact element for arrays |
+
+If every `select` field exists on the result object, the selection applies there. Otherwise it applies to each object in the primary list, such as `messages` or `aliases`. Selecting `sender.id` produces the literal key `"sender.id"`, still addressable as `$item.sender.id`. Nonempty `errors` survive projection.
+
+Filter and project positional SQL rows in SQL. A step can select the result's `columns` or `rows`. Filtering out tiles from an image sheet fails because the image would still contain those tiles. Bind untrusted values with SQL `params`. Interpolation into the SQL string changes the statement itself.
+
+### Reading batch results
+
+- `data.results` maps step IDs to data. A loop returns an array of successful results. Inspect each result's own `errors` and `account_errors` as well as the batch's `data.errors`. Most per-call metadata, including cursors, is omitted.
+- `continue_on_error` defaults to `true` for loops and `false` otherwise. A continued failure records `step_id`, `code`, `message` and, in loops, `index`. Failed iterations leave no placeholder. A failed ordinary step that continues yields `null`. Invalid references and forbidden actions can still fail the batch.
+- Check `meta.stopped_reason` for `timeout_budget` or `rate_limited` and respect `meta.retry_after_sec`. An early failure can return a tool error instead of partial data.
+- `max_bytes` defaults to 96,000 and clamps to 4,096 through 200,000 for JSON. If `meta.trimmed_for_max_bytes` is true, the server may have removed rows, shortened strings or dropped entire results or errors. At most two JPEGs follow the JSON. Check `meta.images_truncated` and `meta.truncated` before using the output.
 
 ## Media
 
-Call `media` with a chat and one of `msg_id`, `story_id` or a zero-based `profile_photo_index`. Use `info` (default) for metadata, `view` for one image, `sheet` for a grid, `inspect` for documents or video, `transcribe` for audio and `download` for a persistent transfer.
+For one target, pass `chat` and exactly one of `msg_id`, `story_id` or a zero-based `profile_photo_index`. For lists, use `msg_ids`, `story_ids` or `targets`. Each target object selects one item and can supply its own `account` and `chat`. Only message targets accept `topic_id`.
 
-For several items, pass `msg_ids`, `story_ids` or `targets`. Each target object selects one item and can specify `account`, `chat` and, for messages, `topic_id`. Lists accept up to 30 items for `info`, 16 for `sheet` and 10 for `transcribe`.
+| `action` | Result | Explicit target limit |
+| --- | --- | --- |
+| `info` (default) | Metadata | 30 |
+| `view` | JPEG preview of an image | 1 |
+| `sheet` | JPEG grid and tile details | 16 |
+| `inspect` | Document preview, image, audio transcript or video analysis | 1 |
+| `transcribe` | Speech from audio or video | 10 |
+| `download` | Persistent transfer to an approved directory | 1 |
 
-Document inspection handles text, Markdown, HTML, PDF, ZIP, DOCX and XLSX. Preview output is bounded and may be truncated. Video inspection returns a JPEG and a frame manifest. Use `start_sec` and `end_sec` to restrict the interval, `frames` for 2 to 16 uniform samples, or `at_sec` alone for a specific frame. Full inspection may use an external speech provider. Focused visual requests skip audio uploads.
+A sheet can also start at a profile photo index or scan chat photos with `from_date` or `to_date`. Use `chat="feed"` without a selector for story feed metadata or a sheet. For lists, match `data.items` and `data.errors` by `index` and `account`. Check `data.rate_limited_remaining`. If `meta.retry_page` is true, retry the same page after the delay and deduplicate earlier successes.
 
-`TELEGRAM_TRANSCRIBE_ON_READ=true` enables Telegram Premium recognition of eligible voice notes while reading history. `TELEGRAM_TRANSCRIBE_OPENAI_API_KEY` enables an external provider for explicit media requests. Timed requests use `TELEGRAM_TRANSCRIBE_TIMED_MODEL` or a compatible ordinary model. Cached speech is keyed by account, chat, message and document identity. `TELEGRAM_TRANSCRIBE_PRIORITY` selects which text to return when both exist.
+### Inspection and speech
 
-Background recognition uses `TG_MIRROR_AUTO_STT_PROVIDER` and `TG_MIRROR_AUTO_STT`. Selectors have the form `work:123` or `work:-1001234567890:42`. With provider `telegram`, `work:*` selects the whole account. Only new incoming voice and round video notes are eligible.
+Document inspection supports text, Markdown, HTML, PDF, ZIP, DOCX and XLSX. Preview input limits include 20 MiB for a single image and 25 MiB for documents and video. Check `meta.truncated`. Media marked as temporary cannot be downloaded persistently or sent for transcription through `media`.
+
+Video inspection uses `ffmpeg` and `ffprobe`. Check the frame manifest and any fallback thumbnail. For a single frame, use `at_sec` alone. For a window, use `start_sec` and `end_sec`. Set `frames` to 2 through 16 for uniform samples. **Any of these visual controls skips audio uploads.** Cached segments can still appear. Full inspection can return a preview alongside `data.transcribe_error` or `data.transcribe_skipped`.
+
+| Trigger | Provider and conditions |
+| --- | --- |
+| History read | `TELEGRAM_INCLUDE_TRANSCRIPTS` defaults to true. With `messages` and `media` enabled, `TELEGRAM_TRANSCRIBE_ON_READ=true` can request Telegram Premium recognition for eligible voice notes. |
+| Explicit transcription or full inspection | `TELEGRAM_TRANSCRIBE_OPENAI_API_KEY` enables an external provider. `timestamps=true` requires a single message or story without visual controls and uses `TELEGRAM_TRANSCRIBE_TIMED_MODEL` or a compatible ordinary model. |
+| New incoming voice or round video note | `TG_MIRROR_AUTO_STT` requires sync and `media`. Use selectors such as `work:123` or `work:-1001234567890:42`. `TG_MIRROR_AUTO_STT_PROVIDER` defaults to `external`. Only `telegram` accepts `work:*`. |
+
+The transcript cache checks account, chat, message or story and document identity. `TELEGRAM_TRANSCRIBE_PRIORITY` selects the preferred text when both providers have a transcript. With `inspect` or `transcribe`, `force=true` bypasses cached results and can trigger another upload. Review [network access](SECURITY.md#network-access) before enabling recognition.
 
 ## Authorized changes
 
-The MTProto client disables automatic replay after ambiguous I/O errors. File staging and message delivery have separate audit records. A receipt can confirm a message ID without confirming whether it was scheduled. In that case check the warning and the scheduled queue before reporting delivery.
+| Tool | Operations and constraints |
+| --- | --- |
+| `draft` | `list`, `save` or `clear` a cloud draft. `send` with `clear_draft=true` also requires this grant. |
+| `send` | Send text, one `file_path` or an album of 2 to 10 `file_paths`. Reply quotes use UTF-16 offsets. For reactions, supply `msg_id` and a `reaction` string or array. |
+| `forward` | Supply `chat`, `to_chat` and either `msg_id` or up to 100 distinct `msg_ids`. `hide_caption=true` requires `hide_author=true`. |
+| `message_action` | Edit, delete, forward, pin, unpin, click buttons or vote. For `vote_poll`, use the poll's string tokens in `options`. An empty array retracts a vote when allowed. |
+| `triage` | Manage read receipts, unread marks, notifications, dialog pins, archives, membership, blocking, topics, folders and local aliases. |
+| `watch` | `list`, `create`, `test` or `delete` rules in a separate SQLite store. A test sends a real HTTP request. |
 
-- `draft` supports `list`, `save` and `clear`. Clearing a draft while sending also requires this grant.
-- `send` accepts text, one `file_path` or an album of 2 to 10 `file_paths`. Reply quotes use UTF-16 offsets. Pending uploads return `sent=false` and an `upload_id`. Repeat the same arguments plus that ID within five minutes on the same server. To react, supply `msg_id` and a `reaction` string or array of strings.
-- `forward` takes `chat`, `to_chat` and either `msg_id` or up to 100 distinct `msg_ids`. Hiding captions requires hiding the author. Incomplete confirmation returns `SEND_UNCONFIRMED`.
-- `message_action` edits, deletes, forwards, pins, unpins, presses buttons and votes. For `vote_poll`, pass `options` as an array of the poll's string tokens. Use an empty array to retract a vote if the poll allows it.
-- `triage` covers read receipts, manual unread marks, notifications, archiving, membership, blocking, topics, folders and aliases.
-- `watch` stores rules in a separate SQLite database and supports `list`, `create`, `test` and `delete`. New rules default to incoming messages across accounts and disable themselves after one successful delivery. Set `account` to narrow the rule and `one_shot=false` to keep it active. Deduplicate retries with `X-TG-MCP-Replay-Key`.
+### Delivery and retries
 
-Sync saves an update position after processing the entire Telegram batch. If a batch fails, some events can repeat after reconnection. Deduplicate new messages by account, chat and message ID. Replay keys for edits, deletes and reactions include the server boot ID and sequence number.
+1. When `send` returns `sent=false` with `status="uploading"`, repeat the same arguments plus `upload_id` on the same server within five minutes. Staging and delivery have separate audit records.
+2. Inspect `sent`, `message_id`, `scheduled` and any `warning`. A message ID with `scheduled=null` leaves scheduling uncertain. Check the scheduled queue before reporting delivery. Check `draft_cleared` separately when requested.
+3. On `SEND_UNCONFIRMED`, a timeout or a lost response, check Telegram before resubmitting. The MTProto client disables automatic replay after ambiguous I/O errors. A failed response can follow a successful remote change.
 
-Read [SECURITY.md](SECURITY.md) for permissions, storage, network access and audit behavior.
+### Webhook delivery
+
+By default, a rule matches new incoming messages across accounts, waits eight seconds for related events and disables itself after one successful delivery. Specify `account`, `chat`, `topic_id` or `sender` to narrow matches. `contains` accepts a case-insensitive substring or a regular expression between slashes. Set `ttl_sec` to expire the rule or `one_shot=false` for repeated delivery.
+
+The worker groups events in memory. It can retry transport failures, HTTP 429 and server errors up to twice. Deduplicate deliveries with `X-TG-MCP-Replay-Key`. The last event determines the key. Edits, deletions and reactions include the server boot ID and sequence number. Reconcile important changes independently because pending deliveries can be lost on restart.
+
+See [Security and privacy](SECURITY.md) for tool grants, storage, auditing and webhook verification.

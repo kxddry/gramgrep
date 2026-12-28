@@ -1,97 +1,122 @@
-# tdotme
+# [![tdotme · Telegram MCP for AI agents](docs/assets/social.png)](#quickstart)
 
 <!-- mcp-name: io.github.kxddry/tdotme -->
 
-Give an MCP client access to your Telegram conversations. Find the message that changed a decision, read the replies around it and open the attached spec. tdotme connects to personal Telegram accounts over MTProto and keeps a searchable SQLite mirror on your machine.
+**tdotme is a fast, lightweight Telegram MCP server for AI agents, written in Rust.**
 
-**One Rust executable. Read-only by default.** The server, login flow, SQLite with FTS5, document previews and HTTP bridge run in the same binary. Video processing and audio extraction use optional FFmpeg tools.
+Search personal Telegram accounts, read the replies around a decision and inspect the attached spec from your editor. One executable includes the MTProto client and a local SQLite index. **Read-only by default.**
 
-## Start here
+[Quickstart](#quickstart) · [Agent recipes](docs/agents.md) · [Benchmarks](benchmarks/README.md) · [Tool reference](SPEC.md) · [Security](SECURITY.md) · [Migrating from Python](docs/migration.md)
 
-Build from this checkout with stable Rust and Cargo.
+| 0.80 ms | 28.3 MiB | 8 steps |
+| :--- | :--- | :--- |
+| Median local search for 20 ID pairs across 100,000 messages | Stripped macOS arm64 executable | Maximum per `batch` call, with references between steps |
+
+[Benchmark details](benchmarks/README.md) · Warm SQLite FTS5 reads over MCP stdio on Apple silicon. A separate idle server with an empty offline mirror used 15 MiB of resident memory. Live Telegram requests depend on the network.
+
+## Quickstart
+
+Install from source with Git and stable Rust. Get an API ID and hash at [my.telegram.org/apps](https://my.telegram.org/apps).
 
 ```sh
-cargo install --locked --path .
+cargo install --locked --git https://github.com/kxddry/tdotme.git tdotme
+tdotme setup
 ```
 
-By default, the client can read **all cloud chats** on the connected accounts, including drafts and attachments. Use a fresh profile and data directory. To limit access before signing in, run `tdotme init` and set `TELEGRAM_ALLOWED_CHAT_IDS` in `~/.config/tdotme/.env`. See the [profile reference](.env.example).
+Enter your credentials in the terminal, scan the QR code in **Telegram → Settings → Devices → Link Desktop Device**, then choose your MCP client. Use `tdotme setup --phone` for phone login.
 
-1. Create an application at [my.telegram.org/apps](https://my.telegram.org/apps). Keep its API ID and hash private.
-2. Run `tdotme setup` and enter the credentials in your terminal. Scan the QR code in Telegram under **Settings → Devices → Link Desktop Device**. For a phone code, run `tdotme setup --phone`. Two-step verification is supported.
-3. Choose your client to print a launch configuration. Use `tdotme setup --connect codex` for direct Codex registration, or `tdotme config --client t3` for a T3 Code snippet.
-4. Ask the client to call `health`. Check that your account is ready and the listed tools match the permissions you intended.
+> [!IMPORTANT]
+> By default the client can read **all cloud chats** on connected accounts, including attachments and drafts. For a smaller scope, run `tdotme init` **before setup** and [allow specific chats or forum topics](docs/setup.md#choose-what-the-client-can-read). Keep credentials and session files private.
 
-## Try it
-
-> Did we decide to keep the files when a folder is deleted? Find the reply and compare it with the attached specification.
-
-Each example shows the `params` for one MCP `tools/call` request. Start with a search across your chats.
-
-```json
-{"name":"search","arguments":{"query":"folder"}}
-```
-
-Use the matching `chat_id` and message `id` to read the conversation around the question.
-
-```json
-{"name":"messages","arguments":{"chat":101,"around_id":42,"context_size":2}}
-```
-
-Inspect the attachment using the ID of the message that contains it.
-
-```json
-{"name":"media","arguments":{"action":"inspect","chat":101,"msg_id":44}}
-```
-
-For repeated analysis, [query the local mirror](SPEC.md#local-analysis). Try a two-step search over synthetic data from two accounts with `cargo test --locked --test offline mirror_batch -- --nocapture`. This requires no Telegram account.
-
-## Choose the access level
-
-| Profile setting | Access |
+| Client | Connect |
 | --- | --- |
-| `TELEGRAM_EXPOSED_TOOLS=read-only` | `health`, `chats`, `messages`, `people`, `search`, `media`, `wait`, `sql`, `batch` |
-| `TELEGRAM_ALLOWED_CHAT_IDS=-1001234567890:42,123` | One forum topic and one private chat. Removes SQL and the schema and inbox resources. |
-| `TELEGRAM_EXPOSED_TOOLS=read-only+draft` | Also list, save and clear drafts. |
-| `TELEGRAM_EXPOSED_TOOLS=health,search,messages` | Only these three tools. |
-| `TELEGRAM_EXPOSED_TOOLS=read-only+forward` | Also forward existing messages between authorized chats. |
-| `TELEGRAM_EXPOSED_TOOLS=read-only+media` | Also save attachments under `TELEGRAM_ALLOWED_ROOTS`. |
+| Claude Desktop | `tdotme config --client claude-desktop` |
+| Codex | `tdotme setup --connect codex` registers the server |
+| Cursor, VS Code, OpenCode, T3 Code | `tdotme config --client cursor` · replace `cursor` with `vscode`, `opencode` or `t3` |
+| Other stdio clients | `tdotme config --client json` |
 
-Grant `send`, `message_action`, `triage` and `watch` independently. Uploads require `send` and `TELEGRAM_ALLOWED_ROOTS`. The `all` preset includes deletion, account actions, webhooks and file transfers. Review the [security guide](SECURITY.md) before enabling writes or an external transcription provider. Restart the server and reconnect clients after profile changes.
+The `config` commands print settings to merge into your client. [Setup and troubleshooting](docs/setup.md)
 
-## Run one server or share it
+Reconnect the client and try this prompt.
 
-Use `tdotme serve --transport stdio` for a single client. The client starts the executable. For multiple clients sharing a session, start one server and configure each client to run the local proxy.
+> Check Telegram health. In Saved Messages, find the last three files I sent myself. Give me the filenames and dates. Leave everything unchanged.
 
-```sh
-tdotme serve --transport http
-# In another terminal
-tdotme config --client codex --mode proxy
+## From a search hit to a decision
+
+> Before I implement folder deletion, check Telegram. Should deleting a folder also delete its files?
+
+In this example, a search for **folder** finds the question. The answer never uses the word.
+
+| What the agent reads | Evidence |
+| --- | --- |
+| Search hit · #42 | “If I delete a folder, do the files go too?” |
+| Reply to #42 · #44 | “Keep them. They should show up in All Files.” |
+| Implementation | Keep each file and clear its folder reference. |
+
+With `batch`, the agent can search and fetch the surrounding messages in **one MCP call**. The server passes IDs between steps. Only the selected fields come back to the model.
+
+<details>
+<summary>See the single MCP call</summary>
+
+These are the parameters for `tools/call` on the default account. The first step keeps only message coordinates. The second reads context for each hit.
+
+```json
+{
+  "name": "batch",
+  "arguments": {
+    "steps": [
+      {
+        "id": "hits",
+        "tool": "search",
+        "args": {"query": "folder", "limit": 2},
+        "select": ["chat_id", "id"]
+      },
+      {
+        "id": "context",
+        "tool": "messages",
+        "for_each": "$hits.results",
+        "args": {"chat": "$item.chat_id", "around_id": "$item.id", "context_size": 2},
+        "select": ["chat_id", "id", "reply_to", "date_utc", "text"]
+      }
+    ]
+  }
+}
 ```
 
-HTTP defaults to `127.0.0.1:8765/mcp`. The setup wizard generates a bearer token in the profile. The proxy reads that file and connects only to its loopback endpoint. `tdotme stop` requests shutdown of the standalone HTTP server for the selected data directory.
+Check `data.results.context`, `data.errors` and `meta.truncated`. One MCP call can make several Telegram requests. For replies farther down the thread, use the [tested local query](docs/agents.md#find-a-question-and-its-direct-replies).
 
-Use `tdotme auth --account work` for another Telegram account. Use `--env-file PATH` to select a separate profile. `tdotme doctor --offline` checks the local profile, session files and stores. `tdotme serve --offline` skips Telegram connections and background workers. You can still query the mirror. [Manual network requests](SECURITY.md#network-access) remain possible.
+</details>
 
-Set `TG_DEFAULT_ACCOUNT` explicitly when you use several identities. Otherwise the server prefers `personal`, then `default`, then the alphabetically first label. `people(action="aliases")` reads local aliases even while the account is offline.
+## Keep the context small
 
-## Distribution
+- **Control context size.** Use `select`, `where` and a byte budget to keep results small. In the [local search benchmark](benchmarks/README.md), returning only IDs for the same 20 matches cut response text from 3,487 to 577 bytes.
+- **Limit tool discovery.** The full 15-tool catalog fits in 14.5 KiB of compact JSON. Set `TELEGRAM_EXPOSED_TOOLS=search,messages,batch` to advertise just those tools and `health`.
+- **Choose live or local data.** Use `search` for live Telegram results. Use `sql` for joins, counts and full-text search across cached messages and voice transcripts. Check coverage before counting. The mirror retains 90 days by default and can be incomplete.
+- **Read only what changed.** Resume `wait` with a cursor or fetch new messages from up to 20 chats using per-chat offsets. Track each message by account, chat and message ID.
+- **Inspect attachments selectively.** Read metadata, preview documents, view a contact sheet or request one frame from a video. Video decoding and audio extraction use optional FFmpeg tools.
 
-The [release workflow](.github/workflows/ci.yml) builds standalone binaries for macOS and Linux on arm64 and x86_64, plus Windows x86_64. The [Bash](install.sh) and [PowerShell](install.ps1) installers require a published native release and verify SHA-256 checksums.
+## Choose the tools your agent gets
 
-`tdotme update --changelog` reads bundled notes. `tdotme update` checks GitHub. Stop running instances before using `tdotme update --apply` on a standalone installation. For a Cargo-managed installation use `cargo install --locked --path . --force` from the updated source.
+| Task | Tools |
+| --- | --- |
+| Check access and find conversations | `health`, `chats`, `people`, `search` |
+| Read messages, media and incoming events | `messages`, `media`, `wait` |
+| Query the local mirror and combine reads | `sql`, `batch` |
+| Opt in to Telegram changes | `draft`, `send`, `forward`, `message_action`, `triage` |
+| Opt in to webhook delivery | `watch` |
 
-For a container build, run `docker build -t tdotme .`. Add `--build-arg WITH_FFMPEG=true` to include video processing. The image runs as UID 10001. Mount a private writable volume at `/data` and a read-only profile at `/home/tdotme/.config/tdotme/.env`. For HTTP, set a bearer token in the profile, pass `serve --transport http --host 0.0.0.0` inside the container and publish the port only on the host's loopback interface with `-p 127.0.0.1:8765:8765`.
+The first nine tools are enabled on a fresh profile. A chat allowlist disables SQL. Add individual grants in the [profile](.env.example). For example, `TELEGRAM_EXPOSED_TOOLS=read-only+draft` lets an agent prepare a reply for you to review in Telegram. Saving and clearing drafts changes Telegram state.
 
-## Development
+## Run it your way
+
+Use **stdio** for one client. For several clients, run **one HTTP server** and connect local clients through the built-in stdio proxy. Both modes use the same Rust binary and support multiple Telegram accounts. Each client shares the server's permissions. [Operations and Docker](docs/operations.md)
+
+Want to try it without a Telegram login? From a checkout, run a two-account example with synthetic messages.
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-cargo build --release --locked
-shellcheck install.sh
+cargo test --locked --test offline mirror_batch -- --nocapture
 ```
 
-The test suite uses synthetic Telegram records, temporary databases, generated media, loopback HTTP and a child process speaking MCP. Run `cargo test --locked --test examples` to check the JSON examples offline. Install `ffmpeg` and `ffprobe` to exercise the media integration tests.
+[Contributing](CONTRIBUTING.md) · [Documentation index for agents](llms.txt) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
 
-[Tool examples and architecture](SPEC.md) · [Security](SECURITY.md) · [Release notes](CHANGELOG.md) · [MIT](LICENSE)
+tdotme is an independent project. It is not affiliated with Telegram.
