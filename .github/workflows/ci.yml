@@ -232,10 +232,13 @@ jobs:
             tdotme-aarch64-unknown-linux-gnu tdotme-x86_64-unknown-linux-gnu
             tdotme-local-aarch64-apple-darwin tdotme-local-x86_64-apple-darwin
             tdotme-local-aarch64-unknown-linux-gnu tdotme-local-x86_64-unknown-linux-gnu
-            tdotme-x86_64-pc-windows-msvc.exe install.sh install.ps1
+            tdotme-x86_64-pc-windows-msvc.exe install.sh install.ps1 HEX-LICENSE
           )
+          cp src/models/HEX-LICENSE HEX-LICENSE
           for asset in "${assets[@]}"; do test -s "$asset"; done
           sha256sum "${assets[@]}" > SHA256SUMS
+          awk '/^# tdotme / && ++section > 1 {exit} NR > 1 {print}' CHANGELOG.md > release-notes.md
+          test -s release-notes.md
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --latest --title "tdotme ${GITHUB_REF_NAME#tdotme-v}" \
-            --notes-file CHANGELOG.md SHA256SUMS "${assets[@]}"
+            --notes-file release-notes.md SHA256SUMS "${assets[@]}"

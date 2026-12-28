@@ -1,3 +1,18 @@
+# tdotme 0.2.0
+
+## Voice notes
+
+- For a voice note without text, `messages` now suggests a ready-to-use `media` call and identifies whether it will upload audio. OpenAI-compatible transcription works without Telegram Premium, a GUI or a download directory.
+- Existing speech keys, endpoints, model selections and Telegram Premium settings carry over. History reads never send audio to an external speech provider. Explicit transcription, full inspection and configured background rules can incur charges.
+- Concurrent requests share cached results. A short retry guard helps avoid repeat charges after an uncertain upload.
+- `TELEGRAM_DOWNLOAD_SUBDIR=.` now means the first allowed directory. A request can still add a nested subdirectory.
+
+## Setup and upgrades
+
+Run `tdotme setup` to configure individual groups or skip them and keep your settings. The standard build includes cloud transcription. Local inference requires a separate build and explicit model installation. On macOS and Linux, use `bash install.sh --local-asr` with this release's installer, then choose a model under **Voice transcription**. The download is verified before activation. See [model choices and privacy](https://github.com/kxddry/tdotme/blob/tdotme-v0.2.0/docs/voice.md) and [upgrade instructions](https://github.com/kxddry/tdotme/blob/tdotme-v0.2.0/docs/operations.md#update-or-uninstall).
+
+The local build includes adaptations from [Hex](https://github.com/anomalyco/hex/tree/v3.9.1) under the [MIT license](https://github.com/kxddry/tdotme/blob/tdotme-v0.2.0/src/models/HEX-LICENSE). Model weights are downloaded separately.
+
 # tdotme 0.1.1
 
 New profiles use `read-only+draft`. An agent can read messages and save a reply in Telegram for you to review. It can also replace or clear an existing draft. Sending, forwarding and other account actions stay disabled.
