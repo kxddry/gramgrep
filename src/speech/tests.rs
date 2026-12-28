@@ -451,7 +451,7 @@ async fn voice_hint_and_explicit_cloud_request_share_the_cache() -> Result<()> {
 
     let args: Media = serde_json::from_value(before["transcribe"]["args"].clone())?;
     let r = Recording::document(37, 4, 6);
-    let request = || transcribe(&app, &account, r, b"OggS", "audio/ogg; codecs=opus", &args);
+    let request = || transcribe(&app, &account, r, b"OggS", "Audio/OGG; codecs=opus", &args);
     let (a, b) = tokio::try_join!(request(), request())?;
     assert_ne!(a["cached"], b["cached"]);
     let mut after = row.clone();

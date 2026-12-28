@@ -248,7 +248,6 @@ pub(super) async fn recognize(
         ensure!(mime.starts_with("audio/"), "NO_AUDIO: unknown audio format");
         (bytes.to_vec(), mime, 0.)
     };
-    let mime = mime.split(';').next().unwrap_or(mime).trim();
     let ext = match mime {
         "audio/mpeg" => "mp3",
         "audio/ogg" => "ogg",

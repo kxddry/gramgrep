@@ -194,10 +194,10 @@ pub(super) fn configure(edit: &mut Edit<'_>, q: &mut impl Questions) -> Result<b
         cfg.flag(ON_READ, false)
     );
     eprintln!("  local     Run a downloaded model on this device with ffmpeg.
-  external  Send audio to an OpenAI-compatible service.
+  external  Transcribe and full audio/video inspection upload uncached audio to an OpenAI-compatible service and may incur fees.
   telegram  Include transcripts and request Telegram Premium recognition on read.
   off       Disable transcription, including background rules.
-Local and external use explicit media transcribe requests unless you enable background transcription.");
+History reads never submit audio to the external provider. Background recognition is a separate choice.");
     let choice = q
         .ask("Voice transcription mode [keep]: ")?
         .to_ascii_lowercase();

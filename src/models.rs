@@ -132,23 +132,22 @@ pub fn choices(languages: &str) -> Result<Vec<&'static Model>> {
     let regional = langs.iter().all(|l| matches!(*l, "en" | "ru" | "uk"));
     let bilingual = langs.iter().all(|l| matches!(*l, "en" | "ru"));
     let small_cpu = std::thread::available_parallelism().is_ok_and(|n| n.get() <= 2);
-    let recommended =
-        if cfg!(feature = "tinyasr") && regional && (small_cpu || langs.contains(&"uk")) {
-            "tinyasr"
-        } else if langs == ["en"] {
-            "base.en"
-        } else if bilingual {
-            "gigaam-v4"
-        } else if langs.contains(&"yue")
-            || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
-                && (languages == "auto" || langs.len() > 1))
-        {
-            "turbo"
-        } else if small_cpu {
-            "base"
-        } else {
-            "small"
-        };
+    let recommended = if langs == ["en"] {
+        "base.en"
+    } else if cfg!(feature = "tinyasr") && regional && (small_cpu || langs.contains(&"uk")) {
+        "tinyasr"
+    } else if bilingual {
+        "gigaam-v4"
+    } else if langs.contains(&"yue")
+        || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && (languages == "auto" || langs.len() > 1))
+    {
+        "turbo"
+    } else if small_cpu {
+        "base"
+    } else {
+        "small"
+    };
     let mut options: Vec<_> = MODELS
         .iter()
         .filter(|model| match model.id {
@@ -225,6 +224,16 @@ impl Model {
             })
             .collect()
     }
+}
+
+/// Offline diagnostic. The server still checks the model before first use.
+pub fn verify(cfg: &Config) -> Result<&'static str> {
+    let model = selected(cfg)?;
+    crate::decoder::command("ffmpeg")?;
+    model
+        .load(cfg)
+        .context("missing or corrupt local model, run 'tdotme setup'")?;
+    Ok(model.id)
 }
 
 pub async fn install(cfg: &Config) -> Result<()> {

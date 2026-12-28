@@ -22,11 +22,12 @@ use tokio::{
 mod background;
 mod external;
 mod local;
-pub(crate) const UNCONFIGURED: &str =
-    "TRANSCRIBE_UNCONFIGURED: configure Voice transcription in 'tdotme setup'";
 mod telegram;
 pub use background::{health, worker};
 pub use telegram::update;
+
+pub(crate) const UNCONFIGURED: &str =
+    "TRANSCRIBE_UNCONFIGURED: configure Voice transcription in 'tdotme setup'";
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -234,11 +235,17 @@ async fn recognize(
     ensure!(provider != "off", UNCONFIGURED);
     ensure!(bytes.len() <= external::MAX_BYTES, "MEDIA_TOO_LARGE");
     ensure!(!bytes.is_empty(), "NO_AUDIO");
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
     if provider == "local" {
         let timed = matches!(mode, external::Mode::Explicit { timed: true, .. });
-        return local::recognize(app, bytes, mime, timed).await.map(Some);
+        return local::recognize(app, bytes, &mime, timed).await.map(Some);
     }
-    app.audited(external::recognize(app, account, r, bytes, mime, mode))
+    app.audited(external::recognize(app, account, r, bytes, &mime, mode))
         .await
 }
 

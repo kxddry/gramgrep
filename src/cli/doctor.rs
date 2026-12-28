@@ -114,6 +114,9 @@ fn local(cfg: &Config) -> Vec<Check> {
         "config",
         Serve::default().endpoint(cfg).map(|_| "valid"),
     )];
+    if cfg.speech_provider() == "local" {
+        checks.push(Check::new("local speech", tdotme::models::verify(cfg)));
+    }
     for label in &cfg.labels {
         checks.push(Check::new(label, session(cfg, label)));
     }

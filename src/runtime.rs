@@ -137,6 +137,9 @@ impl App {
     }
 
     async fn open(cfg: Config, offline: bool, workers: bool) -> Result<Self> {
+        if cfg.speech_provider() == "local" {
+            crate::models::selected(&cfg)?;
+        }
         let mut dir = fs::DirBuilder::new();
         #[cfg(unix)]
         {

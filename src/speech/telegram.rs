@@ -120,6 +120,39 @@ fn premium_checks_and_rpc_errors_use_codes_for_optional_recognition() {
     );
 }
 
+#[tokio::test]
+async fn non_premium_read_suggests_media_without_uploading() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = crate::Config::from_profile_str(
+        "TELEGRAM_TRANSCRIBE_ON_READ=true\nTELEGRAM_TRANSCRIBE_OPENAI_API_KEY=fixture\nTELEGRAM_TRANSCRIBE_OPENAI_URL=http://127.0.0.1:1",
+        &dir.path().join("test.env"),
+    )?;
+    let app = App::start(cfg, true).await?;
+    let a = Account::offline("default", 7);
+    let mut row = json!({"chat_id":37,"id":4,"text":"","media":{"kind":"voice","source_id":6}});
+    let r = Recording::from_row(&row).unwrap();
+    app.mirror
+        .upsert_messages(&a.label, std::slice::from_ref(&row))?;
+    // Supply the same result as the Premium check without opening a session.
+    let error = crate::failure(&anyhow::anyhow!(PREMIUM_REQUIRED))["error"].take();
+    let request: Shared<Request> = futures::future::ready(Err(error)).boxed().shared();
+    let (updates, _rx) = mpsc::channel(1);
+    app.events.speech().flights.lock().unwrap().insert(
+        (a.label.clone(), r),
+        Flight {
+            result: request.downgrade().unwrap(),
+            updates,
+        },
+    );
+    read_scope(enrich(&app, &a, &mut row, &Messages::default())).await;
+    assert_eq!(row["transcribe"]["args"]["action"], "transcribe");
+    assert_eq!(row["transcribe"]["uploads_audio"], true);
+    assert!(row.get("transcript_error").is_none());
+    assert!(r.cached(&app, &a)?.is_none());
+    assert!(!app.config.data_dir.join("audit.jsonl").exists());
+    Ok(())
+}
+
 #[test]
 fn pending_and_unrelated_updates_are_ignored_even_during_an_early_final() {
     let events = Events::new();

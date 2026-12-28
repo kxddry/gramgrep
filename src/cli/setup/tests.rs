@@ -48,6 +48,29 @@ const LEGACY: &str = "# preserved\n\
     TELEGRAM_EXPOSED_TOOLS=read-only";
 
 #[tokio::test]
+async fn setup_recovers_a_profile_from_a_different_build() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("config.env");
+    fs::write(
+        &file,
+        "TELEGRAM_TRANSCRIBE_PROVIDER=local\nTELEGRAM_TRANSCRIBE_LOCAL_MODEL=tinyasr\nTELEGRAM_TRANSCRIBE_LANGUAGES=ru,en\n",
+    )?;
+    let mut edit = Edit::open(&file)?;
+    let cfg = edit.config()?;
+    if !cfg!(feature = "tinyasr") {
+        assert!(tdotme::App::start(cfg.clone(), true).await.is_err());
+    }
+    voice::local(&mut edit, &cfg, "base", None)?;
+    assert_eq!(
+        edit.config()?.get("TELEGRAM_TRANSCRIBE_LOCAL_MODEL"),
+        Some("base")
+    );
+    let cfg = wizard(&file, &["n", "", "", "y", "off", ""], None).await?;
+    assert_eq!(cfg.speech_provider(), "off");
+    Ok(())
+}
+
+#[tokio::test]
 async fn deferred_login_can_configure_premium_and_keep_the_profile() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("config/.env");

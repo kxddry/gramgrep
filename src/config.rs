@@ -289,9 +289,12 @@ impl Config {
             "invalid TELEGRAM_TRANSCRIBE_PRIORITY"
         );
         match cfg.speech_provider() {
-            "local" => {
-                crate::models::selected(&cfg)?;
-            }
+            // Setup must be able to replace a model from a different build.
+            // Validate runtime availability when opening the server.
+            "local" => ensure!(
+                cfg.get("TELEGRAM_TRANSCRIBE_LOCAL_MODEL").is_some(),
+                "select a local speech model with 'tdotme setup'"
+            ),
             "external" => ensure!(
                 cfg.get("TELEGRAM_TRANSCRIBE_OPENAI_API_KEY").is_some(),
                 "external speech requires a provider key"
