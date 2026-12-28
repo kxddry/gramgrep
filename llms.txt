@@ -15,5 +15,5 @@ Use account, chat_id and id together to identify a live message. In SQL the mess
 - [Security](https://github.com/kxddry/tdotme/blob/main/SECURITY.md): Tool permissions, local data and external requests.
 - [Settings](https://github.com/kxddry/tdotme/blob/main/.env.example): Annotated profile.
 - [Operations](https://github.com/kxddry/tdotme/blob/main/docs/operations.md): Shared HTTP, offline mode, Docker and updates.
-- [Migration](https://github.com/kxddry/tdotme/blob/main/docs/migration.md): Move from the earlier Python versions.
+- [Website](https://ivakudry.me/tdotme): Installation, interactive examples and permissions.
 - [Benchmarks](https://github.com/kxddry/tdotme/blob/main/benchmarks/README.md): Synthetic workload and reproduction steps.

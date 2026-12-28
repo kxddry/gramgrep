@@ -2,7 +2,7 @@
 
 ## Install a native binary
 
-The [one-command installer](../README.md#quickstart) supports macOS and Linux with glibc on arm64 and x86_64, and Windows x64. You need neither Cargo nor Python. Video processing and audio extraction additionally use `ffmpeg` and `ffprobe`.
+The [one-command installer](../README.md#quickstart) downloads a ready-to-run binary for macOS and Linux with glibc on arm64 and x86_64, or Windows x64. Video processing and audio extraction additionally use `ffmpeg` and `ffprobe`.
 
 | Platform | Default location | Install without signing in |
 | --- | --- | --- |

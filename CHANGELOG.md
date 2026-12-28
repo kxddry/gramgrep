@@ -22,11 +22,7 @@ The installer checks the binary against `SHA256SUMS` and opens setup on the firs
 
 # tdotme 0.1.0
 
-The first Rust edition of tdotme brings Telegram to AI agents through the Model Context Protocol. The server, account login, local index, HTTP proxy and diagnostics ship in one executable.
-
-## For people upgrading
-
-This starts a new version line. The older Python releases used different session files, database schemas and installation tools. Keep their data separate. Start with a new profile, sign in with `tdotme setup` and reconnect your client. Native releases use tags of the form `tdotme-vX.Y.Z`.
+tdotme brings Telegram to AI agents through the Model Context Protocol. The server, account login, local index, HTTP proxy and diagnostics ship in one Rust executable.
 
 ## For agents
 
@@ -42,4 +38,4 @@ This starts a new version line. The older Python releases used different session
 - Connect one client over stdio or let multiple trusted clients share one authenticated HTTP process.
 - Check files with `tdotme doctor --offline`. Run `tdotme doctor` with the server stopped to check live connectivity. The server validates update positions before use and releases session locks on shutdown.
 
-See https://github.com/kxddry/tdotme for setup, migration and security guidance.
+See the [tdotme website](https://ivakudry.me/tdotme) for installation and [security guidance](https://github.com/kxddry/tdotme/blob/main/SECURITY.md) for access controls.

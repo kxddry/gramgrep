@@ -6,7 +6,7 @@
 
 Search personal Telegram accounts, read the replies around a decision and inspect the attached spec from your editor. One executable includes the MTProto client and a local SQLite index. **Agents can prepare drafts by default. You send them.**
 
-[Quickstart](#quickstart) · [Agent recipes](docs/agents.md) · [Benchmarks](benchmarks/README.md) · [Tool reference](SPEC.md) · [Security](SECURITY.md) · [Migrating from Python](docs/migration.md)
+[Website](https://ivakudry.me/tdotme) · [Quickstart](#quickstart) · [Agent recipes](docs/agents.md) · [Benchmarks](benchmarks/README.md) · [Tool reference](SPEC.md) · [Security](SECURITY.md)
 
 | 0.80 ms | 28.3 MiB | 8 steps |
 | :--- | :--- | :--- |
