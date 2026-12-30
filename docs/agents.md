@@ -68,6 +68,7 @@ Read `data.results.hits.rows` and `data.results.replies`. Check `data.errors` be
 - For object results, use `select` to keep IDs, dates and the few fields that support the answer. For SQL, choose columns in the query. A later batch step can only reference fields still present in an earlier result.
 - Set a small tool `limit` first. The batch `max_bytes` budget caps the JSON response, while Telegram request limits apply independently. Inspect `meta.truncated`, `meta.stopped_reason` and any `retry_after_sec`.
 - Across accounts, check `meta.account_errors` and preserve account labels in every reference. An offline account can be missing from an otherwise successful answer.
+- To continue a [single chat across accounts](../SPEC.md#merged-history), call `messages(account="all", chat=101, limit=10)` directly. Keep the original bounds and filters. Pass `meta.next_cursor` as `cursor` even after an empty page. Respect retry delays and sort again after a source recovers.
 - When inspecting an attachment, start with metadata. Full inspection can upload audio if an external transcription provider is configured. [Speech and network access](../SECURITY.md#telegram-and-speech-providers)
 - For a long-running task, capture `health.data.boot_id` and `health.data.last_seq` before doing other work. Supply them as `boot_id` and `after_seq` to `wait`. Advance the cursor after processing the returned events. [Event recovery](../SPEC.md#events-and-recovery)
 

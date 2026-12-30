@@ -32,7 +32,7 @@ Parse the first text block as JSON. Any following image blocks contain JPEGs in 
 | `meta.truncated=true` | Check limits, `meta.stopped_reason` and any continuation. Some scans and size limits have no cursor. |
 | `meta.next_cursor` | Repeat the original arguments with `cursor` set to this token. On `INVALID_CURSOR`, restart the query and deduplicate. |
 
-Dialog and search cursors live in memory for up to 15 minutes. A restart, eviction or changed account page can invalidate a cursor earlier. Under a chat allowlist, a scan can reach its limit before finding another visible result.
+Dialog, search and merged history cursors live in memory for up to 15 minutes. A restart, eviction or changed source can invalidate a cursor earlier. Under a chat allowlist, a scan can reach its limit before finding another visible result.
 
 The default call deadline is 55 seconds (`TELEGRAM_TOOL_TIMEOUT_SECONDS`), including all steps of a batch. Rate limits apply per account and operation, with extra limits for some peers. One tool call can make several Telegram requests. Check `health` for rate state. After a write timeout, [verify the result before retrying](#delivery-and-retries).
 
@@ -76,7 +76,8 @@ By default, `messages` saves returned history to the mirror except for scheduled
 
 - `after_id` and `before_id` are exclusive. A lower bound alone defaults to ascending order. Set `reverse=true` for oldest first or `false` for newest first.
 - `from_date` and `to_date` are inclusive. Supply `YYYY-MM-DD` or ISO 8601 timestamps. A date covers the whole day and a missing time zone means UTC.
-- For a single-account scan, pass `meta.next_after_id` as `after_id` or `meta.next_before_id` as `before_id` when present. Keep the account, chat, topic, filters and order unchanged. Even an empty page can have a continuation if the scan budget ran out while filtering. Under a chat allowlist, continuation requires another visible match. ID lists, `around_id` and merged history have no shared continuation.
+- For a single-account scan, pass `meta.next_after_id` as `after_id` or `meta.next_before_id` as `before_id` when present. Keep the account, chat, topic, filters and order unchanged. Even an empty page can have a continuation if the scan budget ran out while filtering. Under a chat allowlist, continuation requires another visible match.
+- For a [merged history scan](#merged-history), pass `meta.next_cursor` as `cursor`. ID lists and `around_id` have no continuation.
 - With `unread_only`, a manually marked dialog can fall back to recent history when the unread scan finds no matches. A partial scan keeps its continuation and order.
 - `ids` takes up to the first 200 IDs in a single chat. Repeated IDs within that input window return once, in first occurrence order. Use `around_id` separately. `context_size` defaults to 5 on each side and caps at 50, allowing up to 101 messages per chat.
 
@@ -87,6 +88,15 @@ For independent offsets, send `messages` with `chats` instead of `chat`. The ser
 3. Use `after_map` to fill missing lower bounds, for example `{"work:101":42,"202":0}`. An account-qualified match takes priority over a plain key. With no `chats`, the map keys select the chats and each key supplies its own offset.
 4. Save progress separately for each account, chat and topic. Check `data.chats`, `data.errors`, `meta.truncated`, `meta.skipped_timeout` and `meta.skipped_rate_limited`. Each error identifies the account, requested chat and effective `topic_id` when set. Keep the prior offset for failed or skipped chats.
 5. In a multi-chat read, look for `next_after_id` or `next_before_id` on each `data.chats` entry. Use a separate `chat` request for each distinct upper bound because `before_id` applies to the whole batch.
+
+### Merged history
+
+Call `messages` directly with `account="all"` and one `chat`. For example, start with `{"account":"all","chat":101,"topic_id":7,"after_id":40,"limit":10}`. Repeat **all** original arguments, including the original bounds and limit, adding or replacing only `cursor` with `meta.next_cursor`. A short or empty page can have a cursor while the server scans a sparse topic. Stop when the cursor is absent and check errors from every page.
+
+- The cursor supports `kind="normal"` (the default), including date, topic, query and sender filters. Merged `ids`, `around_id` and `unread_only=true` reads remain available without pagination. A cursor on another mode or a changed request fails with `INVALID_CURSOR`. An active source resolving to a different user, chat or sender also invalidates the cursor.
+- Each label resolves the chat independently. Keep both copies of a message visible through two accounts, even when the IDs and dates match. Deduplicate only by `(account, chat_id, id)`. A single new `before_id` or `after_id` can skip another account's rows.
+- For stable histories with dates increasing or equal in ID order, the merged order is `date_utc`, then `id`, both in the requested direction, then account label ascending. The server advances each source past emitted rows or an empty filtered scan. If it detects incompatible date and ID order, it returns `INVALID_RESPONSE`. Read the accounts separately in that case. These are live reads. Bound the period and reconcile changes separately.
+- `data.accounts` includes the successful sources for this call. Exhausted sources drop out. A temporary failure keeps the source's previous position. Respect `meta.retry_after_sec` and continue with the returned cursor. If all active sources fail temporarily, retry the same input. A recovered source can return earlier rows, so sort the combined results again after partial failures. Permanent failures appear in `meta.account_errors` and leave the scan. Read those accounts separately once available.
 
 ## Events and recovery
 
