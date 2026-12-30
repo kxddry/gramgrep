@@ -119,7 +119,10 @@ async fn explicit_ids_repeat_across_rpc_pages_but_respect_the_input_cap() {
 async fn invalid_saved_tag_fails_before_peer_resolution() {
     let (_root, app, account) = offline().await;
     let args = messages(json!({"chat":"me","saved_tag":"custom:0"}));
-    let error = run(&app, &account, &args).await.err().unwrap();
+    let error = run(&app, &account, &args, &mut Offset::default())
+        .await
+        .err()
+        .unwrap();
     assert!(error.to_string().contains("custom:<positive_document_id>"));
 }
 
@@ -159,14 +162,14 @@ async fn topic_grant_cannot_authorize_a_special_history_or_a_different_topic() -
         json!({"chat":"me", "saved_peer":channel}),
         json!({"chat":channel, "topic_id":8, "ids":[]}),
     ] {
-        let err = run(&app, &account, &messages(args))
+        let err = run(&app, &account, &messages(args), &mut Offset::default())
             .await
             .err()
             .context("unexpected access")?;
         assert!(err.to_string().starts_with("ACCESS_DENIED:"), "{err}");
     }
     let args = messages(json!({"chat":channel, "topic_id":7, "ids":[]}));
-    let out = run(&app, &account, &args).await?;
+    let out = run(&app, &account, &args, &mut Offset::default()).await?;
     assert_eq!(out.data["chat_id"], channel);
     assert_eq!(out.data["messages"], json!([]));
     Ok(())

@@ -223,6 +223,14 @@ impl App {
 
     async fn for_account(&self, request: &Request) -> Result<Output> {
         let label = request.account().unwrap_or(&self.config.default_account);
+        if let Request::Messages(args) = request
+            && args.cursor.is_some()
+        {
+            ensure!(
+                label == "all" && args.merged_scan(),
+                "INVALID_CURSOR: cursor requires an account=all normal chat scan"
+            );
+        }
         if label == "all" {
             self.all(request).await
         } else if let Request::Messages(args) = request
@@ -230,11 +238,17 @@ impl App {
         {
             history::multi(self, label, args).await
         } else {
-            self.one(request, label, 0).await
+            self.one(request, label, &mut accounts::Position::default())
+                .await
         }
     }
 
-    async fn one(&self, request: &Request, label: &str, replayed: usize) -> Result<Output> {
+    async fn one(
+        &self,
+        request: &Request,
+        label: &str,
+        start: &mut accounts::Position,
+    ) -> Result<Output> {
         if let Request::Media(args) = request {
             // Media targets select and report their own accounts.
             return media::run(self, label, args).await;
@@ -254,7 +268,7 @@ impl App {
                     if args.chat.is_none() {
                         self.charge(label, "dialogs", None)?;
                     }
-                    dialogs::chats(self, ac, args, replayed).await
+                    dialogs::chats(self, ac, args, start.replayed()).await
                 }
                 Request::People(args) => {
                     self.charge(label, "default", None)?;
@@ -266,9 +280,9 @@ impl App {
                         _ => "search",
                     };
                     self.charge(label, category, None)?;
-                    dialogs::search(self, ac, args, replayed).await
+                    dialogs::search(self, ac, args, start.replayed()).await
                 }
-                Request::Messages(args) => history::run(self, ac, args).await,
+                Request::Messages(args) => history::run(self, ac, args, &mut start.history).await,
                 Request::Draft(args) => compose::draft(self, ac, args).await,
                 Request::Send(args) => compose::send(self, ac, args).await,
                 Request::Forward(args) => actions::forward(self, ac, args).await,

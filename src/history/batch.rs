@@ -154,9 +154,16 @@ pub(super) async fn run(app: &App, default: &str, args: &Messages) -> Result<Out
         let label = target.account;
         let result = async {
             let ac = app.account(label)?;
-            single(app, &ac, args, Some(&target.chat), target.window)
-                .await
-                .inspect_err(|e| app.rpc_error(&ac, e))
+            single(
+                app,
+                &ac,
+                args,
+                Some(&target.chat),
+                target.window,
+                &mut Offset::default(),
+            )
+            .await
+            .inspect_err(|e| app.rpc_error(&ac, e))
         }
         .await;
         match result {

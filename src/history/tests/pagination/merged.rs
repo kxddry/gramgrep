@@ -329,3 +329,132 @@ proptest! {
         runtime.block_on(check_union([a,b],asc,limit,shift)).unwrap();
     }
 }
+
+#[tokio::test]
+async fn overlapping_rpc_pages_keep_only_emitted_transcription_hints() -> Result<()> {
+    let n = |id| note(id, 7, 0, false);
+    let (_dir, mut app) = sources([vec![n(42), n(43), n(44)], vec![n(42), n(44)]]).await?;
+    let normal = app.history_page.take().unwrap();
+    app.history_page = Some(Arc::new(move |label, asc, bound, limit| {
+        if label == "default" {
+            return Ok(match bound {
+                0 => page(vec![n(44), n(43), n(43)], 3, false),
+                43 => page(vec![n(43), n(42)], 1, false),
+                _ => panic!("unexpected bound {bound}"),
+            });
+        }
+        normal(label, asc, bound, limit)
+    }));
+    app.mirror
+        .save_transcript("work", CHAT, 44, 44, &json!({"text":"cached"}))?;
+    let mut args = json!({"chat":CHAT,"topic_id":7,"account":"all","limit":3});
+    let first = app.call("messages", args.clone()).await?;
+    assert_eq!(
+        keys(&first.data),
+        [key("default", 44), key("work", 44), key("default", 43)]
+    );
+    assert_eq!(first.data["messages"][1]["transcript"], "cached");
+    let hints = first.data["batch_transcribe"].as_array().unwrap();
+    assert_eq!(hints.len(), 1);
+    assert_eq!(
+        hints[0]["args"],
+        json!({
+            "action":"transcribe","chat":CHAT,"topic_id":7,"account":"default","msg_ids":[44,43]
+        })
+    );
+    args["cursor"] = continuation(&first)?;
+    let last = app.call("messages", args).await?;
+    assert_eq!(keys(&last.data), [key("default", 42), key("work", 42)]);
+    assert_eq!(last.meta["truncated"], false);
+    let hints = last.data["batch_transcribe"].as_array().unwrap();
+    assert_eq!(hints.len(), 2);
+    for (hint, label) in hints.iter().zip(LABELS) {
+        assert_eq!(hint["args"]["account"], label);
+        assert_eq!(hint["args"]["msg_ids"], json!([42]));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_label_can_join_after_the_other_is_exhausted() -> Result<()> {
+    let (_dir, mut app) = forum().await?;
+    app.history_page = Some(Arc::new(|label, _, bound, _| {
+        assert_eq!(bound, 0);
+        let id = if label == "work" { 10 } else { 20 };
+        Ok(page(vec![message(id, 7)], 1, false))
+    }));
+    let mut args = json!({"chat":CHAT,"account":"all"});
+    let first = app.call("messages", args.clone()).await?;
+    assert_eq!(
+        first.meta["account_errors"]["default"]["code"],
+        "ACCOUNT_OFFLINE"
+    );
+    assert_eq!(keys(&first.data), [key("work", 10)]);
+    args["cursor"] = continuation(&first)?;
+    install(&app, Account::offline("default", 1)).await?;
+    let last = app.call("messages", args).await?;
+    assert_eq!(last.data["accounts"], json!(["default"]));
+    assert_eq!(keys(&last.data), [key("default", 20)]);
+    assert_eq!(last.meta["truncated"], false);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_account_invalidates_the_whole_cursor() -> Result<()> {
+    let (_dir, app) = sources([vec![message(9, 7), message(10, 7)], vec![message(8, 7)]]).await?;
+    let mut args = json!({"chat":CHAT,"account":"all","limit":1});
+    let first = app.call("messages", args.clone()).await?;
+    args["cursor"] = continuation(&first)?;
+    install(&app, Account::offline("work", 3)).await?;
+    let err = app.call("messages", args).await.err().unwrap();
+    assert_eq!(crate::failure(&err)["error"]["code"], "INVALID_CURSOR");
+    Ok(())
+}
+
+#[tokio::test]
+async fn visible_lookahead_is_required_under_a_topic_allowlist() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = Config::from_profile_str(
+        &format!(
+            "TELEGRAM_SESSION_NAME=home\nTELEGRAM_SESSION_NAME_WORK=work\nTELEGRAM_ALLOWED_CHAT_IDS={CHAT}:7"
+        ),
+        &dir.path().join("test.env"),
+    )?;
+    let mut app = App::start(cfg, true).await?;
+    for (label, user) in [("default", 1), ("work", 2)] {
+        install(&app, Account::offline(label, user)).await?;
+    }
+    app.history_page = Some(Arc::new(|label, asc, bound, limit| {
+        let topic = if label == "default" { 7 } else { 8 };
+        let mut rows: Vec<_> = (1..=100).map(|id| message(id, 8)).collect();
+        rows.extend([message(101, topic), message(102, topic)]);
+        Ok(slice(&rows, asc, bound, limit))
+    }));
+    let mut args = json!({"chat":CHAT,"account":"all","limit":1});
+    for id in [102, 101] {
+        let out = app.call("messages", args.clone()).await?;
+        assert_eq!(keys(&out.data), [key("default", id)]);
+        assert_eq!(out.meta["scanned"], 1);
+        if id == 102 {
+            args["cursor"] = continuation(&out)?;
+        } else {
+            assert_eq!(out.meta["truncated"], false);
+            assert!(out.meta.get("next_cursor").is_none());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reordered_dates_cannot_advance_past_an_unseen_id() -> Result<()> {
+    let (_dir, app) = sources([vec![note(11, 7, 2, false), note(12, 7, 1, false)], vec![]]).await?;
+    for limit in [1, 2] {
+        let mut args = json!({"chat":CHAT,"account":"all","limit":limit});
+        if limit == 1 {
+            args["cursor"] = continuation(&app.call("messages", args.clone()).await?)?;
+        }
+        let err = app.call("messages", args).await.err().unwrap();
+        assert_eq!(crate::failure(&err)["error"]["code"], "INVALID_RESPONSE");
+    }
+    Ok(())
+}

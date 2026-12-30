@@ -492,3 +492,24 @@ async fn stdio_from_native_executable() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn history_cursor_is_scoped_before_access() -> Result<()> {
+    offline("read-only", "", async |client| {
+        for args in [
+            json!({"chat":10,"cursor":"unknown"}),
+            json!({"chat":10,"account":"all","cursor":"unknown"}),
+            json!({"chats":[10],"cursor":"unknown"}),
+            json!({"after_map":{"10":1},"cursor":"unknown"}),
+            json!({"chat":10,"account":"all","ids":[1],"cursor":"unknown"}),
+            json!({"chat":10,"account":"all","around_id":1,"cursor":"unknown"}),
+            json!({"chat":10,"account":"all","unread_only":true,"cursor":"unknown"}),
+        ] {
+            call(client, "messages", &args, Some("INVALID_CURSOR")).await?;
+        }
+        let invalid = json!({"chat":10,"account":"all","cursor":12});
+        call(client, "messages", &invalid, Some("INVALID_ARGUMENT")).await?;
+        Ok(())
+    })
+    .await
+}

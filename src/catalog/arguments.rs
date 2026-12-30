@@ -115,6 +115,8 @@ pub(crate) struct Messages {
     pub(crate) chats: Option<Vec<Either<Peer, ChatTarget>>>,
     pub(crate) after_map: Option<BTreeMap<String, i32>>,
     pub(crate) account: Option<String>,
+    /// meta.next_cursor from the same account=all normal chat scan.
+    pub(crate) cursor: Option<String>,
     pub(crate) topic_id: Option<i32>,
     pub(crate) ids: Option<Vec<i32>>,
     pub(crate) after_id: Option<i32>,

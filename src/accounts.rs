@@ -87,17 +87,7 @@ impl<'a> Query<'a> {
         Ok(match request {
             Request::Chats(a) if a.chat.is_none() => Self::Chats(a),
             Request::Search(a) if matches!(a.scope, None | Some(Scope::MyChats)) => Self::Search(a),
-            Request::Messages(a)
-                if matches!(a.kind, None | Some(History::Normal))
-                    && a.chat.is_some()
-                    && a.chats.is_none()
-                    && a.after_map.is_none()
-                    && a.comments_of.is_none()
-                    && a.saved_peer.is_none()
-                    && a.saved_tag.is_none() =>
-            {
-                Self::Messages(a)
-            }
+            Request::Messages(a) if a.mergeable() => Self::Messages(a),
             Request::People(a) if a.action == Some(Person::Aliases) => {
                 ensure!(
                     a.cursor.is_none(),
@@ -122,8 +112,12 @@ impl<'a> Query<'a> {
         }
     }
 
-    fn paged(self) -> bool {
+    fn replay(self) -> bool {
         matches!(self, Self::Chats(_) | Self::Search(_))
+    }
+
+    fn history_scan(self) -> bool {
+        matches!(self, Self::Messages(a) if a.merged_scan())
     }
 
     fn for_account(self, label: &str, cursor: Option<String>) -> Request {
@@ -141,6 +135,7 @@ impl<'a> Query<'a> {
             }),
             Self::Messages(a) => Request::Messages(Messages {
                 account,
+                cursor: None,
                 // Even if unread state has no read marker, fetch the same end
                 // of every account's history before applying the merged limit.
                 reverse: if a.unread_only == Some(true) {
@@ -163,6 +158,23 @@ impl<'a> Query<'a> {
 }
 
 impl Messages {
+    fn mergeable(&self) -> bool {
+        matches!(self.kind, None | Some(History::Normal))
+            && self.chat.is_some()
+            && self.chats.is_none()
+            && self.after_map.is_none()
+            && self.comments_of.is_none()
+            && self.saved_peer.is_none()
+            && self.saved_tag.is_none()
+    }
+
+    pub(super) fn merged_scan(&self) -> bool {
+        self.mergeable()
+            && self.ids.is_none()
+            && self.around_id.is_none()
+            && self.unread_only != Some(true)
+    }
+
     fn merged_ascending(&self) -> bool {
         self.around_id.is_some()
             || self.ascending(
@@ -192,9 +204,10 @@ impl App {
         let token = match query {
             Query::Chats(a) => a.cursor.as_deref(),
             Query::Search(a) => a.cursor.as_deref(),
+            Query::Messages(a) => a.cursor.as_deref(),
             _ => None,
         };
-        let positions = if let Some(token) = token {
+        let mut positions = if let Some(token) = token {
             let expected = query.for_account("all", None);
             self.pages.load(token, |entry| match entry {
                 Continuation::Accounts { scope, positions } if **scope == expected => {
@@ -211,20 +224,26 @@ impl App {
                 .collect()
         };
         let responses =
-            futures::future::join_all(positions.iter().map(|(label, start)| async move {
+            futures::future::join_all(positions.iter_mut().map(|(label, start)| async move {
                 let request = query.for_account(label, start.cursor.clone());
-                self.one(&request, label, start.replayed()).await
+                self.one(&request, label, start).await
             }))
             .await;
         let mut merged = Merge::default();
         for ((label, start), response) in positions.into_iter().zip(responses) {
             match response {
                 Ok(out) => merged.add(query, &label, start, out)?,
+                Err(error)
+                    if query.history_scan()
+                        && failure(&error)["error"]["code"] == "INVALID_CURSOR" =>
+                {
+                    return Err(error);
+                }
                 Err(error) => merged.failed(label, start, error),
             }
         }
         let (mut output, next) = merged.finish(query)?;
-        if query.paged() && !next.is_empty() {
+        if (query.replay() || query.history_scan()) && !next.is_empty() {
             let token = self.pages.save(Continuation::Accounts {
                 scope: Box::new(query.for_account("all", None)),
                 positions: next,
@@ -253,7 +272,8 @@ fn identity(row: &Value) -> Result<Hit> {
 }
 
 #[derive(Clone, Default)]
-struct Position {
+pub(super) struct Position {
+    pub(super) history: crate::history::Offset,
     cursor: Option<String>,
     // A pin can be older than every regular dialog. Keep at most one page of
     // pending IDs plus a digest verifying the whole replayed prefix.
@@ -263,7 +283,7 @@ struct Position {
 }
 
 impl Position {
-    fn replayed(&self) -> usize {
+    pub(super) fn replayed(&self) -> usize {
         self.prefix.map_or(0, |(len, _)| len - self.pending.len())
     }
 
@@ -309,6 +329,37 @@ impl Position {
     }
 }
 
+struct HistoryPage {
+    start: Position,
+    remaining: usize,
+    next: Option<i32>,
+}
+
+// A single exclusive ID can only represent a prefix of one ordered source.
+// Sorting a reordered page before cutting it could silently skip a higher ID.
+fn check_history_order(start: &Position, items: &[Value], ascending: bool) -> Result<()> {
+    let mut prior = start
+        .history
+        .last_date
+        .as_deref()
+        .zip(start.history.bound.map(i64::from));
+    for row in items {
+        let (date, id) = order(row);
+        if let Some((prev_date, prev_id)) = prior {
+            ensure!(
+                if ascending {
+                    date >= prev_date && id > prev_id
+                } else {
+                    date <= prev_date && id < prev_id
+                },
+                "INVALID_RESPONSE: history order changed, read each account separately"
+            );
+        }
+        prior = Some((date, id));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Merge {
     rows: Vec<Value>,
@@ -322,6 +373,7 @@ struct Merge {
     truncated: bool,
     next: Positions,
     replay: BTreeMap<String, (Position, Vec<Hit>)>,
+    history: BTreeMap<String, HistoryPage>,
 }
 
 fn order(row: &Value) -> (&str, i64) {
@@ -348,12 +400,18 @@ impl Merge {
         let items = out.data[query.list().0]
             .as_array_mut()
             .context("INVALID_RESPONSE: missing account results")?;
-        self.scanned += out.meta["scanned"].as_u64().unwrap_or(items.len() as u64);
+        let count = items.len();
+        if let Query::Messages(a) = query
+            && a.merged_scan()
+        {
+            check_history_order(&start, items, a.merged_ascending())?;
+        }
+        self.scanned += out.meta["scanned"].as_u64().unwrap_or(count as u64);
         self.truncated |= out.meta["truncated"] == true;
         let mut ids = Vec::new();
         let replay_len = start.prefix.map_or(0, |(len, _)| len);
         for mut row in items.drain(..) {
-            if query.paged() {
+            if query.replay() {
                 let id = identity(&row)?;
                 ids.push(id);
                 if ids.len() > replay_len {
@@ -365,7 +423,7 @@ impl Merge {
             row["account"] = json!(label);
             self.rows.push(row);
         }
-        if query.paged() {
+        if query.replay() {
             start.validate(&ids)?;
             if let Some(cursor) = out.meta["next_cursor"].as_str() {
                 self.next.insert(
@@ -377,6 +435,20 @@ impl Merge {
                 );
             }
             self.replay.insert(label.to_owned(), (start, ids));
+        } else if query.history_scan() {
+            let next = out.meta["next_after_id"]
+                .as_i64()
+                .or_else(|| out.meta["next_before_id"].as_i64())
+                .map(i32::try_from)
+                .transpose()?;
+            self.history.insert(
+                label.to_owned(),
+                HistoryPage {
+                    start,
+                    remaining: count,
+                    next,
+                },
+            );
         }
         if let Some(folders) = out.data["folders"].as_array_mut() {
             for mut folder in folders.drain(..) {
@@ -420,6 +492,41 @@ impl Merge {
         self.truncated = true;
     }
 
+    fn advance_history(&mut self, limit: usize) -> Result<()> {
+        // An unfinished source may have an earlier hit than any other tail.
+        // Stop as soon as its last known row is emitted, even on a short page.
+        let mut returned = 0;
+        if !self
+            .history
+            .values()
+            .any(|p| p.remaining == 0 && p.next.is_some())
+        {
+            for row in self.rows.iter().take(limit) {
+                let page = row["account"]
+                    .as_str()
+                    .and_then(|label| self.history.get_mut(label))
+                    .context("INVALID_RESPONSE: missing history source")?;
+                page.start.history.bound = Some(identity(row)?.1.try_into()?);
+                page.start.history.last_date = Some(order(row).0.to_owned());
+                page.remaining -= 1;
+                returned += 1;
+                if page.remaining == 0 && page.next.is_some() {
+                    break;
+                }
+            }
+        }
+        self.rows.truncate(returned);
+        for (label, mut page) in std::mem::take(&mut self.history) {
+            if page.remaining == 0 {
+                let Some(next) = page.next else { continue };
+                // Includes empty scans that exhausted the local filter budget.
+                page.start.history.bound = Some(next);
+            }
+            self.next.insert(label, page.start);
+        }
+        Ok(())
+    }
+
     fn finish(mut self, query: Query<'_>) -> Result<(Output, Positions)> {
         if self.labels.is_empty() {
             return Err(self
@@ -438,6 +545,7 @@ impl Merge {
             Query::Aliases(_) | Query::Drafts(_) => None,
         };
         if let Some(ascending) = ascending {
+            // Stable ties retain the ascending account labels from Positions.
             self.rows.sort_by(|a, b| {
                 if ascending {
                     order(a).cmp(&order(b))
@@ -446,7 +554,9 @@ impl Merge {
                 }
             });
         }
-        if self.rows.len() > limit {
+        if query.history_scan() {
+            self.advance_history(limit)?;
+        } else if self.rows.len() > limit {
             self.truncated = true;
             self.rows.truncate(limit);
             for row in &self.rows {
@@ -611,8 +721,13 @@ mod tests {
                 assert_eq!(single.reverse, Some(ascending));
             }
             let mut merged = Merge::default();
-            merged.add(query, "a", Position::default(), page("messages", &[14, 12]))?;
-            merged.add(query, "b", Position::default(), page("messages", &[11, 13]))?;
+            let (a, b) = if ascending {
+                ([12, 14], [11, 13])
+            } else {
+                ([14, 12], [13, 11])
+            };
+            merged.add(query, "a", Position::default(), page("messages", &a))?;
+            merged.add(query, "b", Position::default(), page("messages", &b))?;
             let (out, next) = merged.finish(query)?;
             let ids: Vec<_> = out.data["messages"]
                 .as_array()
@@ -623,7 +738,7 @@ mod tests {
             assert_eq!(ids, if ascending { [11, 12] } else { [14, 13] });
             assert_eq!(out.meta["order"], if ascending { "asc" } else { "desc" });
             assert_eq!(out.meta["truncated"], true);
-            assert!(next.is_empty());
+            assert_eq!(next.is_empty(), !query.history_scan());
         }
         Ok(())
     }

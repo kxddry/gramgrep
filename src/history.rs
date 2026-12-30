@@ -239,10 +239,44 @@ fn validate(a: &Messages, batch: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn run(app: &App, account: &Account, args: &Messages) -> Result<Output> {
+// A merged cursor belongs to the resolved identities as well as the request.
+// In particular, a local alias may change between calls.
+#[derive(Clone, Default)]
+pub(crate) struct Offset {
+    source: Option<(i64, Option<i64>, Option<i64>)>,
+    pub(crate) bound: Option<i32>,
+    pub(crate) last_date: Option<String>,
+}
+
+impl Offset {
+    fn apply(&mut self, r: &Reader<'_>, w: &mut Window) -> Result<()> {
+        let source = (r.account.user_id, r.peer.map(cid), r.from.map(cid));
+        ensure!(
+            self.source.is_none_or(|saved| saved == source),
+            "INVALID_CURSOR: history source changed, restart without cursor"
+        );
+        self.source = Some(source);
+        if let Some(id) = self.bound {
+            // Preserve the original order and opposite bound.
+            if w.ascending {
+                w.after = Some(id);
+            } else {
+                w.before = Some(id);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn run(
+    app: &App,
+    account: &Account,
+    args: &Messages,
+    offset: &mut Offset,
+) -> Result<Output> {
     validate(args, false)?;
     let window = Window::new(args)?;
-    let (output, _) = single(app, account, args, args.chat.as_ref(), window).await?;
+    let (output, _) = single(app, account, args, args.chat.as_ref(), window, offset).await?;
     Ok(output)
 }
 
@@ -609,9 +643,11 @@ async fn single(
     args: &Messages,
     chat: Option<&PeerArg>,
     mut window: Window,
+    offset: &mut Offset,
 ) -> Result<(Output, Value)> {
     let mut reader = Reader::new(app, account, args);
     reader.prepare(chat, &mut window).await?;
+    offset.apply(&reader, &mut window)?;
     if let (Some(p), Some(chat), Some(map)) = (reader.peer, chat, &args.after_map)
         && window.after.is_none()
     {
