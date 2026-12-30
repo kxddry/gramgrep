@@ -76,7 +76,7 @@ By default, `messages` saves returned history to the mirror except for scheduled
 
 - `after_id` and `before_id` are exclusive. A lower bound alone defaults to ascending order. Set `reverse=true` for oldest first or `false` for newest first.
 - `from_date` and `to_date` are inclusive. Supply `YYYY-MM-DD` or ISO 8601 timestamps. A date covers the whole day and a missing time zone means UTC.
-- `ids` takes up to the first 200 IDs in a single chat. Use `around_id` separately. `context_size` defaults to 5 on each side and caps at 50, allowing up to 101 messages per chat.
+- `ids` takes up to the first 200 IDs in a single chat. Repeated IDs within that input window return once, in first occurrence order. Use `around_id` separately. `context_size` defaults to 5 on each side and caps at 50, allowing up to 101 messages per chat.
 
 For independent offsets, send `messages` with `chats` instead of `chat`. The server processes the first 20 entries. Ordinary scans and ID lists cap at 30 per chat. The `around_id` context limit still applies separately.
 

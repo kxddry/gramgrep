@@ -322,16 +322,27 @@ impl Reader<'_> {
         }
     }
 
-    pub(super) async fn ids(&mut self, ids: &[i32], w: Window) -> Result<Vec<Row>> {
-        let peer = self.peer.context("INVALID_ARGUMENT: chat required")?;
-        let mut out = vec![];
+    pub(super) fn requested_ids(&mut self, ids: &[i32]) -> Vec<i32> {
         let cap = if self.args.chats.is_some() || self.args.after_map.is_some() {
             batch::MAX_PER_CHAT
         } else {
             MAX_LIMIT
         };
         self.truncated = ids.len() > cap;
-        for chunk in ids[..ids.len().min(cap)].chunks(PAGE) {
+        // The SDK only deduplicates within one RPC. Preserve first occurrence
+        // order across chunks without pulling extra IDs past the input cap.
+        let mut seen = HashSet::new();
+        ids.iter()
+            .take(cap)
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .collect()
+    }
+
+    pub(super) async fn ids(&mut self, ids: &[i32], w: Window) -> Result<Vec<Row>> {
+        let peer = self.peer.context("INVALID_ARGUMENT: chat required")?;
+        let mut out = vec![];
+        for chunk in self.requested_ids(ids).chunks(PAGE) {
             self.charge("history")?;
             if matches!(self.mode, Mode::Scheduled) {
                 let result = self

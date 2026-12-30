@@ -104,6 +104,18 @@ fn incompatible_special_modes_fail_before_access() {
 }
 
 #[tokio::test]
+async fn explicit_ids_repeat_across_rpc_pages_but_respect_the_input_cap() {
+    let (_root, app, account) = offline().await;
+    let args = messages(json!({"chat":12}));
+    let mut r = Reader::new(&app, &account, &args);
+    let mut ids: Vec<_> = (1..=MAX_LIMIT as i32).rev().collect();
+    ids.insert(PAGE, ids[0]);
+    let expected: Vec<_> = (2..=MAX_LIMIT as i32).rev().collect();
+    assert_eq!(r.requested_ids(&ids), expected.as_slice());
+    assert!(r.truncated);
+}
+
+#[tokio::test]
 async fn invalid_saved_tag_fails_before_peer_resolution() {
     let (_root, app, account) = offline().await;
     let args = messages(json!({"chat":"me","saved_tag":"custom:0"}));
