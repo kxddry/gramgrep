@@ -201,7 +201,7 @@ async fn restricted_history_keeps_foreign_messages_out_of_records_and_metadata()
     let msg = fixture(t::PeerUser { user_id: 12 }.into(), 41);
     let row = r.serialize(&msg.into(), window).unwrap();
     r.scanned = 700;
-    r.continuation(Some(row.id), true, false, 33);
+    r.continuation(window, Some(row.id), true, false, 33);
     let (out, _) = r.finish(vec![row]).await.unwrap();
     assert_eq!(out.meta["scanned"], 1);
     assert_eq!(out.meta["truncated"], false);
@@ -223,9 +223,9 @@ async fn scoped_calls_do_not_reveal_scan_boundaries() {
     let mut r = Reader::new(&app, &account, &args);
     r.mode = Mode::Calls;
     r.scanned = 500;
-    r.continuation(None, true, false, 78);
+    r.continuation(Window::default(), None, true, false, 78);
     assert!(!r.truncated && r.meta.get("next_before_id").is_none());
-    r.continuation(Some(91), true, true, 78);
+    r.continuation(Window::default(), Some(91), true, true, 78);
     assert!(r.truncated);
     assert_eq!(r.meta["next_before_id"], 91);
     let ordinary = fixture(t::PeerUser { user_id: 12 }.into(), 90);

@@ -162,6 +162,8 @@ pub(super) async fn run(app: &App, default: &str, args: &Messages) -> Result<Out
                     c["topic_id"] = json!(topic);
                 }
                 for key in [
+                    "next_after_id",
+                    "next_before_id",
                     "read_inbox_max_id",
                     "unread_mark",
                     "unread_state_unavailable",

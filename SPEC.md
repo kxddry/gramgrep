@@ -76,6 +76,7 @@ By default, `messages` saves returned history to the mirror except for scheduled
 
 - `after_id` and `before_id` are exclusive. A lower bound alone defaults to ascending order. Set `reverse=true` for oldest first or `false` for newest first.
 - `from_date` and `to_date` are inclusive. Supply `YYYY-MM-DD` or ISO 8601 timestamps. A date covers the whole day and a missing time zone means UTC.
+- For a single-account scan, pass `meta.next_after_id` as `after_id` or `meta.next_before_id` as `before_id` when present. Keep the account, chat, topic, filters and order unchanged. Even an empty page can have a continuation if the scan budget ran out while filtering. Under a chat allowlist, continuation requires another visible match. ID lists, `around_id` and merged history have no shared continuation.
 - `ids` takes up to the first 200 IDs in a single chat. Repeated IDs within that input window return once, in first occurrence order. Use `around_id` separately. `context_size` defaults to 5 on each side and caps at 50, allowing up to 101 messages per chat.
 
 For independent offsets, send `messages` with `chats` instead of `chat`. The server processes the first 20 entries. Ordinary scans and ID lists cap at 30 per chat. The `around_id` context limit still applies separately.
@@ -84,6 +85,7 @@ For independent offsets, send `messages` with `chats` instead of `chat`. The ser
 2. Omitted `account`, `topic_id` and `after_id` inherit the outer values. Explicit `null` clears an inherited topic or offset. Each account must be a single label. The outer request also rejects `account="all"`.
 3. Use `after_map` to fill missing lower bounds, for example `{"work:101":42,"202":0}`. An account-qualified match takes priority over a plain key. With no `chats`, the map keys select the chats and each key supplies its own offset.
 4. Save progress separately for each account, chat and topic. Check `data.chats`, `data.errors`, `meta.truncated`, `meta.skipped_timeout` and `meta.skipped_rate_limited`. Each error identifies the account, requested chat and effective `topic_id` when set. Keep the prior offset for failed or skipped chats.
+5. In a multi-chat read, look for `next_after_id` or `next_before_id` on each `data.chats` entry. Use a separate `chat` request for each distinct upper bound because `before_id` applies to the whole batch.
 
 ## Events and recovery
 

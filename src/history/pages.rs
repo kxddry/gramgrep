@@ -47,6 +47,20 @@ fn filter(kind: History) -> e::MessagesFilter {
 }
 
 impl Window {
+    fn has_room(self, bound: i32) -> bool {
+        let (after, before) = if self.ascending {
+            (bound, self.before)
+        } else {
+            (
+                self.after.unwrap_or_default(),
+                (bound != 0).then_some(bound),
+            )
+        };
+        after
+            .checked_add(1)
+            .is_some_and(|id| before.is_none_or(|end| id < end))
+    }
+
     fn offsets(self, bound: i32, limit: i32) -> (i32, i32, i32) {
         if self.ascending {
             // Telegram walks backwards. Move one window towards newer messages,
@@ -210,7 +224,7 @@ impl Reader<'_> {
         let mut pages = 0;
         while scanned < cap && w.limit > 0 && (rows.len() < w.limit || self.app.config.restricted())
         {
-            if w.ascending && bound == i32::MAX {
+            if !w.has_room(bound) {
                 more = false;
                 break;
             }
@@ -289,19 +303,20 @@ impl Reader<'_> {
                 || !scheduled
                     && !hit_bound
                     && next != bound
-                    && (w.ascending || next > 1)
+                    && w.has_room(next)
                     && (page.inexact || page.total.is_some_and(|count| seen.len() < count));
             bound = next;
             if !more || overflow || scheduled || (special && pages >= MAX_SPECIAL_PAGES) {
                 break;
             }
         }
-        self.continuation(rows.last().map(|row| row.id), more, overflow, bound);
+        self.continuation(w, rows.last().map(|row| row.id), more, overflow, bound);
         Ok(rows)
     }
 
     pub(super) fn continuation(
         &mut self,
+        w: Window,
         last_id: Option<i32>,
         more: bool,
         overflow: bool,
@@ -313,12 +328,19 @@ impl Reader<'_> {
             return;
         }
         self.truncated = true;
-        if self.mode.special() {
-            if let Some(id) = last_id {
-                self.meta["next_before_id"] = json!(id);
-            } else if !self.app.config.restricted() {
-                self.meta["next_before_id"] = json!(bound);
-            }
+        // Context has two independent scans. A single bound cannot resume it.
+        if self.args.around_id.is_some() {
+            return;
+        }
+        // Never skip the lookahead row. An empty, unrestricted scan can
+        // still advance past pages filtered out by topic or sender.
+        if let Some(id) = last_id.or_else(|| (!self.app.config.restricted()).then_some(bound)) {
+            let key = if w.ascending {
+                "next_after_id"
+            } else {
+                "next_before_id"
+            };
+            self.meta[key] = json!(id);
         }
     }
 

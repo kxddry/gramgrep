@@ -96,6 +96,33 @@ fn message(id: i32, topic: i32) -> e::Message {
     m.into()
 }
 
+fn note(id: i32, topic: i32, second: i32, round: bool) -> e::Message {
+    let e::Message::Message(mut m) = message(id, topic) else {
+        unreachable!()
+    };
+    m.date += second;
+    let mut media = t::MessageMediaDocument::from_bytes(&0u32.to_bytes()).unwrap();
+    media.round = round;
+    media.voice = !round;
+    media.document = Some(
+        t::Document {
+            id: id.into(),
+            access_hash: 0,
+            file_reference: vec![],
+            date: m.date,
+            mime_type: if round { "video/mp4" } else { "audio/ogg" }.into(),
+            size: 512,
+            thumbs: None,
+            video_thumbs: None,
+            dc_id: 2,
+            attributes: vec![],
+        }
+        .into(),
+    );
+    m.media = Some(media.into());
+    e::Message::Message(m)
+}
+
 fn ids(data: &Value) -> Vec<i64> {
     data["messages"]
         .as_array()
@@ -147,5 +174,144 @@ async fn repeated_ids_do_not_consume_a_result_or_exhaust_the_count() -> Result<(
     assert_eq!(out.meta["returned"], 4);
     assert_eq!(out.meta["scanned"], 6);
     assert_eq!(out.meta["truncated"], false);
+    Ok(())
+}
+
+// General is filtered locally across the whole forum. Two pages from another
+// topic fill a small request's scan budget before the first matching message.
+fn other_topic(low: i32) -> Page {
+    let rows = (low..low + PAGE as i32)
+        .rev()
+        .map(|id| message(id, 7))
+        .collect();
+    page(rows, (2 * PAGE + 1) as i32, false)
+}
+
+#[tokio::test]
+async fn empty_general_page_can_resume_backwards() -> Result<()> {
+    let (_dir, app) = forum().await?;
+    let mut args =
+        json!({"chat":CHAT,"topic_id":1,"account":"work","limit":2,"from_date":"2026-12-30"});
+    let first = history(
+        &app,
+        args.clone(),
+        [(0, other_topic(112)), (112, other_topic(12))],
+    )
+    .await?;
+    assert_eq!(first.data["messages"], json!([]));
+    assert_eq!(first.meta["truncated"], true);
+    assert_eq!(first.meta["next_before_id"], 12);
+    args["before_id"] = first.meta["next_before_id"].clone();
+    let last = history(&app, args, [(12, page(vec![message(11, 1)], 1, false))]).await?;
+    assert_eq!(ids(&last.data), [11]);
+    assert_eq!(last.meta["truncated"], false);
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_general_page_in_a_batch_can_resume_forwards() -> Result<()> {
+    let (_dir, app) = forum().await?;
+    let mut args =
+        json!({"chats":[{"account":"work","chat":CHAT,"after_id":10}],"topic_id":1,"limit":2});
+    let first = history(
+        &app,
+        args.clone(),
+        [(10, other_topic(11)), (110, other_topic(111))],
+    )
+    .await?;
+    let chat = &first.data["chats"][0];
+    assert_eq!(chat["messages"], json!([]));
+    assert_eq!(chat["account"], "work");
+    assert_eq!(chat["topic_id"], 1);
+    assert_eq!(chat["truncated"], true);
+    assert_eq!(chat["next_after_id"], 210);
+    args["chats"][0]["after_id"] = chat["next_after_id"].clone();
+    let last = history(&app, args, [(210, page(vec![message(211, 1)], 1, false))]).await?;
+    assert_eq!(ids(&last.data["chats"][0]), [211]);
+    assert_eq!(last.meta["truncated"], false);
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_continuation_past_the_exclusive_id_boundary() -> Result<()> {
+    let (_dir, app) = forum().await?;
+    for (reverse, bound) in [(false, 13), (true, 10)] {
+        let args = json!({"chat":CHAT,"topic_id":7,"account":"work","limit":2,
+            "after_id":10,"before_id":13,"reverse":reverse});
+        let out = history(
+            &app,
+            args,
+            [(
+                bound,
+                page(vec![message(12, 7), message(11, 7)], 100, false),
+            )],
+        )
+        .await?;
+        assert_eq!(out.meta["returned"], 2);
+        assert_eq!(out.meta["truncated"], false);
+        assert!(out.meta.get("next_before_id").is_none());
+        assert!(out.meta.get("next_after_id").is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_second_notes_resume_before_the_lookahead_and_preserve_scope() -> Result<()> {
+    let (_dir, app) = forum().await?;
+    let mut args = json!({"chat":CHAT,"topic_id":7,"account":"work","limit":3,"kind":"voice",
+        "from_date":"2026-12-30T03:00:00.001+03:00","to_date":"2026-12-30T00:00:01.999Z"});
+    app.mirror
+        .save_transcript("work", CHAT, 42, 42, &json!({"text":"cached"}))?;
+    app.mirror
+        .save_transcript("default", CHAT, 41, 41, &json!({"text":"other account"}))?;
+    let first = history(
+        &app,
+        args.clone(),
+        [
+            (
+                0,
+                page(
+                    vec![
+                        note(46, 7, 2, false),
+                        note(45, 8, 1, true),
+                        note(44, 7, 1, false),
+                        note(43, 7, 1, true),
+                    ],
+                    7,
+                    false,
+                ),
+            ),
+            (
+                43,
+                page(vec![note(42, 7, 1, false), note(41, 7, 1, true)], 7, false),
+            ),
+        ],
+    )
+    .await?;
+    assert_eq!(ids(&first.data), [44, 43, 42]);
+    assert_eq!(first.data["messages"][2]["transcript"], "cached");
+    assert_eq!(
+        first.data["batch_transcribe"][0]["args"],
+        json!({
+            "action":"transcribe","chat":CHAT,"topic_id":7,"account":"work","msg_ids":[44,43]
+        })
+    );
+    assert_eq!(first.meta["next_before_id"], 42);
+    args["before_id"] = first.meta["next_before_id"].clone();
+    let last = history(
+        &app,
+        args,
+        [(
+            42,
+            page(vec![note(41, 7, 1, true), note(40, 7, 0, false)], 7, false),
+        )],
+    )
+    .await?;
+    assert_eq!(ids(&last.data), [41]);
+    assert_eq!(last.meta["truncated"], false);
+    assert_eq!(
+        last.data["batch_transcribe"][0]["args"]["msg_ids"],
+        json!([41])
+    );
     Ok(())
 }
