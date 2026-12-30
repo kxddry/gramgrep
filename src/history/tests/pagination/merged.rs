@@ -458,3 +458,126 @@ async fn reordered_dates_cannot_advance_past_an_unseen_id() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn subsecond_interval_can_be_valid_but_empty() -> Result<()> {
+    let (_dir, mut app) = sources([vec![], vec![]]).await?;
+    app.history_page = Some(Arc::new(|_, _, _, _| panic!("no whole second in range")));
+    for account in ["work", "all"] {
+        let mut args = json!({"chat":CHAT,"topic_id":7,"account":account,
+            "from_date":"2026-12-30T03:00:00.001+03:00","to_date":"2026-12-30T00:00:00.999Z"});
+        let out = app.call("messages", args.clone()).await?;
+        assert_eq!(out.data["messages"], json!([]));
+        assert_eq!(out.meta["truncated"], false);
+        assert!(out.meta.get("next_cursor").is_none());
+        args["from_date"] = json!("2026-12-30T00:00:00.9999Z");
+        let err = app.call("messages", args).await.err().unwrap();
+        assert_eq!(crate::failure(&err)["error"]["code"], "INVALID_DATE");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_emitted_notes_use_the_shared_read_budget() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = Config::from_profile_str(
+        "TELEGRAM_SESSION_NAME=home\nTELEGRAM_SESSION_NAME_WORK=work\nTELEGRAM_TRANSCRIBE_ON_READ=true",
+        &dir.path().join("test.env"),
+    )?;
+    let mut app = App::start(cfg, true).await?;
+    for (label, user) in [("default", 1), ("work", 2)] {
+        install(&app, Account::offline(label, user)).await?;
+        // Simulate a full local media queue. No recognition RPC can start.
+        while app.charge(label, "media", Some(CHAT)).is_ok() {}
+    }
+    app.history_page = Some(Arc::new(|label, asc, bound, limit| {
+        let second = i32::from(label == "work");
+        let notes: Vec<_> = (10..15).map(|id| note(id, 7, second, false)).collect();
+        Ok(slice(&notes, asc, bound, limit))
+    }));
+    let mut args = json!({"chat":CHAT,"account":"all","topic_id":7,"limit":5});
+    for label in ["work", "default"] {
+        let out = app.call("messages", args.clone()).await?;
+        assert_eq!(out.meta["returned"], 5);
+        for row in out.data["messages"].as_array().unwrap() {
+            assert_eq!(row["account"], label);
+            assert_eq!(row["transcript_error"], "RATE_LIMITED", "{row}");
+            assert!(row.get("transcript_skipped").is_none());
+        }
+        if label == "work" {
+            args["cursor"] = continuation(&out)?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_emitted_rows_reach_the_mirror() -> Result<()> {
+    let (_dir, app) = sources([vec![note(42, 7, 0, true)], vec![note(42, 7, 0, false)]]).await?;
+    let mut args = json!({"chat":CHAT,"topic_id":7,"account":"all","limit":1});
+    for (i, label) in LABELS.iter().enumerate() {
+        let out = app.call("messages", args.clone()).await?;
+        assert_eq!(keys(&out.data), [key(label, 42)]);
+        let count: i64 = app.mirror.lock()?.query_row(
+            "SELECT count(*) FROM messages WHERE chat_id=? AND msg_id=42",
+            [CHAT],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, (i + 1) as i64);
+        args["cursor"] = out.meta["next_cursor"].clone();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_snapshot_keeps_the_failed_position() -> Result<()> {
+    let (_dir, mut app) = sources([
+        vec![message(11, 7), message(13, 7)],
+        vec![message(10, 7), message(12, 7)],
+    ])
+    .await?;
+    let mut args = json!({"chat":CHAT,"account":"all","limit":2});
+    let first = app.call("messages", args.clone()).await?;
+    assert_eq!(keys(&first.data), [key("default", 13), key("work", 12)]);
+    args["cursor"] = continuation(&first)?;
+    let normal = app.history_page.clone().unwrap();
+    app.history_page = Some(Arc::new(move |label, asc, bound, limit| {
+        if label == "work" {
+            bail!("STALE_SNAPSHOT: live update log wrapped, retry the read");
+        }
+        normal(label, asc, bound, limit)
+    }));
+    let partial = app.call("messages", args.clone()).await?;
+    assert_eq!(
+        partial.meta["account_errors"]["work"]["code"],
+        "STALE_SNAPSHOT"
+    );
+    assert_eq!(keys(&partial.data), [key("default", 11)]);
+    args["cursor"] = continuation(&partial)?;
+    app.history_page = Some(Arc::new(|label, _, bound, _| {
+        assert_eq!((label, bound), ("work", 12));
+        Ok(page(vec![message(10, 7)], 1, false))
+    }));
+    assert_eq!(walk(&app, args, 1).await?, [key("work", 10)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn all_failed_sources_report_the_longest_wait() -> Result<()> {
+    let (_dir, mut app) = sources([vec![], vec![]]).await?;
+    app.history_page = Some(Arc::new(|label, _, _, _| {
+        let delay = if label == "work" { 11 } else { 2 };
+        let rpc = t::RpcError {
+            error_code: 420,
+            error_message: format!("FLOOD_WAIT_{delay}"),
+        };
+        Err(grammers_client::InvocationError::Rpc(rpc.into()).into())
+    }));
+    let err = app
+        .call("messages", json!({"chat":CHAT,"account":"all"}))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(crate::failure(&err)["error"]["retry_after_sec"], 11);
+    Ok(())
+}
