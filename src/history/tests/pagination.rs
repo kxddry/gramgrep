@@ -260,6 +260,13 @@ async fn empty_general_page_in_a_batch_can_resume_forwards() -> Result<()> {
 #[tokio::test]
 async fn no_continuation_past_the_exclusive_id_boundary() -> Result<()> {
     let (_dir, app) = forum().await?;
+    for (after, before) in [(0, 1), (12, 13), (13, 12), (i32::MAX, 0)] {
+        let args = json!({"chat":CHAT,"topic_id":7,"account":"work",
+            "after_id":after,"before_id":before});
+        let out = history(&app, args, []).await?;
+        assert_eq!(out.data["messages"], json!([]));
+        assert_eq!(out.meta["truncated"], false);
+    }
     for (reverse, bound) in [(false, 13), (true, 10)] {
         let args = json!({"chat":CHAT,"topic_id":7,"account":"work","limit":2,
             "after_id":10,"before_id":13,"reverse":reverse});
@@ -276,6 +283,55 @@ async fn no_continuation_past_the_exclusive_id_boundary() -> Result<()> {
         assert_eq!(out.meta["truncated"], false);
         assert!(out.meta.get("next_before_id").is_none());
         assert!(out.meta.get("next_after_id").is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn both_orders_cover_every_id_across_telegram_and_tool_limits() -> Result<()> {
+    let (_dir, app) = forum().await?;
+    // Gaps in IDs and identical dates force continuation by ID alone.
+    let first = 10;
+    let last = first + 2 * MAX_LIMIT as i32;
+    for ascending in [false, true] {
+        let mut expected = (first..=last).step_by(2).collect::<Vec<_>>();
+        let (key, cursor) = if ascending {
+            ("after_id", "next_after_id")
+        } else {
+            expected.reverse();
+            ("before_id", "next_before_id")
+        };
+        for limit in [1, DEFAULT_LIMIT, PAGE - 1, PAGE, PAGE + 1, MAX_LIMIT] {
+            let mut args = json!({"chat":CHAT, "account":"work", "topic_id":7,
+                "after_id":first-1, "before_id":last+1, "reverse":ascending,
+                "from_date":"2026-12-30","to_date":"2026-12-30","limit":limit,"sync_to_db":false});
+            let mut actual = Vec::new();
+            for start in (0..expected.len()).step_by(limit) {
+                let end = (start + limit + 1).min(expected.len());
+                let mut bound = args[key].as_i64().unwrap() as i32;
+                let mut pages = VecDeque::new();
+                for chunk in expected[start..end].chunks(PAGE) {
+                    let mut rows: Vec<_> = chunk.iter().map(|&id| message(id, 7)).collect();
+                    if ascending {
+                        rows.reverse();
+                    }
+                    pages.push_back((bound, page(rows, expected.len() as i32, false)));
+                    bound = *chunk.last().unwrap();
+                }
+                let out = history(&app, args.clone(), pages).await?;
+                actual.extend(ids(&out.data));
+                let more = start + limit < expected.len();
+                assert_eq!(out.meta["truncated"], more);
+                if more {
+                    assert_eq!(out.meta[cursor], expected[start + limit - 1]);
+                    args[key] = out.meta[cursor].clone();
+                }
+            }
+            assert_eq!(
+                actual,
+                expected.iter().copied().map(i64::from).collect::<Vec<_>>()
+            );
+        }
     }
     Ok(())
 }
