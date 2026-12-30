@@ -30,11 +30,15 @@ pub(crate) async fn with_deadline<T>(
     call: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     DISPATCH_STAGE.scope(Cell::new(Stage::Preparing), async {
-        tokio::time::timeout(budget, call).await.with_context(|| {
+        tokio::time::timeout(budget, call).await.map_err(|elapsed| {
+            let error = anyhow::Error::new(elapsed);
             match DISPATCH_STAGE.with(Cell::get) {
-                Stage::Sending => "SEND_UNCONFIRMED: delivery timed out, check Telegram before retrying",
-                Stage::Changing => "TIMEOUT: operation may have completed, inspect current state before retrying",
-                Stage::Preparing => "TIMEOUT: request deadline exceeded",
+                Stage::Sending => crate::actions::with_detail(
+                    error.context("SEND_UNCONFIRMED: delivery timed out, check Telegram before retrying"),
+                    json!({"delivery":"unknown"}),
+                ),
+                Stage::Changing => error.context("TIMEOUT: operation may have completed, inspect current state before retrying"),
+                Stage::Preparing => error.context("TIMEOUT: request deadline exceeded"),
             }
         })?
     }).await
@@ -189,6 +193,8 @@ mod tests {
         for (action, code) in [
             (None, "TIMEOUT"),
             (Some("upload"), "TIMEOUT"),
+            (Some("send_file"), "SEND_UNCONFIRMED"),
+            (Some("send_album"), "SEND_UNCONFIRMED"),
             (Some("send_message"), "SEND_UNCONFIRMED"),
         ] {
             let err = with_deadline(
@@ -202,7 +208,14 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert_eq!(crate::failure(&err)["error"]["code"], code);
+            let result = crate::failure(&err);
+            let error = &result["error"];
+            assert_eq!(error["code"], code);
+            if code == "SEND_UNCONFIRMED" {
+                assert_eq!(error["detail"]["delivery"], "unknown");
+            } else {
+                assert!(error.get("detail").is_none());
+            }
         }
         Ok(())
     }

@@ -137,6 +137,7 @@ fn targets(a: &Media, act: MediaAction) -> Result<(Vec<MediaTarget>, bool)> {
 struct Source {
     chat: i64,
     id: i32,
+    observed: std::time::Instant,
     media: Attachment,
     info: Value,
 }
@@ -198,6 +199,7 @@ impl Source {
         Ok(Self {
             chat,
             id,
+            observed: std::time::Instant::now(),
             media,
             info,
         })
@@ -359,7 +361,7 @@ async fn process_with(
     if speech && !grid && cached.is_none() {
         ensure!(app.config.speech_provider() != "off", speech::UNCONFIGURED);
     }
-    let buf = if grid {
+    let preview_bytes = if grid {
         let need_audio =
             !temporary && !a.focused() && cached.is_none() && app.config.speech_provider() != "off";
         let (preview, buf, hit) = match cache::video(app, account, &s, a, source, need_audio).await
@@ -397,13 +399,12 @@ async fn process_with(
         out.data["video_cached"] = json!(hit);
         out.images = preview.images;
         out.meta = preview.meta;
-        buf
-    } else if cached.is_none() {
-        load(&s.media, INPUT_LIMIT).await?
+        Some(buf)
     } else {
-        vec![]
+        None
     };
     if !speech {
+        let buf = load(&s.media, INPUT_LIMIT).await?;
         let name = s.info["filename"].as_str().unwrap_or("").to_owned();
         let permit = app.decoder.clone().acquire_owned().await?;
         let mut doc = tokio::task::spawn_blocking(move || {
@@ -447,7 +448,14 @@ async fn process_with(
     } else if let Some(t) = cached {
         merge(&mut out.data, t);
     } else {
-        match speech::transcribe(app, account, recording, &buf, &mime, a).await {
+        // Let the document lock and cache lookup precede the audio download.
+        let audio = async {
+            match preview_bytes {
+                Some(buf) => Ok(buf),
+                None => load(&s.media, INPUT_LIMIT).await,
+            }
+        };
+        match speech::transcribe(app, account, recording, s.observed, audio, &mime, a).await {
             Ok(t) => merge(&mut out.data, t),
             Err(e) if grid => out.data["transcribe_error"] = crate::failure(&e)["error"].clone(),
             Err(e) => return Err(e),

@@ -116,6 +116,7 @@ Local speech requires both a feature-enabled build and explicit provider selecti
 Selecting `external` enables audio uploads for explicit transcription and full audio or video inspection. A key alone still enables this behavior if `TELEGRAM_TRANSCRIBE_PROVIDER` is unset. The provider receives audio and the configured key. The default base URL is `https://api.openai.com/v1`. Verify `TELEGRAM_TRANSCRIBE_OPENAI_URL` before adding a key. Custom endpoints require HTTPS except for local HTTP.
 
 - For visual-only video inspection, specify `at_sec`, `start_sec`, `end_sec` or `frames`. These controls skip audio uploads. `timestamps=true` alone can still send audio.
+- An edit or deletion can invalidate a pending transcription. A provider may already have received the audio. Check the [retry rules](SPEC.md#inspection-and-speech) before resubmitting. The mirror stores a hash of the recording identifiers, a random attempt ID and the UTC dispatch time in `sync_state`. The two-minute guard uses the system clock. Expired entries are removed on the next cloud dispatch.
 - Background recognition requires `TG_MIRROR_AUTO_STT`, sync and `media`. Local and external providers require an exact account and chat selector, optionally scoped to a topic. Only the Telegram provider accepts an account-wide wildcard.
 - To prevent external speech requests, choose `local` or `off` and clear any automatic rules that use `external`. An unused key may remain in the private profile. Check environment overrides as well as the profile.
 

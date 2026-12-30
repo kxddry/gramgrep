@@ -39,6 +39,13 @@ struct Edit {
 
 const RECENT_EDITS: usize = 4096;
 
+// Keep raw recording identifiers out of the retry metadata in sync_state.
+pub(crate) fn speech_key(label: &str, chat: i64, id: i32, source: i64) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{label}:{chat}:{id}:{source}"));
+    format!("speech:v1:{digest:x}")
+}
+
 const SCHEMA: &str = include_str!("mirror/schema.sql");
 const COVERAGE: &str = "UPDATE chats AS c SET
  (synced_messages_count,oldest_synced_msg_id,oldest_synced_date_utc)=(
@@ -759,7 +766,16 @@ impl Mirror {
         msg_id: i32,
         source_id: i64,
     ) -> Result<Option<Value>> {
-        let db = self.lock()?;
+        Self::read_transcript(&*self.lock()?, label, chat_id, msg_id, source_id)
+    }
+
+    pub(crate) fn read_transcript(
+        db: &Connection,
+        label: &str,
+        chat_id: i64,
+        msg_id: i32,
+        source_id: i64,
+    ) -> Result<Option<Value>> {
         let mut entry=db.query_row(
             "SELECT text,model,origin,telegram_text,segments_json,created_at,source_id
              FROM transcripts WHERE account=? AND chat_id=? AND msg_id=? AND source_id=? AND trim(text)!=''",
@@ -787,7 +803,23 @@ impl Mirror {
         source_id: i64,
         v: &Value,
     ) -> Result<()> {
-        self.store_transcript(label, chat_id, msg_id, source_id, None, v)
+        self.save_recording(label, chat_id, msg_id, source_id, Instant::now(), v)
+    }
+
+    pub(crate) fn save_recording(
+        &self,
+        label: &str,
+        chat_id: i64,
+        msg_id: i32,
+        source_id: i64,
+        observed: Instant,
+        v: &Value,
+    ) -> Result<()> {
+        self.update(label, |tx, changes| {
+            self.check_recording(tx, label, chat_id, msg_id, source_id, observed)?;
+            changes.push(Change::Transcript(chat_id, msg_id, source_id, observed));
+            Self::store_transcript(tx, label, chat_id, msg_id, source_id, v)
+        })
     }
 
     pub(crate) fn save_auto_transcript(
@@ -799,16 +831,73 @@ impl Mirror {
         scope: TranscriptScope,
         v: &Value,
     ) -> Result<()> {
-        self.store_transcript(label, chat_id, msg_id, source_id, Some(scope), v)
+        self.update(label, |tx, _| {
+            Self::current_source(tx, label, chat_id, msg_id, source_id, Some(scope))?;
+            Self::store_transcript(tx, label, chat_id, msg_id, source_id, v)
+        })
     }
 
-    fn store_transcript(
+    pub(crate) fn check_recording(
         &self,
+        db: &Connection,
+        label: &str,
+        chat_id: i64,
+        msg_id: i32,
+        source_id: i64,
+        observed: Instant,
+    ) -> Result<()> {
+        if Self::current_source(db, label, chat_id, msg_id, source_id, None)? {
+            return Ok(());
+        }
+        // Stories and first reads can lack a message row. A newer document
+        // shares this SQLite slot, even though its upload runs independently.
+        let stale = self
+            .changes_since(label, observed)?
+            .into_iter()
+            .any(|change| match change {
+                Change::Message(chat, id) => chat == chat_id && id == msg_id,
+                Change::UnscopedDelete(id) => id == msg_id && !is_channel(chat_id),
+                Change::Transcript(chat, id, source, at) => {
+                    chat == chat_id && id == msg_id && source != source_id && at >= observed
+                }
+                _ => false,
+            });
+        ensure!(!stale, "STALE_RECORDING: recording changed");
+        Ok(())
+    }
+
+    fn current_source(
+        db: &Connection,
         label: &str,
         chat_id: i64,
         msg_id: i32,
         source_id: i64,
         automatic: Option<TranscriptScope>,
+    ) -> Result<bool> {
+        let scope = automatic.unwrap_or_default();
+        let current = db.query_row(
+            "SELECT is_deleted=0 AND CAST(json_extract(media_json,'$.source_id') AS TEXT) IS ?4
+             AND (NOT ?5 OR (topic_id IS ?6 AND (NOT ?7 OR out=0)
+                  AND coalesce(json_extract(media_json,'$.kind'),json_extract(media_json,'$.type'),'') IN ('voice','video_note')
+                  AND coalesce(json_extract(media_json,'$.ttl_seconds'),0)=0
+                  AND coalesce(json_extract(media_json,'$.ttl_period'),0)=0))
+             FROM messages WHERE account=?1 AND chat_id=?2 AND msg_id=?3",
+            params![label, chat_id, msg_id, source_id.to_string(), automatic.is_some(), scope.topic_id, scope.incoming_only],
+            |r| r.get::<_, bool>(0),
+        ).optional()?;
+        ensure!(
+            current.unwrap_or(automatic.is_none()),
+            "STALE_RECORDING: recording changed"
+        );
+        Ok(current.is_some())
+    }
+
+    fn store_transcript(
+        tx: &Connection,
+        label: &str,
+        chat_id: i64,
+        msg_id: i32,
+        source_id: i64,
         v: &Value,
     ) -> Result<()> {
         let text = clean(v["text"].as_str().unwrap_or_default());
@@ -816,6 +905,16 @@ impl Mirror {
         ensure!(source_id != 0, "INVALID_MEDIA: missing document identity");
         ensure!(!text.is_empty(), "EMPTY_TRANSCRIPT: empty speech");
         let origin = v["origin"].as_str().unwrap_or("external");
+        // A delayed response must not release a newer attempt. Roll this
+        // deletion back with the transcript if any later write fails.
+        if origin == "external"
+            && let Some(attempt) = v["upload_attempt"].as_str()
+        {
+            tx.execute(
+                "DELETE FROM sync_state WHERE key=? AND value=?",
+                params![speech_key(label, chat_id, msg_id, source_id), attempt],
+            )?;
+        }
         ensure!(
             matches!(origin, "external" | "local" | "telegram"),
             "INVALID_ARGUMENT: unknown transcript origin"
@@ -830,26 +929,7 @@ impl Mirror {
                 && v["segments"].as_array().is_none_or(|s| s.len() <= 2000),
             "INVALID_ARGUMENT: oversized transcript segments"
         );
-        let mut db = self.lock()?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let source = source_id.to_string();
-        // A live request can precede ingestion. If the message is already
-        // mirrored, reject late results after deletion or media replacement.
-        let scope = automatic.unwrap_or_default();
-        let current = tx.query_row(
-            "SELECT is_deleted=0 AND CAST(json_extract(media_json,'$.source_id') AS TEXT) IS ?4
-             AND (NOT ?5 OR (topic_id IS ?6 AND (NOT ?7 OR out=0)
-                  AND coalesce(json_extract(media_json,'$.kind'),json_extract(media_json,'$.type'),'') IN ('voice','video_note')
-                  AND coalesce(json_extract(media_json,'$.ttl_seconds'),0)=0
-                  AND coalesce(json_extract(media_json,'$.ttl_period'),0)=0))
-             FROM messages WHERE account=?1 AND chat_id=?2 AND msg_id=?3",
-            params![label, chat_id, msg_id, source, automatic.is_some(), scope.topic_id, scope.incoming_only],
-            |r| r.get::<_, bool>(0),
-        ).optional()?;
-        ensure!(
-            current.unwrap_or(automatic.is_none()),
-            "STALE_RECORDING: recording changed"
-        );
         if origin == "telegram"
             && tx.execute(
                 "UPDATE transcripts SET telegram_text=? WHERE account=? AND chat_id=? AND msg_id=?
@@ -857,7 +937,6 @@ impl Mirror {
                 params![text, label, chat_id, msg_id, source],
             )? > 0
         {
-            tx.commit()?;
             return Ok(());
         }
         tx.execute("INSERT INTO transcripts(account,chat_id,msg_id,source_id,model,origin,text,segments_json,created_at,telegram_text)
@@ -867,7 +946,6 @@ impl Mirror {
             THEN CASE WHEN transcripts.origin='telegram' THEN transcripts.text ELSE transcripts.telegram_text END END),
         source_id=excluded.source_id,model=excluded.model,origin=excluded.origin,text=excluded.text,segments_json=excluded.segments_json,created_at=excluded.created_at",
         params![label,chat_id,msg_id,source,v["model"].as_str(),origin,text,segments,chrono::Utc::now().to_rfc3339(),v["telegram_text"].as_str().map(clean)])?;
-        tx.commit()?;
         Ok(())
     }
     pub fn schema(&self) -> Result<Value> {

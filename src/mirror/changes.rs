@@ -7,6 +7,7 @@ pub(crate) enum Change {
     Chat(i64),
     Message(i64, i32),
     UnscopedDelete(i32),
+    Transcript(i64, i32, i64, Instant),
     Draft,
 }
 
@@ -46,6 +47,15 @@ impl Mirror {
         apply: impl FnOnce(&Connection, &BTreeSet<Change>) -> Result<()>,
     ) -> Result<()> {
         let mut db = self.lock()?;
+        let changed = self.changes_since(label, started)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        apply(&tx, &changed)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // Call while holding the writer so no commit can race this check.
+    pub(super) fn changes_since(&self, label: &str, started: Instant) -> Result<BTreeSet<Change>> {
         let edits = self
             .edits
             .lock()
@@ -56,18 +66,13 @@ impl Mirror {
             edits.len() < RECENT_EDITS || edits[0].at < started,
             "STALE_SNAPSHOT: live update log wrapped, retry the read"
         );
-        let changed = edits
+        Ok(edits
             .iter()
             .rev()
             .take_while(|entry| entry.at >= started)
             .filter(|entry| entry.account == label)
             .map(|entry| entry.change)
-            .collect();
-        drop(edits);
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        apply(&tx, &changed)?;
-        tx.commit()?;
-        Ok(())
+            .collect())
     }
 
     pub(crate) fn set_pinned(

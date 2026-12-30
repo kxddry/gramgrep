@@ -11,6 +11,7 @@ pub(super) const MAX_BYTES: usize = 25 * 1024 * 1024;
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 const MAX_SEGMENTS: usize = 2000;
 const MAX_SEGMENT_BYTES: usize = 256 * 1024;
+const RETRY_SECONDS: i64 = 120;
 const DAY: f64 = 86400.;
 
 pub(super) type Key = (String, i64, i32, i64);
@@ -22,9 +23,7 @@ pub(super) async fn reserve(events: &Events, label: &str, r: Recording) -> Owned
     let lock = {
         let mut uploads = events.speech().uploads.lock().unwrap();
         uploads.retain(|_, guard| guard.strong_count() > 0);
-        let slot = uploads
-            .entry((label.to_owned(), r.chat, r.id, r.source))
-            .or_default();
+        let slot = uploads.entry(r.key(label)).or_default();
         slot.upgrade().unwrap_or_else(|| {
             let lock = Arc::new(AsyncMutex::new(()));
             *slot = Arc::downgrade(&lock);
@@ -32,6 +31,25 @@ pub(super) async fn reserve(events: &Events, label: &str, r: Recording) -> Owned
         })
     };
     lock.lock_owned().await
+}
+
+pub(super) fn check_retry(app: &App, label: &str, r: Recording) -> Result<()> {
+    let key = crate::mirror::speech_key(label, r.chat, r.id, r.source);
+    check_window(&*app.mirror.lock()?, &key)
+}
+
+fn check_window(db: &rusqlite::Connection, key: &str) -> Result<()> {
+    let pending: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_state WHERE key=? AND
+         unixepoch(updated_at,'subsec') > unixepoch('now','subsec') - ?)",
+        params![key, RETRY_SECONDS],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        !pending,
+        "TRANSCRIBE_RETRY_LATER: previous upload may have been billed, retry after two minutes"
+    );
+    Ok(())
 }
 
 fn segments(raw: &Value, offset: f64, model: &str) -> Vec<Value> {
@@ -213,8 +231,54 @@ pub(super) fn video(bytes: &[u8], mime: &str) -> bool {
 }
 
 pub(super) enum Mode {
-    Explicit { timed: bool, force: bool },
+    Explicit {
+        timed: bool,
+        force: bool,
+        observed: std::time::Instant,
+    },
     Background,
+}
+
+// Recheck under the mirror's immediate transaction. The first lookup can
+// predate a download, audio extraction or another process filling the cache.
+fn begin_upload(app: &App, label: &str, r: Recording, mode: Mode) -> Result<Option<String>> {
+    let key = crate::mirror::speech_key(label, r.chat, r.id, r.source);
+    app.mirror.update(label, |db, _| {
+        let (action, timed, force) = match mode {
+            Mode::Explicit {
+                observed,
+                timed,
+                force,
+            } => {
+                app.mirror
+                    .check_recording(db, label, r.chat, r.id, r.source, observed)?;
+                ("transcribe", timed, force)
+            }
+            Mode::Background => ("auto_transcribe", false, false),
+        };
+        if !force {
+            if crate::mirror::Mirror::read_transcript(db, label, r.chat, r.id, r.source)?
+                .and_then(|v| select(v, prefer(app), timed))
+                .is_some()
+            {
+                return Ok(None);
+            }
+            check_window(db, &key)?;
+        }
+        db.execute(
+            "DELETE FROM sync_state WHERE key GLOB 'speech:v1:*' AND
+             unixepoch(updated_at,'subsec') <= unixepoch('now','subsec') - ?",
+            [RETRY_SECONDS],
+        )?;
+        app.audit("media", label, r.chat, action)?;
+        let attempt = uuid::Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT OR REPLACE INTO sync_state(key,value,updated_at)
+             VALUES(?,?,strftime('%Y-%m-%d %H:%M:%f','now'))",
+            params![key, attempt],
+        )?;
+        Ok(Some(attempt))
+    })
 }
 
 pub(super) async fn recognize(
@@ -275,44 +339,28 @@ pub(super) async fn recognize(
         .get("TELEGRAM_TRANSCRIBE_OPENAI_URL")
         .unwrap_or("https://api.openai.com/v1")
         .trim_end_matches('/');
+    let http_error =
+        |_: reqwest::Error| anyhow::anyhow!("TRANSCRIBE_HTTP_ERROR: speech endpoint unavailable");
     let req = app
         .http
         .post(format!("{base}/audio/transcriptions"))
         .bearer_auth(key)
         .multipart(form)
-        .timeout(Duration::from_secs(120));
-    let force = matches!(mode, Mode::Explicit { force: true, .. });
-    let action = match mode {
-        Mode::Explicit { .. } => "transcribe",
-        Mode::Background => {
-            ensure!(
-                background::allowed(app, &a.label, r, false),
-                "ACCESS_DENIED"
-            );
-            r.verify(app, a, true).await?;
-            if r.cached(app, a)?.is_some() {
-                return Ok(None);
-            }
-            "auto_transcribe"
-        }
-    };
-    // A dropped request may already have reached the billing endpoint.
-    // Hold off ordinary retries until the result is durable or the window ends.
-    let key = (a.label.clone(), r.chat, r.id, r.source);
-    {
-        let now = Instant::now();
-        let mut recent = app.events.speech().recent.lock().unwrap();
-        recent.retain(|_, until| *until > now);
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(http_error)?;
+    if matches!(mode, Mode::Background) {
         ensure!(
-            force || !recent.contains_key(&key),
-            "TRANSCRIBE_RETRY_LATER: previous upload may have been billed, retry after two minutes"
+            background::allowed(app, &a.label, r, false),
+            "ACCESS_DENIED"
         );
-        app.audit("media", &a.label, r.chat, action)?;
-        recent.insert(key, now + Duration::from_secs(120));
+        r.verify(app, a, true).await?;
     }
-    let http_error =
-        |_: reqwest::Error| anyhow::anyhow!("TRANSCRIBE_HTTP_ERROR: speech endpoint unavailable");
-    let mut resp = req.send().await.map_err(http_error)?;
+    // A dropped request may already have reached the billing endpoint.
+    let Some(attempt) = begin_upload(app, &a.label, r, mode)? else {
+        return Ok(None);
+    };
+    let mut resp = app.http.execute(req).await.map_err(http_error)?;
     ensure!(
         resp.status().is_success(),
         "TRANSCRIBE_HTTP_ERROR: HTTP {}",
@@ -339,7 +387,9 @@ pub(super) async fn recognize(
     } else {
         bail!("TRANSCRIBE_INVALID_RESPONSE: expected JSON or text")
     };
-    parse(&payload, model, timed, offset).map(Some)
+    let mut result = parse(&payload, model, timed, offset)?;
+    result["upload_attempt"] = json!(attempt);
+    Ok(Some(result))
 }
 
 #[cfg(test)]

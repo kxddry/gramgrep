@@ -101,7 +101,6 @@ async fn process(
     if let Some(data) = recognized.as_ref() {
         r.verify(app, a, true).await?;
         r.save_auto(app, &a.label, data, true)?;
-        saved(app, &a.label, r, data);
         return Ok(false);
     }
     let flight = tg.then(|| telegram::request(app, a, r, true));
@@ -115,6 +114,9 @@ async fn process(
         let Some(text) = text else { return Ok(true) };
         json!({"text":text,"origin":"telegram","model":"telegram"})
     } else {
+        if app.config.speech_provider() == "external" {
+            external::check_retry(app, &a.label, r)?;
+        }
         let (_, msg) = r.verify(app, a, true).await?;
         let media = msg.media().context("NO_AUDIO")?;
         let size = media
@@ -143,7 +145,6 @@ async fn process(
     let data = recognized.insert(data);
     r.verify(app, a, true).await?;
     r.save_auto(app, &a.label, data, true)?;
-    saved(app, &a.label, r, data);
     Ok(false)
 }
 

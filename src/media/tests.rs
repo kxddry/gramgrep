@@ -1,5 +1,7 @@
 use super::*;
 
+mod voice;
+
 async fn offline(settings: &str) -> Result<(tempfile::TempDir, App)> {
     let dir = tempfile::tempdir()?;
     let cfg = crate::Config::from_profile_str(settings, &dir.path().join("test.env"))?;

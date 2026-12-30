@@ -35,7 +35,6 @@ pub(crate) struct State {
     stats: Mutex<background::Stats>,
     flights: Mutex<telegram::Flights>,
     uploads: Mutex<external::Uploads>,
-    recent: Mutex<HashMap<external::Key, Instant>>,
     #[cfg(feature = "local-asr")]
     engine: std::sync::Arc<tokio::sync::Mutex<Option<local::Engine>>>,
 }
@@ -146,6 +145,19 @@ impl Recording {
     fn cached(self, app: &App, a: &Account) -> Result<Option<Value>> {
         app.mirror
             .transcript(&a.label, self.chat, self.id, self.source)
+    }
+    fn key(self, label: &str) -> external::Key {
+        (label.to_owned(), self.chat, self.id, self.source)
+    }
+    fn check_document(self, app: &App, label: &str, observed: std::time::Instant) -> Result<()> {
+        app.mirror.check_recording(
+            &*app.mirror.lock()?,
+            label,
+            self.chat,
+            self.id,
+            self.source,
+            observed,
+        )
     }
     fn for_read(self, app: &App, a: &Account, timed: bool) -> Result<Option<Value>> {
         Ok(self
@@ -259,22 +271,12 @@ async fn recognize(
     }
 }
 
-fn saved(app: &App, label: &str, r: Recording, data: &Value) {
-    if data["origin"] == "external" {
-        app.events.speech().recent.lock().unwrap().remove(&(
-            label.to_owned(),
-            r.chat,
-            r.id,
-            r.source,
-        ));
-    }
-}
-
 pub(crate) async fn transcribe(
     app: &App,
     account: &Account,
     r: Recording,
-    bytes: &[u8],
+    observed: std::time::Instant,
+    load: impl Future<Output = Result<Vec<u8>>>,
     mime: &str,
     args: &Media,
 ) -> Result<Value> {
@@ -284,17 +286,25 @@ pub(crate) async fn transcribe(
     if let Some(hit) = r.cached_media(app, account, args)? {
         return Ok(hit);
     }
+    r.check_document(app, &account.label, observed)?;
+    let force = args.force.unwrap_or(false);
+    if !force && app.config.speech_provider() == "external" {
+        external::check_retry(app, &account.label, r)?;
+    }
     let timed = args.timestamps.unwrap_or_default();
     let mode = external::Mode::Explicit {
         timed,
-        force: args.force.unwrap_or(false),
+        force,
+        observed,
     };
-    let data = recognize(app, account, r, bytes, mime, mode)
-        .await?
-        .context("TRANSCRIBE_FAILED")?;
+    let bytes = load.await?;
+    let Some(data) = recognize(app, account, r, &bytes, mime, mode).await? else {
+        return r
+            .cached_media(app, account, args)?
+            .context("TRANSCRIBE_FAILED");
+    };
     app.mirror
-        .save_transcript(&account.label, r.chat, r.id, r.source, &data)?;
-    saved(app, &account.label, r, &data);
+        .save_recording(&account.label, r.chat, r.id, r.source, observed, &data)?;
     Ok(media_fields(data, false, timed))
 }
 

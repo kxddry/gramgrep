@@ -2,6 +2,26 @@ use super::*;
 use crate::catalog::MediaAction;
 use futures::FutureExt;
 
+async fn transcribe(
+    app: &App,
+    account: &Account,
+    r: Recording,
+    bytes: &[u8],
+    mime: &str,
+    args: &Media,
+) -> Result<Value> {
+    super::transcribe(
+        app,
+        account,
+        r,
+        std::time::Instant::now(),
+        async { Ok(bytes.to_vec()) },
+        mime,
+        args,
+    )
+    .await
+}
+
 async fn offline(settings: &[(&str, &str)]) -> Result<(tempfile::TempDir, App, Account)> {
     let dir = tempfile::tempdir()?;
     let values = settings
@@ -479,6 +499,16 @@ async fn voice_hint_and_explicit_cloud_request_share_the_cache() -> Result<()> {
         assert_eq!(crate::failure(&err)["error"]["code"], code);
     }
     assert_eq!(count.load(Ordering::SeqCst), 3);
+    let reopened = App::start((*app.config).clone(), true).await?;
+    assert!(external::check_retry(&reopened, "default", other).is_err());
+    external::check_retry(&reopened, "second", other)?;
+    for different in [
+        Recording::document(38, 5, 7),
+        Recording::document(37, -5, 7),
+        Recording::document(37, 5, 8),
+    ] {
+        external::check_retry(&reopened, "default", different)?;
+    }
     server.abort();
     Ok(())
 }

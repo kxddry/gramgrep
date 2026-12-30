@@ -238,6 +238,31 @@ async fn all_schemas_agree_with_dispatch() -> Result<()> {
 }
 
 #[tokio::test]
+async fn voice_errors_keep_target_identity_through_batch_projection() -> Result<()> {
+    offline("read-only", "", async |client| {
+        let args = json!({"chat":10,"action":"transcribe","targets":[
+            {"msg_id":42},{"msg_id":42,"account":"work"},{"msg_id":43}
+        ]});
+        let direct = call(client, "media", &args, None).await?;
+        let batch =
+            json!({"steps":[{"id":"voice","tool":"test_media","args":args,"select":["items"]}]});
+        let projected = call(client, "batch", &batch, None).await?;
+        assert_eq!(direct["items"], json!([]));
+        assert_eq!(direct["errors"], projected["results"]["voice"]["errors"]);
+        assert_eq!(direct["errors"].as_array().unwrap().len(), 3);
+        for (i, label, id) in [(0, "default", 42), (1, "work", 42), (2, "default", 43)] {
+            let err = &direct["errors"][i];
+            assert_eq!(err["index"], i);
+            assert_eq!(err["account"], label);
+            assert_eq!(err["msg_id"], id);
+            assert_eq!(err["error"]["code"], "ACCOUNT_OFFLINE");
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn nested_inputs_are_strict_before_account_access() -> Result<()> {
     offline("all", "", async |client| {
         for tool in client.list_all_tools().await? {
