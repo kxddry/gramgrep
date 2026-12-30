@@ -21,6 +21,7 @@ const TOO_BIG: &str = "MEDIA_TOO_LARGE: preview input exceeds byte limit";
 const TEMPORARY: &str = "TEMPORARY_MEDIA: disappearing media only supports local previews";
 
 const SHEET_LIMIT: usize = 16;
+pub(crate) const TRANSCRIBE_LIMIT: usize = 10;
 
 impl Media {
     pub(crate) fn focused(&self) -> bool {
@@ -71,10 +72,14 @@ fn validate(a: &Media) -> Result<MediaAction> {
 
 fn targets(a: &Media, act: MediaAction) -> Result<(Vec<MediaTarget>, bool)> {
     ensure!(a.selector_count() == 1, INVALID);
+    ensure!(
+        act != MediaAction::Download || a.msg_ids.is_none(),
+        "INVALID_ARGUMENT: download exports one file. For voice and video notes use action=transcribe with up to {TRANSCRIBE_LIMIT} msg_ids and omit subdir"
+    );
     let check_len = |len| -> Result<()> {
         let limit = match act {
             MediaAction::Info => 30,
-            MediaAction::Transcribe => 10,
+            MediaAction::Transcribe => TRANSCRIBE_LIMIT,
             MediaAction::Sheet => SHEET_LIMIT,
             _ => bail!("{INVALID}"),
         };

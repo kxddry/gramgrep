@@ -116,6 +116,7 @@ async fn partial_batch_keeps_audio_and_indices_across_reopen() -> Result<()> {
     let account = Account::offline("default", 77);
     let docs = [SLOW, EMPTY, 103];
     let mut rows = Vec::new();
+    let mut history = json!({"messages":[]});
     for (id, doc) in [42, 43, 44].into_iter().zip(docs) {
         let row = json!({"chat_id":10,"id":id,"media":{"kind":"voice","source_id":doc}});
         app.mirror
@@ -124,6 +125,7 @@ async fn partial_batch_keeps_audio_and_indices_across_reopen() -> Result<()> {
         speech::enrich(&app, &account, &mut before, &Messages::default()).await;
         assert_eq!(before["transcribe"]["args"]["msg_id"], id);
         assert_eq!(before["transcribe"]["uploads_audio"], true);
+        history["messages"].as_array_mut().unwrap().push(before);
         let info = cloud.media(&app, id, doc, &Media::default()).await?;
         assert_eq!(info.data["source_id"], doc);
         rows.push(row);
@@ -131,9 +133,15 @@ async fn partial_batch_keeps_audio_and_indices_across_reopen() -> Result<()> {
     assert!(cloud.loads.lock().unwrap().is_empty());
     assert!(cloud.posts.lock().unwrap().is_empty());
 
-    let args: Media =
-        serde_json::from_value(json!({"action":"transcribe","chat":10,"msg_ids":[42,43,44]}))?;
+    speech::suggest_batches(&mut history);
+    assert_eq!(history["batch_transcribe"].as_array().unwrap().len(), 1);
+    let call = &history["batch_transcribe"][0];
+    assert_eq!(call["tool"], "media");
+    assert_eq!(call["uploads_audio"], true);
+    let args: Media = serde_json::from_value(call["args"].clone())?;
     let act = validate(&args)?;
+    assert_eq!(act, MediaAction::Transcribe);
+    assert_eq!(args.msg_ids, Some(vec![42, 43, 44]));
     let (items, _) = targets(&args, act)?;
     let mut batch = Batch::default();
     let mut first = Box::pin(cloud.media(&app, 42, SLOW, &args));
@@ -171,6 +179,7 @@ async fn partial_batch_keeps_audio_and_indices_across_reopen() -> Result<()> {
     let cfg = (*app.config).clone();
     drop(app);
     let app = App::start(cfg, true).await?;
+    let mut refreshed = Vec::new();
     for (mut row, doc) in rows.into_iter().zip(docs).rev() {
         speech::enrich(&app, &account, &mut row, &Messages::default()).await;
         if doc == EMPTY {
@@ -184,7 +193,14 @@ async fn partial_batch_keeps_audio_and_indices_across_reopen() -> Result<()> {
             assert_eq!(hit.data["cached"], true);
             assert_eq!(hit.data["transcript"], row["transcript"]);
         }
+        refreshed.push(row);
     }
+    let mut history = json!({"messages":refreshed});
+    speech::suggest_batches(&mut history);
+    assert_eq!(
+        history["batch_transcribe"][0]["args"]["msg_ids"],
+        json!([43])
+    );
     assert_eq!(*cloud.posts.lock().unwrap(), [SLOW, 103, EMPTY]);
     assert_eq!(*cloud.loads.lock().unwrap(), [SLOW, 103, EMPTY]);
     Ok(())

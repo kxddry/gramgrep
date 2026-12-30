@@ -37,6 +37,76 @@ async fn offline(settings: &[(&str, &str)]) -> Result<(tempfile::TempDir, App, A
 }
 
 #[tokio::test]
+async fn history_groups_only_eligible_notes_in_their_original_scope() -> Result<()> {
+    let (_dir, app, account) = offline(&[
+        ("TG_TOOL_PREFIX", "test_"),
+        ("TELEGRAM_TRANSCRIBE_OPENAI_API_KEY", "fixture"),
+    ])
+    .await?;
+    let mut rows = vec![
+        json!({"chat_id":37,"id":17,"media":{"type":"voice","source_id":77}}),
+        json!({"chat_id":37,"id":16,"media":{"type":"video_note","source_id":76}}),
+        json!({"chat_id":37,"id":15,"text":"hello"}),
+        json!({"chat_id":37,"id":14,"media":{"type":"video_note","source_id":74}}),
+        json!({"chat_id":37,"id":13,"media":{"type":"voice","source_id":73,"ttl_seconds":1}}),
+    ];
+    let args = Messages {
+        sync_to_db: Some(false),
+        ..Default::default()
+    };
+    for row in &mut rows {
+        enrich(&app, &account, row, &args).await;
+    }
+    let mut result = json!({"messages":rows});
+    suggest_batches(&mut result);
+    assert_eq!(
+        result["batch_transcribe"],
+        json!([{
+            "tool":"test_media","provider":"external","uploads_audio":true,
+            "args":{"action":"transcribe","account":"default","chat":37,"msg_ids":[17,16,14]}
+        }])
+    );
+    assert_eq!(result["messages"][0]["transcribe"]["args"]["msg_id"], 17);
+
+    let mut chats = Vec::new();
+    for (label, chat, topic, count) in [
+        ("default", 37, 7, 13),
+        ("default", 37, 8, 1),
+        ("default", 38, 7, 1),
+        ("work", 37, 7, 1),
+    ] {
+        let account = Account::offline(label, 7);
+        let mut messages = Vec::new();
+        for id in 1..=count {
+            let mut row = json!({"chat_id":chat,"topic_id":topic,"id":id,
+                "media":{"kind":"voice","source_id":id}});
+            enrich(&app, &account, &mut row, &args).await;
+            messages.push(row);
+        }
+        chats.push(json!({"messages":messages}));
+    }
+    chats.push(chats[0].clone());
+    let mut result = json!({"chats":chats});
+    suggest_batches(&mut result);
+    let calls = result["batch_transcribe"].as_array().unwrap();
+    assert_eq!(calls.len(), 5);
+    for (call, (label, chat, topic, ids)) in calls.iter().zip([
+        ("default", 37, 7, (1..=10).collect::<Vec<_>>()),
+        ("default", 37, 7, vec![11, 12, 13]),
+        ("default", 37, 8, vec![1]),
+        ("default", 38, 7, vec![1]),
+        ("work", 37, 7, vec![1]),
+    ]) {
+        assert_eq!(
+            call["args"],
+            json!({"action":"transcribe","account":label,
+            "chat":chat,"topic_id":topic,"msg_ids":ids})
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn cached_media_respects_priority_timing_and_force() -> Result<()> {
     let (_dir, app, account) = offline(&[("TELEGRAM_TRANSCRIBE_PRIORITY", "telegram")]).await?;
     let recording = Recording::document(37, 4, 6);

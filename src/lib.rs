@@ -179,7 +179,11 @@ impl App {
 
     pub async fn call(&self, tool: &str, args: Value) -> Result<Output> {
         ensure!(self.enabled(tool), "TOOL_DISABLED: tool is not exposed");
-        self.execute(Request::parse(tool, args)?).await
+        let mut out = self.execute(Request::parse(tool, args)?).await?;
+        if tool == "messages" {
+            speech::suggest_batches(&mut out.data);
+        }
+        Ok(out)
     }
 
     async fn execute(&self, request: Request) -> Result<Output> {

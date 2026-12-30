@@ -13,7 +13,11 @@ use grammers_client::{
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Mutex,
+    time::Duration,
+};
 use tokio::{
     sync::broadcast,
     time::{Instant, timeout},
@@ -397,6 +401,46 @@ fn suggest(app: &App, account: &Account, row: &mut Value, r: Recording) {
         "tool":format!("{}media",app.config.prefix), "args":args,
         "provider":provider, "uploads_audio":provider=="external"
     });
+}
+
+// Only direct history results have their final set of rows here. A nested
+// batch step can still filter, project or truncate messages before returning.
+pub(crate) fn suggest_batches(data: &mut Value) {
+    let mut groups = BTreeMap::new();
+    let chats = std::iter::once(&*data).chain(data["chats"].as_array().into_iter().flatten());
+    for chat in chats {
+        for row in chat["messages"].as_array().into_iter().flatten() {
+            let Some(hint) = row.get("transcribe") else {
+                continue;
+            };
+            let args = &hint["args"];
+            let (Some(account), Some(chat), Some(id)) = (
+                args["account"].as_str(),
+                args["chat"].as_i64(),
+                args["msg_id"].as_i64(),
+            ) else {
+                continue;
+            };
+            let scope = (account, chat, args["topic_id"].as_i64());
+            let (_, ids) = groups.entry(scope).or_insert_with(|| (hint, Vec::new()));
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    let mut calls = Vec::new();
+    for (hint, ids) in groups.into_values() {
+        for chunk in ids.chunks(crate::media::TRANSCRIBE_LIMIT) {
+            let mut call = hint.clone();
+            let args = call["args"].as_object_mut().unwrap();
+            args.remove("msg_id");
+            args.insert("msg_ids".into(), json!(chunk));
+            calls.push(call);
+        }
+    }
+    if !calls.is_empty() {
+        data["batch_transcribe"] = Value::Array(calls);
+    }
 }
 
 pub(crate) async fn enrich(app: &App, account: &Account, row: &mut Value, args: &Messages) {

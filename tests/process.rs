@@ -238,6 +238,34 @@ async fn all_schemas_agree_with_dispatch() -> Result<()> {
 }
 
 #[tokio::test]
+async fn media_discovery_and_invalid_export_point_to_batch_transcription() -> Result<()> {
+    offline("all", "", async |client| {
+        let tools = client.list_all_tools().await?;
+        for name in ["test_messages", "test_media"] {
+            let tool = tools.iter().find(|t| t.name == name).unwrap();
+            assert!(tool.description.as_deref().unwrap().contains("msg_ids"));
+        }
+        let mut args = json!({"action":"download","chat":10,"msg_ids":[17,16,14]});
+        let reply = client.call_tool(request("media", &args)).await?;
+        let body: Value = serde_json::from_str(&reply.content[0].as_text().unwrap().text)?;
+        assert_eq!(body["error"]["code"], "INVALID_ARGUMENT");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("action=transcribe")
+        );
+        args["action"] = json!("transcribe");
+        let data = call(client, "media", &args, None).await?;
+        assert_eq!(data["action"], "transcribe");
+        assert_eq!(data["errors"].as_array().unwrap().len(), 3);
+        assert_eq!(data["errors"][0]["error"]["code"], "ACCOUNT_OFFLINE");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn voice_errors_keep_target_identity_through_batch_projection() -> Result<()> {
     offline("read-only", "", async |client| {
         let args = json!({"chat":10,"action":"transcribe","targets":[

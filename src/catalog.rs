@@ -116,10 +116,10 @@ catalog! {
         "health" Health "Account readiness, capabilities, rate limits and version. check_updates contacts GitHub.",
         "sql" Sql "One read-only SQLite query over the local mirror. Inspect telegram://schema and check coverage before counting.",
         "chats" Chats "List dialogs or inspect one chat. archived defaults to false, null includes both. Use include for forum topics or members.",
-        "messages" Messages "History by chat, ids, around_id, query or comments_of. Use chats and after_map for up to 20 incremental reads. For voice, read transcript or follow transcribe.tool and transcribe.args. transcript_source only labels existing text.",
+        "messages" Messages "History by chat, ids, around_id, query or comments_of. Use chats and after_map for up to 20 incremental reads. Reuse transcript. For missing voice and video note text, use data.batch_transcribe calls with msg_ids. transcript_source only labels existing text.",
         "search" Search "Live message search across my_chats or public discovery. Reuse meta.next_cursor with the same filters.",
         "people" People "Resolve query, inspect profiles, contacts, aliases or stories.",
-        "media" Media "For voice without a transcript use action=transcribe with account, chat and msg_id. No download or Premium needed with local or external speech. Transcription and full inspection may upload audio. Also view JPEGs, build sheets or inspect video at_sec or start_sec/end_sec.",
+        "media" Media "Transcribe voice and video notes together with action=transcribe, account, chat and msg_ids. Keep topic_id if supplied. Read items[].transcript and errors. Use download only for requested file exports. Transcription and full inspection may upload audio. Also view JPEGs, build sheets or inspect video at_sec or start_sec/end_sec.",
         "wait" Wait "Wait for events. Use after_seq=-1 for new events or continue with boot_id and sequence.",
         "batch" Batch "Compose up to eight reads. Each step has id, tool, args and optional where, select or for_each. Reference $step.field or $item.id.",
     }
@@ -191,7 +191,7 @@ impl App {
             } else {
                 "Speech recognition runs locally."
             };
-            lines.push(format!("For voice without transcript use {}media(action=transcribe, account, chat, msg_id). {policy} Reuse cached text and omit force.", cfg.prefix));
+            lines.push(format!("Reuse transcript. For missing voice and video notes use {}media(action=transcribe, account, chat, msg_ids) in batches of up to {} per topic. Skip download and force. {policy}", cfg.prefix, crate::media::TRANSCRIBE_LIMIT));
         }
         lines.join("\n")
     }
