@@ -532,3 +532,65 @@ async fn stdio_proxy_round_trips_both_protocol_lifecycles_and_cancels() -> Resul
     timeout(DEADLINE, http).await???;
     Ok(())
 }
+
+#[tokio::test]
+async fn merged_history_over_stdio_preserves_distinct_saved_chats() -> Result<()> {
+    use grammers_client::tl::types as t;
+
+    let (_dir, mut server) = fixture(&[
+        ("TG_TOOL_PREFIX", "tg_"),
+        ("TELEGRAM_SESSION_NAME_A", "a"),
+        ("TELEGRAM_SESSION_NAME_B", "b"),
+    ])
+    .await?;
+    let app = &mut Arc::get_mut(&mut server).unwrap().app;
+    app.install_offline(crate::Account::offline("a", 101));
+    app.install_offline(crate::Account::offline("b", 102));
+    app.history_page = Some(Arc::new(|label, ascending, bound, _| {
+        assert!(ascending);
+        assert_eq!(bound, 0);
+        let user_id = if label == "a" { 101 } else { 102 };
+        let row = crate::record::tests::fixture(t::PeerUser { user_id }.into(), 7);
+        Ok(t::messages::Messages {
+            messages: vec![row.into()],
+            chats: vec![],
+            users: vec![],
+            topics: vec![],
+        }
+        .into())
+    }));
+    let (client_io, server_io) = duplex(16 * 1024);
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(server.serve_with_ct(server_io, stop.child_token()));
+    let client = timeout(DEADLINE, ClientConfig::default().serve(client_io)).await??;
+    let service = timeout(DEADLINE, task).await???;
+    let tools = timeout(DEADLINE, client.list_all_tools()).await??;
+    let messages = tools.iter().find(|t| t.name == "tg_messages").unwrap();
+    let mut args = json!({"account":"all","chat":"me","after_id":0,"limit":1});
+    for (label, chat) in [("a", 101), ("b", 102)] {
+        let request = CallToolRequestParams::new("tg_messages")
+            .with_arguments(args.as_object().unwrap().clone());
+        let reply = timeout(DEADLINE, client.call_tool(request)).await??;
+        assert_eq!(reply.is_error, Some(false));
+        let result: Value = serde_json::from_str(&reply.content[0].as_text().unwrap().text)?;
+        let rows = result["data"]["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["account"], label);
+        assert_eq!(rows[0]["chat_id"], chat);
+        assert_eq!(rows[0]["id"], 7);
+        let meta = &result["meta"];
+        assert_eq!(meta["order"], "asc");
+        assert_eq!(meta["truncated"], label == "a");
+        if label == "a" {
+            assert!(meta["next_cursor"].is_string());
+            args["cursor"] = meta["next_cursor"].clone();
+        } else {
+            assert!(meta.get("next_cursor").is_none());
+        }
+    }
+    assert!(messages.input_schema["properties"]["cursor"].is_object());
+    stop.cancel();
+    timeout(DEADLINE, service.waiting()).await??;
+    timeout(DEADLINE, client.cancel()).await??;
+    Ok(())
+}

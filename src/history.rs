@@ -19,6 +19,11 @@ mod pages;
 #[cfg(test)]
 mod tests;
 
+// Per-app so the same offline source also works inside spawned MCP handlers.
+#[cfg(test)]
+pub(crate) type PageSource =
+    std::sync::Arc<dyn Fn(&str, bool, i32, i32) -> Result<e::messages::Messages> + Send + Sync>;
+
 const MAX_LIMIT: usize = 200;
 const DEFAULT_LIMIT: usize = 30;
 const DEFAULT_CONTEXT: usize = 5;

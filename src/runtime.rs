@@ -168,6 +168,8 @@ impl App {
             stop: CancellationToken::new(),
             inbox: watch::Sender::new(0).into(),
             pages: Arc::default(),
+            #[cfg(test)]
+            history_page: None,
             video: Arc::default(),
             uploads: Arc::default(),
             dialog_cursors: Arc::default(),

@@ -130,6 +130,8 @@ pub struct App {
     tasks: Option<Arc<Mutex<JoinSet<()>>>>,
     versions: Arc<updates::Versions>,
     pages: Arc<accounts::Pages>,
+    #[cfg(test)]
+    history_page: Option<history::PageSource>,
 }
 
 impl App {

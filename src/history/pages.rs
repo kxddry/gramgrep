@@ -88,8 +88,8 @@ impl Reader<'_> {
     async fn page(&mut self, w: Window, bound: i32, limit: i32) -> Result<e::messages::Messages> {
         use f::messages as rpc;
         #[cfg(test)]
-        if let Some(page) = super::tests::pagination::next_page(bound, limit) {
-            return Ok(page);
+        if let Some(source) = &self.app.history_page {
+            return source(&self.account.label, w.ascending, bound, limit);
         }
         let (offset_id, offset_date, add_offset) = w.offsets(bound, limit);
         let peer = self.peer.map(Into::into).unwrap_or(e::InputPeer::Empty);

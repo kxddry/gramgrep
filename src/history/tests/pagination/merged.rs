@@ -1,0 +1,331 @@
+use super::*;
+use proptest::prelude::*;
+
+const LABELS: [&str; 2] = ["default", "work"];
+type Key = (String, i64, i32);
+
+fn keys(data: &Value) -> Vec<Key> {
+    data["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["account"].as_str().unwrap().into(),
+                row["chat_id"].as_i64().unwrap(),
+                row["id"].as_i64().unwrap() as i32,
+            )
+        })
+        .collect()
+}
+
+fn key(label: &str, id: i32) -> Key {
+    (label.to_owned(), CHAT, id)
+}
+
+// Sources are in increasing ID order. Telegram returns each slice newest first,
+// even when the caller scans forwards. Duplicates count towards the RPC limit.
+fn slice(rows: &[e::Message], ascending: bool, bound: i32, limit: i32) -> Page {
+    let mut matching: Vec<_> = rows
+        .iter()
+        .filter(|m| {
+            bound == 0
+                || if ascending {
+                    m.id() > bound
+                } else {
+                    m.id() < bound
+                }
+        })
+        .collect();
+    if !ascending {
+        matching.reverse();
+    }
+    let count = matching.len() as i32;
+    matching.truncate(limit as usize);
+    if ascending {
+        matching.reverse();
+    }
+    page(
+        matching.into_iter().cloned().collect(),
+        count,
+        count > limit,
+    )
+}
+
+async fn sources(rows: [Vec<e::Message>; 2]) -> Result<(tempfile::TempDir, App)> {
+    let (dir, mut app) = forum().await?;
+    install(&app, Account::offline("default", 1)).await?;
+    app.history_page = Some(Arc::new(move |label, ascending, bound, limit| {
+        let i = LABELS.iter().position(|&s| s == label).unwrap();
+        Ok(slice(&rows[i], ascending, bound, limit))
+    }));
+    Ok((dir, app))
+}
+
+fn continuation(out: &Output) -> Result<Value> {
+    assert_eq!(out.meta["truncated"], true);
+    assert!(out.meta.get("next_after_id").is_none());
+    assert!(out.meta.get("next_before_id").is_none());
+    Ok(json!(
+        out.meta["next_cursor"]
+            .as_str()
+            .context("missing merged cursor")?
+    ))
+}
+
+async fn walk(app: &App, mut args: Value, max_pages: usize) -> Result<Vec<Key>> {
+    let mut got = Vec::new();
+    for _ in 0..max_pages {
+        let out = app.call("messages", args.clone()).await?;
+        assert!(out.meta.get("account_errors").is_none(), "{}", out.meta);
+        let rows = keys(&out.data);
+        assert_eq!(out.meta["returned"], rows.len());
+        assert!(rows.len() <= args["limit"].as_u64().unwrap() as usize);
+        got.extend(rows);
+        if out.meta["truncated"] == false {
+            assert!(out.meta.get("next_cursor").is_none());
+            return Ok(got);
+        }
+        args["cursor"] = continuation(&out)?;
+    }
+    bail!("history did not finish in {max_pages} pages")
+}
+
+#[tokio::test]
+async fn same_second_and_same_id_keep_both_accounts() -> Result<()> {
+    let (_dir, app) = sources([
+        vec![
+            message(41, 7),
+            message(42, 7),
+            message(42, 7),
+            message(44, 7),
+        ],
+        vec![message(42, 7), message(43, 7), message(44, 7)],
+    ])
+    .await?;
+    let args = json!({"chat":CHAT,"topic_id":7,"account":"all","limit":1});
+    let expected = vec![
+        key("default", 44),
+        key("work", 44),
+        key("work", 43),
+        key("default", 42),
+        key("work", 42),
+        key("default", 41),
+    ];
+    // A scalar before_id drops the other account's 44 at the first tie.
+    let first = app.call("messages", args.clone()).await?;
+    let mut scalar = args.clone();
+    scalar["before_id"] = first.data["messages"][0]["id"].clone();
+    assert_eq!(
+        keys(&app.call("messages", scalar).await?.data),
+        [key("work", 43)]
+    );
+    assert_eq!(walk(&app, args, 8).await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sparse_forum_waits_for_the_missing_head() -> Result<()> {
+    let span = 2 * PAGE as i32;
+    for asc in [true, false] {
+        let mut sparse = vec![message(301, 1)];
+        if asc {
+            sparse.splice(0..0, (301 - span..301).map(|id| message(id, 7)));
+        } else {
+            sparse.extend((302..302 + span).map(|id| message(id, 7)));
+        }
+        let other = if asc { 400 } else { 200 };
+        let (_dir, app) = sources([sparse, vec![message(other, 1)]]).await?;
+        let mut args = json!({"chat":CHAT,"topic_id":1,"account":"all","reverse":asc,"limit":2});
+        let first = app.call("messages", args.clone()).await?;
+        assert_eq!(keys(&first.data), []);
+        args["cursor"] = continuation(&first)?;
+        assert_eq!(
+            walk(&app, args, 2).await?,
+            [key("default", 301), key("work", other)]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sparse_prefix_stops_before_an_unseen_earlier_match() -> Result<()> {
+    let mut sparse = vec![message(10, 1)];
+    sparse.extend((11..10 + 2 * PAGE as i32).map(|id| message(id, 7)));
+    sparse.push(message(250, 1));
+    let (_dir, app) =
+        sources([sparse, vec![message(5, 1), message(9, 1), message(251, 1)]]).await?;
+    let args = json!({"chat":CHAT,"topic_id":1,"account":"all","limit":4});
+    assert_eq!(
+        walk(&app, args, 3).await?,
+        [
+            key("work", 251),
+            key("default", 250),
+            key("default", 10),
+            key("work", 9),
+            key("work", 5)
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn recover_after_a_partial_read_without_rewinding_either_label() -> Result<()> {
+    let (_dir, mut app) = sources([
+        vec![message(10, 7), message(30, 7), message(50, 7)],
+        vec![message(20, 7), message(40, 7), message(60, 7)],
+    ])
+    .await?;
+    let mut args = json!({"chat":CHAT,"account":"all","limit":2});
+    let first = app.call("messages", args.clone()).await?;
+    assert_eq!(keys(&first.data), [key("work", 60), key("default", 50)]);
+    args["cursor"] = continuation(&first)?;
+    let normal = app.history_page.clone().unwrap();
+    app.history_page = Some(Arc::new(move |label, asc, bound, limit| {
+        if label == "work" {
+            bail!("TIMEOUT: try again");
+        }
+        normal(label, asc, bound, limit)
+    }));
+    let partial = app.call("messages", args.clone()).await?;
+    assert_eq!(partial.meta["account_errors"]["work"]["code"], "TIMEOUT");
+    assert_eq!(partial.data["accounts"], json!(["default"]));
+    assert_eq!(
+        keys(&partial.data),
+        [key("default", 30), key("default", 10)]
+    );
+    args["cursor"] = continuation(&partial)?;
+    let err = app.call("messages", args.clone()).await.err().unwrap();
+    assert_eq!(crate::failure(&err)["error"]["code"], "TIMEOUT");
+    app.history_page = Some(Arc::new(|label, asc, bound, limit| {
+        assert_eq!(label, "work");
+        assert_eq!(bound, 60);
+        Ok(slice(
+            &[message(20, 7), message(40, 7), message(60, 7)],
+            asc,
+            bound,
+            limit,
+        ))
+    }));
+    assert_eq!(
+        walk(&app, args, 1).await?,
+        [key("work", 40), key("work", 20)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cursor_binds_all_arguments_and_resolved_peer() -> Result<()> {
+    let (_dir, app) = sources([vec![message(10, 1)], vec![message(10, 1)]]).await?;
+    for label in LABELS {
+        app.mirror.set_alias(label, CHAT, Some("team"))?;
+    }
+    let mut args = json!({"account":"all","chat":"team","limit":1});
+    let first = app.call("messages", args.clone()).await?;
+    args["cursor"] = continuation(&first)?;
+    for change in [
+        json!({"limit":2}),
+        json!({"topic_id":7}),
+        json!({"after_id":1}),
+        json!({"before_id":10}),
+        json!({"reverse":true}),
+        json!({"account":"work"}),
+        json!({"chat":CHAT}),
+        json!({"from_date":"2026-12-30"}),
+        json!({"query":"x"}),
+        json!({"from_user":"me"}),
+        json!({"ids":[10]}),
+        json!({"around_id":10}),
+        json!({"unread_only":true}),
+        json!({"cursor":"no-such-token"}),
+    ] {
+        let mut other = args.clone();
+        other
+            .as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        let err = app.call("messages", other).await.err().unwrap();
+        assert_eq!(
+            crate::failure(&err)["error"]["code"],
+            "INVALID_CURSOR",
+            "{change}"
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(walk(&app, args.clone(), 1).await?, [key("work", 10)]);
+    }
+    app.mirror.set_alias("work", CHAT, None)?;
+    app.mirror.set_alias("work", -33, Some("team"))?;
+    let err = app.call("messages", args).await.err().unwrap();
+    assert_eq!(crate::failure(&err)["error"]["code"], "INVALID_CURSOR");
+    Ok(())
+}
+
+// Generate gaps, overlaps and timestamp ties. The two ID spaces need not be
+// synchronized. The oracle uses the fixture, never a cursor or a server count.
+async fn check_union(
+    inputs: [Vec<i32>; 2],
+    ascending: bool,
+    limit: usize,
+    shift: i32,
+) -> Result<()> {
+    let mut expected = Vec::new();
+    let mut rows = [Vec::new(), Vec::new()];
+    let (low, high) = (4, 498);
+    for (index, mut ids) in inputs.into_iter().enumerate() {
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            let topic = if id % 7 == 0 { 8 } else { 7 };
+            let second = id / 5 + if index == 0 { 0 } else { shift };
+            let e::Message::Message(mut m) = message(id, topic) else {
+                unreachable!()
+            };
+            m.date += second;
+            rows[index].push(m.into());
+            if low < id && id < high && topic == 7 && (1..=99).contains(&second) {
+                expected.push(((second, id), key(LABELS[index], id)));
+            }
+        }
+    }
+    expected.sort_by(|(a, _), (b, _)| if ascending { a.cmp(b) } else { b.cmp(a) });
+    let expected: Vec<_> = expected.into_iter().map(|(_, key)| key).collect();
+    let (_dir, app) = sources(rows).await?;
+    let args = json!({"chat":CHAT,"topic_id":7,"account":"all","reverse":ascending,
+        "after_id":low,"before_id":high,"limit":limit,"sync_to_db":false,
+        "from_date":"2026-12-30T00:00:01Z","to_date":"2026-12-30T00:01:39Z"});
+    assert_eq!(walk(&app, args, expected.len() + 4).await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cross_rpc_and_tool_limits_in_both_directions() -> Result<()> {
+    for asc in [true, false] {
+        for limit in [1, DEFAULT_LIMIT, PAGE - 1, PAGE, PAGE + 1, MAX_LIMIT] {
+            check_union(
+                [
+                    (1..=500).step_by(2).collect(),
+                    (3..=500).step_by(2).collect(),
+                ],
+                asc,
+                limit,
+                2,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..ProptestConfig::default() })]
+    #[test]
+    fn stable_pages_equal_the_sorted_union(
+        a in prop::collection::vec(1i32..120,0..40),
+        b in prop::collection::vec(1i32..120,0..40),
+        asc in any::<bool>(), limit in 1usize..14, shift in -3i32..4
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(check_union([a,b],asc,limit,shift)).unwrap();
+    }
+}

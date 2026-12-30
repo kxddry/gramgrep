@@ -1,5 +1,10 @@
 use super::*;
-use std::{cell::RefCell, collections::VecDeque};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
+
+mod merged;
 
 const CHANNEL: i64 = 81;
 const CHAT: i64 = -1_000_000_000_000 - CHANNEL;
@@ -8,24 +13,7 @@ type Page = e::messages::Messages;
 
 // Keep the real dispatch, scan, mirror and enrichment. Only replace the RPC.
 tokio::task_local! {
-    static PAGES: RefCell<VecDeque<(i32, Page)>>;
     pub(in crate::history) static MARKED_UNREAD: (i32, i32);
-}
-
-pub(in crate::history) fn next_page(bound: i32, limit: i32) -> Option<e::messages::Messages> {
-    PAGES
-        .try_with(|pages| {
-            let (expected, page) = pages.borrow_mut().pop_front().expect("unexpected page");
-            assert_eq!(bound, expected);
-            let size = match &page {
-                Page::ChannelMessages(p) => p.messages.len(),
-                Page::Slice(p) => p.messages.len(),
-                _ => panic!("unexpected page type"),
-            };
-            assert!(size <= limit as usize);
-            page
-        })
-        .ok()
 }
 
 async fn history(
@@ -33,9 +21,20 @@ async fn history(
     args: Value,
     pages: impl Into<VecDeque<(i32, Page)>>,
 ) -> Result<Output> {
-    PAGES
-        .scope(RefCell::new(pages.into()), app.call("messages", args))
-        .await
+    let mut app = app.clone();
+    let pages = Mutex::new(pages.into());
+    app.history_page = Some(Arc::new(move |_, _, bound, limit| {
+        let (expected, page) = pages.lock().unwrap().pop_front().expect("unexpected page");
+        assert_eq!(bound, expected);
+        let size = match &page {
+            Page::ChannelMessages(p) => p.messages.len(),
+            Page::Slice(p) => p.messages.len(),
+            _ => panic!("unexpected page type"),
+        };
+        assert!(size <= limit as usize);
+        Ok(page)
+    }));
+    app.call("messages", args).await
 }
 
 async fn forum() -> Result<(tempfile::TempDir, App)> {
@@ -45,7 +44,11 @@ async fn forum() -> Result<(tempfile::TempDir, App)> {
         &dir.path().join("test.env"),
     )?;
     let app = App::start(cfg, true).await?;
-    let account = Account::offline("work", 2);
+    install(&app, Account::offline("work", 2)).await?;
+    Ok((dir, app))
+}
+
+async fn install(app: &App, account: Account) -> Result<()> {
     account
         .session
         .cache_peer(PeerInfo::Channel {
@@ -56,7 +59,7 @@ async fn forum() -> Result<(tempfile::TempDir, App)> {
         .await
         .map_err(anyhow::Error::from_boxed)?;
     app.install_offline(account);
-    Ok((dir, app))
+    Ok(())
 }
 
 fn page(messages: Vec<e::Message>, count: i32, inexact: bool) -> Page {
