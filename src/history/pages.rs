@@ -5,27 +5,29 @@ struct Page {
     users: Vec<e::User>,
     chats: Vec<e::Chat>,
     total: Option<usize>,
+    inexact: bool,
 }
 
 fn unpack(result: e::messages::Messages, scanned: usize) -> Result<Page> {
     use e::messages::Messages as M;
-    let (messages, users, chats, total) = match result {
-        M::Messages(p) => (p.messages, p.users, p.chats, None),
-        M::Slice(p) => (p.messages, p.users, p.chats, Some(p.count.max(0) as usize)),
-        M::ChannelMessages(p) => (p.messages, p.users, p.chats, Some(p.count.max(0) as usize)),
+    let (messages, users, chats, total, inexact) = match result {
+        M::Messages(p) => (p.messages, p.users, p.chats, None, false),
+        M::Slice(p) => (p.messages, p.users, p.chats, Some(p.count), p.inexact),
+        M::ChannelMessages(p) => (p.messages, p.users, p.chats, Some(p.count), p.inexact),
         M::NotModified(p) => {
             ensure!(
                 p.count.max(0) as usize <= scanned,
                 "DIALOG_STATE_UNAVAILABLE: Telegram omitted a nonempty message page"
             );
-            (vec![], vec![], vec![], None)
+            (vec![], vec![], vec![], None, false)
         }
     };
     Ok(Page {
         messages,
         users,
         chats,
-        total,
+        total: total.map(|n| n.max(0) as usize),
+        inexact,
     })
 }
 
@@ -71,6 +73,10 @@ struct Unread {
 impl Reader<'_> {
     async fn page(&mut self, w: Window, bound: i32, limit: i32) -> Result<e::messages::Messages> {
         use f::messages as rpc;
+        #[cfg(test)]
+        if let Some(page) = super::tests::pagination::next_page(bound, limit) {
+            return Ok(page);
+        }
         let (offset_id, offset_date, add_offset) = w.offsets(bound, limit);
         let peer = self.peer.map(Into::into).unwrap_or(e::InputPeer::Empty);
         let min_id = w.after.unwrap_or_default();
@@ -195,6 +201,9 @@ impl Reader<'_> {
         };
         let mut bound = if w.ascending { w.after } else { w.before }.unwrap_or_default();
         let mut scanned = 0;
+        // Replayed rows consume the scan budget, but only distinct messages
+        // advance us towards an exact server count.
+        let mut seen = HashSet::new();
         let mut rows = vec![];
         let mut more = false;
         let mut overflow = false;
@@ -211,7 +220,7 @@ impl Reader<'_> {
                 (w.limit - rows.len() + 1).min(PAGE)
             }
             .min(cap - scanned);
-            let mut page = unpack(self.page(w, bound, size as i32).await?, scanned)?;
+            let mut page = unpack(self.page(w, bound, size as i32).await?, seen.len())?;
             pages += 1;
             self.entities(page.chats, page.users).await?;
             if page.messages.is_empty() {
@@ -231,8 +240,9 @@ impl Reader<'_> {
             for m in &page.messages {
                 self.scanned += 1;
                 scanned += 1;
+                let chat = record::chat_id(m);
                 if !matches!(self.mode, Mode::Calls)
-                    && record::chat_id(m).is_some_and(|id| Some(id) != self.peer.map(cid))
+                    && chat.is_some_and(|id| Some(id) != self.peer.map(cid))
                 {
                     continue;
                 }
@@ -244,6 +254,7 @@ impl Reader<'_> {
                         } else {
                             mid >= bound
                         })
+                    || chat.is_some_and(|id| !seen.insert((id, mid)))
                 {
                     continue;
                 }
@@ -279,7 +290,7 @@ impl Reader<'_> {
                     && !hit_bound
                     && next != bound
                     && (w.ascending || next > 1)
-                    && page.total.is_some_and(|count| scanned < count);
+                    && (page.inexact || page.total.is_some_and(|count| seen.len() < count));
             bound = next;
             if !more || overflow || scheduled || (special && pages >= MAX_SPECIAL_PAGES) {
                 break;

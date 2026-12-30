@@ -5,6 +5,8 @@ use grammers_client::{
     tl::{Deserializable, Serializable},
 };
 
+pub(super) mod pagination;
+
 fn messages(args: Value) -> Messages {
     serde_json::from_value(args).unwrap()
 }
