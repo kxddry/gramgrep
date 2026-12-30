@@ -191,6 +191,9 @@ pub(super) async fn run(app: &App, default: &str, args: &Messages) -> Result<Out
                 }
                 detail["account"] = json!(label);
                 detail["chat"] = json!(target.raw);
+                if let Some(topic) = target.window.topic {
+                    detail["topic_id"] = json!(topic);
+                }
                 errors.push(detail);
             }
         }

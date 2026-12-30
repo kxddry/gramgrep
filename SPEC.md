@@ -83,7 +83,7 @@ For independent offsets, send `messages` with `chats` instead of `chat`. The ser
 1. Supply a peer or an object with exactly one of `chat`, `chat_id` or `id`. For example, `{"chat":101,"account":"work","after_id":42,"topic_id":null}`.
 2. Omitted `account`, `topic_id` and `after_id` inherit the outer values. Explicit `null` clears an inherited topic or offset. Each account must be a single label. The outer request also rejects `account="all"`.
 3. Use `after_map` to fill missing lower bounds, for example `{"work:101":42,"202":0}`. An account-qualified match takes priority over a plain key. With no `chats`, the map keys select the chats and each key supplies its own offset.
-4. Save progress separately for each account, chat and topic. Check `data.chats`, `data.errors`, `meta.truncated`, `meta.skipped_timeout` and `meta.skipped_rate_limited`. Keep the prior offset for failed or skipped chats.
+4. Save progress separately for each account, chat and topic. Check `data.chats`, `data.errors`, `meta.truncated`, `meta.skipped_timeout` and `meta.skipped_rate_limited`. Each error identifies the account, requested chat and effective `topic_id` when set. Keep the prior offset for failed or skipped chats.
 
 ## Events and recovery
 

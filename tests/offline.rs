@@ -398,6 +398,45 @@ async fn aliases_use_only_local_and_authorized_rows() -> Result<()> {
 }
 
 #[tokio::test]
+async fn history_errors_distinguish_topics_of_the_same_chat() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = profile(
+        dir.path(),
+        &[
+            ("TELEGRAM_SESSION_NAME", "local"),
+            ("TELEGRAM_SESSION_NAME_WORK", "work"),
+        ],
+    )?;
+    let app = App::start(cfg, true).await?;
+    let out = app
+        .call(
+            "messages",
+            json!({
+                "topic_id":7,
+                "chats":[
+                    {"account":"work","chat":-55},
+                    {"account":"work","chat":-55,"topic_id":8},
+                    {"chat":-55,"topic_id":null}
+                ]
+            }),
+        )
+        .await?;
+    let errors = out.data["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 3);
+    for (error, (account, topic)) in
+        errors
+            .iter()
+            .zip([("work", Some(7)), ("work", Some(8)), ("default", None)])
+    {
+        assert_eq!(error["code"], "ACCOUNT_OFFLINE");
+        assert_eq!(error["account"], account);
+        assert_eq!(error["chat"], -55);
+        assert_eq!(error["topic_id"], json!(topic));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn invalid_all_account_modes_fail_before_access() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let app = App::start(profile(dir.path(), &[])?, true).await?;
