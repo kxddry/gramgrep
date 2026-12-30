@@ -473,7 +473,7 @@ async fn resolved_chat_offset_recomputes_order_with_the_original_overrides() -> 
         let map = [("12".into(), 5), ("default:12".into(), 8)].into();
         let mut reader = Reader::new(&app, &account, &args);
         let mut w = Window::new(&args)?;
-        batch::apply_after(&mut reader, p, &mut w, &map).await?;
+        batch::apply_after(&mut reader, p, &PeerArg::Id(12), &mut w, &map).await?;
         assert_eq!(w.ascending, ascending);
         assert!(!w.accepts(8, 0) && w.accepts(9, 0));
     }

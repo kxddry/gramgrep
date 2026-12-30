@@ -8,10 +8,12 @@ const MAX_CHATS: usize = 20;
 pub(super) const MAX_PER_CHAT: usize = 30;
 const TIME_RESERVE: Duration = Duration::from_secs(2);
 
-fn lookup(map: &BTreeMap<String, i32>, account: &str, raw: &str) -> Option<i32> {
+fn lookup(map: &BTreeMap<String, i32>, account: &str, raw: &str, id: &str) -> Option<i32> {
     let plain = raw.trim_start_matches('@');
     let at = format!("@{plain}");
-    let keys = [raw, plain, &at];
+    // Compare both forms before accepting a plain offset. For example,
+    // work:101 takes precedence over team when the alias resolves to 101.
+    let keys = [raw, plain, &at, id];
     keys.iter()
         .find_map(|key| map.get(&format!("{account}:{key}")))
         .or_else(|| keys.iter().find_map(|key| map.get(*key)))
@@ -21,11 +23,17 @@ fn lookup(map: &BTreeMap<String, i32>, account: &str, raw: &str) -> Option<i32> 
 pub(super) async fn apply_after(
     reader: &mut Reader<'_>,
     p: PeerRef,
+    chat: &PeerArg,
     w: &mut Window,
     map: &BTreeMap<String, i32>,
 ) -> Result<()> {
     let account = &reader.account.label;
-    let mut bound = lookup(map, account, &cid(p).to_string());
+    let id = cid(p).to_string();
+    let raw = match chat {
+        PeerArg::Name(name) => name,
+        PeerArg::Id(_) => &id,
+    };
+    let mut bound = lookup(map, account, raw, &id);
     if bound.is_none() && !map.is_empty() {
         reader.charge("peer_dialogs")?;
         let peer = reader.account.client.resolve_peer(p).await?;
@@ -34,7 +42,7 @@ pub(super) async fn apply_after(
         bound = reader.peers.get(&cid(p)).and_then(|card| {
             card["username"]
                 .as_str()
-                .and_then(|u| lookup(map, account, u))
+                .and_then(|u| lookup(map, account, u, &id))
         });
     }
     if let Some(after) = bound {
@@ -81,14 +89,12 @@ fn target<'a>(
             s = tail.trim();
         }
         ensure!(!s.is_empty(), "INVALID_ARGUMENT: empty chat target");
-        if let Some(map) = &args.after_map {
-            if args.chats.is_none() {
-                // In map-only mode each key is its own target, even when both
-                // plain and account-qualified forms name the same chat.
-                window.after = map.get(key).copied();
-            } else if window.after.is_none() {
-                window.after = lookup(map, account, s);
-            }
+        if let Some(map) = &args.after_map
+            && args.chats.is_none()
+        {
+            // In map-only mode each key is its own target, even when both
+            // plain and account-qualified forms name the same chat.
+            window.after = map.get(key).copied();
         }
         PeerArg::Name(s.to_owned())
     } else {
@@ -235,17 +241,17 @@ mod tests {
         let first = entry(&args, 0)?;
         assert_eq!(first.account, "work");
         assert_eq!(first.chat, PeerArg::Name("alice".into()));
-        assert_eq!(first.window.after, Some(10));
+        let map = args.after_map.as_ref().unwrap();
+        assert_eq!(lookup(map, first.account, "alice", "12"), Some(10));
         assert_eq!(first.window.topic, Some(3));
         assert_eq!(first.window.limit, MAX_PER_CHAT);
-        assert!(first.window.ascending);
         let second = entry(&args, 1)?;
         assert_eq!(second.window.after, Some(20));
         assert_eq!(second.window.topic, Some(5));
         assert!(entry(&args, 2).is_err());
         let last = entry(&args, 3)?;
         assert_eq!(last.account, "default");
-        assert_eq!(last.window.after, Some(1));
+        assert_eq!(lookup(map, last.account, "@alice", "12"), Some(1));
         assert_eq!(last.window.topic, Some(3));
         assert!(
             serde_json::from_value::<Messages>(json!({"chats":[{"chat":1,"topic":2}]})).is_err()
@@ -274,7 +280,7 @@ mod tests {
         assert_eq!(second.window.after, Some(9));
         assert_eq!(second.window.topic, Some(7));
         assert!(second.window.ascending);
-        assert_eq!(entry(&args, 2)?.window.after, Some(8));
+        assert_eq!(entry(&args, 2)?.window.after, None);
         let last = entry(&args, 3)?;
         assert_eq!(last.window.after, Some(0));
         assert!(last.window.ascending);

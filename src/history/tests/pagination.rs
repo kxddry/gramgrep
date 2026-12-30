@@ -133,6 +133,31 @@ fn ids(data: &Value) -> Vec<i64> {
 }
 
 #[tokio::test]
+async fn scoped_chat_id_wins_over_the_plain_alias_offset() -> Result<()> {
+    let (_dir, app) = forum().await?;
+    app.mirror.set_alias("work", CHAT, Some("team"))?;
+    for (offsets, expected) in [
+        (json!({"team":44, (format!("work:{CHAT}")):40}), 40),
+        (json!({"team":44, "work:@team":41}), 41),
+        (json!({"team":42}), 42),
+    ] {
+        let args = json!({
+            "after_id":50, "after_map":offsets,
+            "chats":[{"account":"work","chat":"team","topic_id":7,"after_id":null}]
+        });
+        let next = expected + 1;
+        let out = history(
+            &app,
+            args,
+            [(expected, page(vec![message(next, 7)], 1, false))],
+        )
+        .await?;
+        assert_eq!(ids(&out.data["chats"][0]), [i64::from(next)]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn inexact_count_does_not_end_a_topic_scan() -> Result<()> {
     let (_dir, app) = forum().await?;
     let out = history(

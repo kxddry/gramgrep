@@ -607,10 +607,10 @@ async fn single(
 ) -> Result<(Output, Value)> {
     let mut reader = Reader::new(app, account, args);
     reader.prepare(chat, &mut window).await?;
-    if let (Some(p), Some(map)) = (reader.peer, &args.after_map)
+    if let (Some(p), Some(chat), Some(map)) = (reader.peer, chat, &args.after_map)
         && window.after.is_none()
     {
-        batch::apply_after(&mut reader, p, &mut window, map).await?;
+        batch::apply_after(&mut reader, p, chat, &mut window, map).await?;
     }
     let rows = if let Some(ids) = &args.ids {
         reader.ids(ids, window).await?
