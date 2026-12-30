@@ -1,3 +1,16 @@
+# tdotme 0.2.1
+
+## Voice notes and transcripts
+
+- Concurrent requests for the same voice note share the audio download and reuse the saved transcript. If tdotme observes a deletion or replacement during transcription, it rejects the stale result with `STALE_RECORDING`. Refresh the message or story before retrying.
+- The two-minute guard against duplicate cloud uploads now survives server restarts with the same mirror. After `TRANSCRIBE_RETRY_LATER`, wait for the remaining interval and check the cache. A crash just before sending can leave the guard in place even if no audio reached the provider. Using `force=true` or retrying after expiry can incur another fee.
+
+## Delivery timeouts
+
+When a send times out after dispatch, including a resumed video album, `SEND_UNCONFIRMED` now includes `error.detail.delivery="unknown"`. Check Telegram before resending. A timeout during preparation still returns `TIMEOUT`.
+
+See the [retry rules](https://github.com/kxddry/tdotme/blob/tdotme-v0.2.1/SPEC.md#inspection-and-speech) and [upgrade instructions](https://github.com/kxddry/tdotme/blob/tdotme-v0.2.1/docs/operations.md#update-or-uninstall). Existing profiles and mirror schemas need no changes.
+
 # tdotme 0.2.0
 
 ## Voice notes
