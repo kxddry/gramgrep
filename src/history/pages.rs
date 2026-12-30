@@ -48,6 +48,9 @@ fn filter(kind: History) -> e::MessagesFilter {
 
 impl Window {
     fn has_room(self, bound: i32) -> bool {
+        if self.from.zip(self.to).is_some_and(|(l, r)| l > r) {
+            return false;
+        }
         let (after, before) = if self.ascending {
             (bound, self.before)
         } else {

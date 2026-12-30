@@ -3,7 +3,7 @@
 use crate::catalog::{History, Include, Messages, Peer as PeerArg};
 use crate::{Account, App, Output, record, session};
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use grammers_client::{
     peer::{Peer, User},
     session::types::{PeerKind, PeerRef},
@@ -62,13 +62,13 @@ impl Messages {
     }
 }
 
-pub(crate) fn date(value: Option<&str>, end: bool) -> Result<Option<i32>> {
+fn parse_date(value: Option<&str>, end: bool) -> Result<Option<DateTime<Utc>>> {
     let Some(s) = value.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
     let dt = if let Ok(day) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         day.and_time(if end {
-            chrono::NaiveTime::from_hms_opt(23, 59, 59).unwrap()
+            chrono::NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_999).unwrap()
         } else {
             chrono::NaiveTime::MIN
         })
@@ -81,12 +81,20 @@ pub(crate) fn date(value: Option<&str>, end: bool) -> Result<Option<i32>> {
             .context("INVALID_DATE: expected YYYY-MM-DD or ISO-8601")?
             .and_utc()
     };
+    Ok(Some(dt))
+}
+
+fn seconds(dt: DateTime<Utc>, end: bool) -> Result<i32> {
     let seconds = dt.timestamp() + i64::from(!end && dt.timestamp_subsec_nanos() != 0);
-    Ok(Some(
-        seconds
-            .try_into()
-            .context("INVALID_DATE: outside Telegram date range")?,
-    ))
+    seconds
+        .try_into()
+        .context("INVALID_DATE: outside Telegram date range")
+}
+
+pub(crate) fn date(value: Option<&str>, end: bool) -> Result<Option<i32>> {
+    parse_date(value, end)?
+        .map(|dt| seconds(dt, end))
+        .transpose()
 }
 
 fn tag(v: &str) -> Result<e::Reaction> {
@@ -124,8 +132,10 @@ struct Window {
 
 impl Window {
     fn new(a: &Messages) -> Result<Self> {
-        let from = date(a.from_date.as_deref(), false)?;
-        let to = date(a.to_date.as_deref(), true)?;
+        // Validate before rounding. A valid interval between two whole
+        // seconds can contain no Telegram timestamps.
+        let from = parse_date(a.from_date.as_deref(), false)?;
+        let to = parse_date(a.to_date.as_deref(), true)?;
         ensure!(
             from.zip(to).is_none_or(|(l, r)| l <= r),
             "INVALID_DATE: from_date must precede to_date"
@@ -133,8 +143,8 @@ impl Window {
         let window = Self {
             before: a.before_id.filter(|&id| id != 0),
             after: a.after_id,
-            from,
-            to,
+            from: from.map(|dt| seconds(dt, false)).transpose()?,
+            to: to.map(|dt| seconds(dt, true)).transpose()?,
             topic: a.topic_id,
             ascending: a.ascending(a.after_id),
             limit: a.limit(),

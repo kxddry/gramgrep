@@ -476,17 +476,19 @@ impl Merge {
         let retry_local = !error.is::<grammers_client::InvocationError>()
             && matches!(
                 detail["code"].as_str(),
-                Some("ACCOUNT_OFFLINE" | "TIMEOUT" | "DIALOG_STATE_UNAVAILABLE")
+                Some("ACCOUNT_OFFLINE" | "TIMEOUT" | "DIALOG_STATE_UNAVAILABLE" | "STALE_SNAPSHOT")
             );
         if retry.is_some() || retry_local || crate::runtime::transient(&error) {
             self.next.insert(label.clone(), start);
         }
         self.errors.insert(label, detail);
-        if self
-            .first_error
-            .as_ref()
-            .is_none_or(|e| failure(e)["error"]["code"] == "ACCOUNT_OFFLINE")
-        {
+        // All sources failed: the client sees just one error and retries the
+        // whole request, so report the longest required wait in that error.
+        if self.first_error.as_ref().is_none_or(|e| {
+            let previous = failure(e);
+            previous["error"]["code"] == "ACCOUNT_OFFLINE"
+                || retry > previous["error"]["retry_after_sec"].as_u64()
+        }) {
             self.first_error = Some(error);
         }
         self.truncated = true;
