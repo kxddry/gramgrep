@@ -489,6 +489,15 @@ impl Reader<'_> {
     }
 
     async fn unread(&mut self, topic: Option<i32>) -> Result<Option<Unread>> {
+        #[cfg(test)]
+        if let Ok((read, count)) = super::tests::pagination::MARKED_UNREAD.try_with(|state| *state)
+        {
+            return Ok(Some(Unread {
+                read,
+                count,
+                mark: true,
+            }));
+        }
         let peer = self.peer.context("INVALID_ARGUMENT: chat required")?;
         let target = cid(peer);
         if let Some(tid) = topic {
@@ -565,7 +574,9 @@ impl Reader<'_> {
             }
         }
         let mut rows = self.scan(w).await?;
-        if rows.is_empty() && fallback {
+        // A sender filter can exhaust the scan budget before the first
+        // match. Preserve its unread position instead of switching ends.
+        if rows.is_empty() && fallback && !self.truncated {
             self.meta["unread_mark_fallback"] = json!(true);
             w = initial;
             rows = self.scan(w).await?;

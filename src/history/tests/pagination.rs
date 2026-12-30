@@ -4,11 +4,12 @@ use std::{cell::RefCell, collections::VecDeque};
 const CHANNEL: i64 = 81;
 const CHAT: i64 = -1_000_000_000_000 - CHANNEL;
 const START: i32 = 1_798_588_800; // 2026-12-30 00:00:00 UTC
-type Page = t::messages::ChannelMessages;
+type Page = e::messages::Messages;
 
 // Keep the real dispatch, scan, mirror and enrichment. Only replace the RPC.
 tokio::task_local! {
     static PAGES: RefCell<VecDeque<(i32, Page)>>;
+    pub(in crate::history) static MARKED_UNREAD: (i32, i32);
 }
 
 pub(in crate::history) fn next_page(bound: i32, limit: i32) -> Option<e::messages::Messages> {
@@ -16,8 +17,13 @@ pub(in crate::history) fn next_page(bound: i32, limit: i32) -> Option<e::message
         .try_with(|pages| {
             let (expected, page) = pages.borrow_mut().pop_front().expect("unexpected page");
             assert_eq!(bound, expected);
-            assert!(page.messages.len() <= limit as usize);
-            page.into()
+            let size = match &page {
+                Page::ChannelMessages(p) => p.messages.len(),
+                Page::Slice(p) => p.messages.len(),
+                _ => panic!("unexpected page type"),
+            };
+            assert!(size <= limit as usize);
+            page
         })
         .ok()
 }
@@ -76,6 +82,7 @@ fn page(messages: Vec<e::Message>, count: i32, inexact: bool) -> Page {
         chats: vec![forum.into()],
         users: vec![],
     }
+    .into()
 }
 
 fn message(id: i32, topic: i32) -> e::Message {
@@ -130,6 +137,80 @@ fn ids(data: &Value) -> Vec<i64> {
         .iter()
         .map(|m| m["id"].as_i64().unwrap())
         .collect()
+}
+
+#[tokio::test]
+async fn marked_unread_does_not_restart_a_partial_scan_from_the_newest_end() -> Result<()> {
+    let (_dir, app) = forum().await?;
+    let user_id = 55;
+    app.account("work")?
+        .session
+        .cache_peer(PeerInfo::User {
+            id: user_id,
+            auth: Some(PeerAuth::from_hash(111)),
+            bot: Some(false),
+            is_self: Some(false),
+        })
+        .await
+        .map_err(anyhow::Error::from_boxed)?;
+    let read = 10;
+    let incoming = PAGE as i32;
+    let boundary = read + incoming;
+    let newest = boundary + 2;
+    // Telegram does not filter a DM by sender. The first page is all incoming.
+    let dm = |start: i32, end: i32| -> Page {
+        let messages = (start..=end)
+            .rev()
+            .map(|id| {
+                let mut m = fixture(t::PeerUser { user_id }.into(), id);
+                m.date = START;
+                m.out = id > boundary;
+                m.into()
+            })
+            .collect();
+        t::messages::MessagesSlice {
+            inexact: false,
+            count: newest,
+            next_rate: None,
+            offset_id_offset: None,
+            search_flood: None,
+            messages,
+            topics: vec![],
+            chats: vec![],
+            users: vec![],
+        }
+        .into()
+    };
+    let mut args = json!({"chat":user_id,"account":"work","unread_only":true,
+        "from_user":"me","from_date":"2026-12-30","limit":1});
+    let first = MARKED_UNREAD
+        .scope(
+            (read, incoming),
+            history(
+                &app,
+                args.clone(),
+                [
+                    (read, dm(read + 1, boundary)),
+                    (0, dm(newest - incoming + 1, newest)),
+                ],
+            ),
+        )
+        .await?;
+    assert_eq!(ids(&first.data), Vec::<i64>::new());
+    assert_eq!(first.meta["order"], "asc");
+    assert_eq!(first.meta["next_after_id"], boundary);
+    assert!(first.meta.get("next_before_id").is_none());
+    assert!(first.meta.get("unread_mark_fallback").is_none());
+    args["after_id"] = first.meta["next_after_id"].clone();
+    let next = MARKED_UNREAD
+        .scope(
+            (read, incoming),
+            history(&app, args, [(boundary, dm(boundary + 1, newest))]),
+        )
+        .await?;
+    assert_eq!(ids(&next.data), [i64::from(boundary + 1)]);
+    assert_eq!(next.meta["next_after_id"], boundary + 1);
+    Ok(())
 }
 
 #[tokio::test]

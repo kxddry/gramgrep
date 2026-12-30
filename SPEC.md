@@ -77,6 +77,7 @@ By default, `messages` saves returned history to the mirror except for scheduled
 - `after_id` and `before_id` are exclusive. A lower bound alone defaults to ascending order. Set `reverse=true` for oldest first or `false` for newest first.
 - `from_date` and `to_date` are inclusive. Supply `YYYY-MM-DD` or ISO 8601 timestamps. A date covers the whole day and a missing time zone means UTC.
 - For a single-account scan, pass `meta.next_after_id` as `after_id` or `meta.next_before_id` as `before_id` when present. Keep the account, chat, topic, filters and order unchanged. Even an empty page can have a continuation if the scan budget ran out while filtering. Under a chat allowlist, continuation requires another visible match. ID lists, `around_id` and merged history have no shared continuation.
+- With `unread_only`, a manually marked dialog can fall back to recent history when the unread scan finds no matches. A partial scan keeps its continuation and order.
 - `ids` takes up to the first 200 IDs in a single chat. Repeated IDs within that input window return once, in first occurrence order. Use `around_id` separately. `context_size` defaults to 5 on each side and caps at 50, allowing up to 101 messages per chat.
 
 For independent offsets, send `messages` with `chats` instead of `chat`. The server processes the first 20 entries. Ordinary scans and ID lists cap at 30 per chat. The `around_id` context limit still applies separately.
