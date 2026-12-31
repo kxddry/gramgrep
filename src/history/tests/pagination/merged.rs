@@ -473,6 +473,11 @@ async fn subsecond_interval_can_be_valid_but_empty() -> Result<()> {
         args["from_date"] = json!("2026-12-30T00:00:00.9999Z");
         let err = app.call("messages", args).await.err().unwrap();
         assert_eq!(crate::failure(&err)["error"]["code"], "INVALID_DATE");
+        let end_of_day = json!({"chat":CHAT,"account":account,
+            "from_date":"2026-12-30T23:59:59.999Z","to_date":"2026-12-30"});
+        let out = app.call("messages", end_of_day).await?;
+        assert_eq!(out.data["messages"], json!([]));
+        assert_eq!(out.meta["truncated"], false);
     }
     Ok(())
 }
