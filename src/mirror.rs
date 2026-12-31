@@ -37,7 +37,7 @@ struct Edit {
     change: Change,
 }
 
-const RECENT_EDITS: usize = 4096;
+pub(crate) const RECENT_EDITS: usize = 4096;
 
 // Keep raw recording identifiers out of the retry metadata in sync_state.
 pub(crate) fn speech_key(label: &str, chat: i64, id: i32, source: i64) -> String {
@@ -462,6 +462,15 @@ impl Mirror {
     }
 
     pub fn upsert_snapshot(&self, label: &str, rows: &[Value], started: Instant) -> Result<()> {
+        self.snapshot_rows(label, rows, started)
+    }
+
+    pub(crate) fn snapshot_rows<'a>(
+        &self,
+        label: &str,
+        rows: impl IntoIterator<Item = &'a Value>,
+        started: Instant,
+    ) -> Result<()> {
         self.snapshot(label, started, |tx, changes| {
             Self::put_messages(tx, label, rows, changes, false)?;
             Ok(())
@@ -469,10 +478,10 @@ impl Mirror {
     }
 
     // Return false when a page cannot attest to every requested message.
-    pub(crate) fn put_messages(
+    pub(crate) fn put_messages<'a>(
         tx: &Connection,
         label: &str,
-        rows: &[Value],
+        rows: impl IntoIterator<Item = &'a Value>,
         changed: &BTreeSet<Change>,
         live_edit: bool,
     ) -> Result<bool> {

@@ -223,16 +223,36 @@ impl App {
                 .map(|label| (label, Position::default()))
                 .collect()
         };
+        let started = Instant::now();
         let responses =
             futures::future::join_all(positions.iter_mut().map(|(label, start)| async move {
+                if let Query::Messages(args) = query
+                    && args.merged_scan()
+                {
+                    // Keep the original account handle until the merge has
+                    // selected the rows to cache and enrich. Never cache it.
+                    let account = self.account(label)?;
+                    let out = crate::history::run(self, &account, args, &mut start.history)
+                        .await
+                        .inspect_err(|e| self.rpc_error(&account, e))?;
+                    return Ok((out, Some(account)));
+                }
                 let request = query.for_account(label, start.cursor.clone());
-                self.one(&request, label, start).await
+                self.one(&request, label, start.replayed())
+                    .await
+                    .map(|out| (out, None))
             }))
             .await;
         let mut merged = Merge::default();
+        let mut sources = BTreeMap::new();
         for ((label, start), response) in positions.into_iter().zip(responses) {
             match response {
-                Ok(out) => merged.add(query, &label, start, out)?,
+                Ok((out, source)) => {
+                    merged.add(query, &label, start, out)?;
+                    if let Some(account) = source {
+                        sources.insert(label, account);
+                    }
+                }
                 Err(error)
                     if query.history_scan()
                         && failure(&error)["error"]["code"] == "INVALID_CURSOR" =>
@@ -243,6 +263,11 @@ impl App {
             }
         }
         let (mut output, next) = merged.finish(query)?;
+        if let Query::Messages(args) = query
+            && args.merged_scan()
+        {
+            crate::history::finish_merged(self, args, &sources, started, &mut output).await?;
+        }
         if (query.replay() || query.history_scan()) && !next.is_empty() {
             let token = self.pages.save(Continuation::Accounts {
                 scope: Box::new(query.for_account("all", None)),
@@ -272,8 +297,8 @@ fn identity(row: &Value) -> Result<Hit> {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Position {
-    pub(super) history: crate::history::Offset,
+struct Position {
+    history: crate::history::Offset,
     cursor: Option<String>,
     // A pin can be older than every regular dialog. Keep at most one page of
     // pending IDs plus a digest verifying the whole replayed prefix.
@@ -283,7 +308,7 @@ pub(super) struct Position {
 }
 
 impl Position {
-    pub(super) fn replayed(&self) -> usize {
+    fn replayed(&self) -> usize {
         self.prefix.map_or(0, |(len, _)| len - self.pending.len())
     }
 

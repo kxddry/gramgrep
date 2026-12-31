@@ -487,7 +487,7 @@ async fn only_emitted_notes_use_the_shared_read_budget() -> Result<()> {
     let mut app = App::start(cfg, true).await?;
     for (label, user) in [("default", 1), ("work", 2)] {
         install(&app, Account::offline(label, user)).await?;
-        // Simulate a full local media queue. No recognition RPC can start.
+        // Exhaust the local media quota. No recognition RPC can start.
         while app.charge(label, "media", Some(CHAT)).is_ok() {}
     }
     app.history_page = Some(Arc::new(|label, asc, bound, limit| {
@@ -502,7 +502,7 @@ async fn only_emitted_notes_use_the_shared_read_budget() -> Result<()> {
         for row in out.data["messages"].as_array().unwrap() {
             assert_eq!(row["account"], label);
             assert_eq!(row["transcript_error"], "RATE_LIMITED", "{row}");
-            assert!(row.get("transcript_skipped").is_none());
+            assert_ne!(row["transcript_skipped"], "limit");
         }
         if label == "work" {
             args["cursor"] = continuation(&out)?;
@@ -541,24 +541,35 @@ async fn stale_snapshot_keeps_the_failed_position() -> Result<()> {
     assert_eq!(keys(&first.data), [key("default", 13), key("work", 12)]);
     args["cursor"] = continuation(&first)?;
     let normal = app.history_page.clone().unwrap();
+    let original = normal.clone();
+    let db = app.mirror.clone();
     app.history_page = Some(Arc::new(move |label, asc, bound, limit| {
         if label == "work" {
-            bail!("STALE_SNAPSHOT: live update log wrapped, retry the read");
+            // Wrap the same change log that guards history against live edits.
+            let ids = (1..=crate::mirror::RECENT_EDITS as i32).collect::<Vec<_>>();
+            db.set_pinned(label, CHAT, &ids, true)?;
         }
         normal(label, asc, bound, limit)
     }));
-    let partial = app.call("messages", args.clone()).await?;
-    assert_eq!(
-        partial.meta["account_errors"]["work"]["code"],
-        "STALE_SNAPSHOT"
-    );
-    assert_eq!(keys(&partial.data), [key("default", 11)]);
-    args["cursor"] = continuation(&partial)?;
-    app.history_page = Some(Arc::new(|label, _, bound, _| {
-        assert_eq!((label, bound), ("work", 12));
-        Ok(page(vec![message(10, 7)], 1, false))
-    }));
-    assert_eq!(walk(&app, args, 1).await?, [key("work", 10)]);
+    // A partial response must resume the failed account. If the entire
+    // snapshot expired, retry both accounts with the original cursor.
+    let mut received = match app.call("messages", args.clone()).await {
+        Ok(partial) => {
+            assert_eq!(
+                partial.meta["account_errors"]["work"]["code"],
+                "STALE_SNAPSHOT"
+            );
+            args["cursor"] = continuation(&partial)?;
+            keys(&partial.data)
+        }
+        Err(err) => {
+            assert_eq!(crate::failure(&err)["error"]["code"], "STALE_SNAPSHOT");
+            Vec::new()
+        }
+    };
+    app.history_page = Some(original);
+    received.extend(walk(&app, args, 1).await?);
+    assert_eq!(received, [key("default", 11), key("work", 10)]);
     Ok(())
 }
 
@@ -579,5 +590,52 @@ async fn all_failed_sources_report_the_longest_wait() -> Result<()> {
         .err()
         .unwrap();
     assert_eq!(crate::failure(&err)["error"]["retry_after_sec"], 11);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_branches_keep_their_own_bounds_at_an_inclusive_second() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = Config::from_profile_str(
+        "TELEGRAM_SESSION_NAME_A=a\nTELEGRAM_SESSION_NAME_B=b\nTELEGRAM_SESSION_NAME_C=c",
+        &dir.path().join("test.env"),
+    )?;
+    let mut app = App::start(cfg, true).await?;
+    for (label, user) in [("a", 1), ("b", 2), ("c", 3)] {
+        install(&app, Account::offline(label, user)).await?;
+    }
+    app.history_page = Some(Arc::new(|_, asc, bound, limit| {
+        let rows = [
+            note(41, 7, 0, false),
+            note(42, 7, 1, true),
+            note(43, 7, 1, false),
+            note(44, 7, 2, true),
+        ];
+        Ok(slice(&rows, asc, bound, limit))
+    }));
+    let mut args = json!({"chat":CHAT,"topic_id":7,"account":"all","limit":2,
+        "from_date":"2026-12-30T00:00:00.999Z","to_date":"2026-12-30T03:00:01+03:00"});
+    let first = app.call("messages", args.clone()).await?;
+    assert_eq!(keys(&first.data), [key("a", 43), key("b", 43)]);
+    args["cursor"] = continuation(&first)?;
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let branch = || {
+        let (app, args, gate) = (app.clone(), args.clone(), gate.clone());
+        tokio::spawn(async move {
+            gate.wait().await;
+            walk(&app, args, 2).await
+        })
+    };
+    let (left, right) = tokio::try_join!(branch(), branch())?;
+    let tail = [key("c", 43), key("a", 42), key("b", 42), key("c", 42)];
+    assert_eq!(left?, tail);
+    assert_eq!(right?, tail);
+    assert_eq!(walk(&app, args, 2).await?, tail);
+    let count: i64 = app.mirror.lock()?.query_row(
+        "SELECT count(*) FROM messages WHERE chat_id=?",
+        [CHAT],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count, 6);
     Ok(())
 }

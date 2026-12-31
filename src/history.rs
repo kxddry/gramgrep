@@ -10,7 +10,7 @@ use grammers_client::{
     tl::{enums as e, functions as f, types as t},
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 mod batch;
@@ -584,18 +584,23 @@ impl<'a> Reader<'a> {
             }
         }
         let mut rows: Vec<_> = rows.into_iter().map(|row| row.data).collect();
-        if sync && !rows.is_empty() {
+        // A merged scan still contains speculative rows from other pages.
+        // finish_merged handles the snapshot and speech after global sorting.
+        let deferred = self.args.account.as_deref() == Some("all") && self.args.merged_scan();
+        if !deferred && sync && !rows.is_empty() {
             self.app
                 .mirror
                 .upsert_snapshot(&self.account.label, &rows, self.started)?;
         }
         let transcripts = !matches!(self.mode, Mode::Scheduled | Mode::Calls)
             && self.app.config.flag("TELEGRAM_INCLUDE_TRANSCRIPTS", true);
-        for row in &mut rows {
-            if transcripts && !row["media"].is_null() {
-                crate::speech::enrich(self.app, self.account, row, self.args).await;
+        if !deferred {
+            for row in &mut rows {
+                if transcripts && !row["media"].is_null() {
+                    crate::speech::enrich(self.app, self.account, row, self.args).await;
+                }
+                project(row, self.args);
             }
-            project(row, self.args);
         }
         self.meta["returned"] = json!(rows.len());
         // Account-wide call pages and topic filtering may have examined
@@ -609,6 +614,43 @@ impl<'a> Reader<'a> {
         self.data["messages"] = Value::Array(rows);
         Ok((Output::new(self.data).with_meta(self.meta), title))
     }
+}
+
+pub(crate) async fn finish_merged(
+    app: &App,
+    args: &Messages,
+    sources: &BTreeMap<String, Account>,
+    started: Instant,
+    output: &mut Output,
+) -> Result<()> {
+    let rows = output.data["messages"]
+        .as_array_mut()
+        .context("INVALID_RESPONSE: missing history")?;
+    if args.sync_to_db.unwrap_or(true) {
+        // Borrow the full rows before projection, one transaction per label.
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for row in rows.iter() {
+            let label = row["account"]
+                .as_str()
+                .context("INVALID_RESPONSE: missing history source")?;
+            groups.entry(label).or_default().push(row);
+        }
+        for (label, items) in groups {
+            app.mirror.snapshot_rows(label, items, started)?;
+        }
+    }
+    // The speech budget belongs to the whole call. Spend it in output order.
+    for row in rows {
+        if !row["media"].is_null() {
+            let account = row["account"]
+                .as_str()
+                .and_then(|label| sources.get(label))
+                .context("INVALID_RESPONSE: missing history source")?;
+            crate::speech::enrich(app, account, row, args).await;
+        }
+        project(row, args);
+    }
+    Ok(())
 }
 
 fn discussion_source(m: &t::Message, channel: i64, post: i32, original: bool) -> bool {
