@@ -8,12 +8,19 @@ const MAX_CHATS: usize = 20;
 pub(super) const MAX_PER_CHAT: usize = 30;
 const TIME_RESERVE: Duration = Duration::from_secs(2);
 
-fn lookup(map: &BTreeMap<String, i32>, account: &str, raw: &str, id: &str) -> Option<i32> {
+fn lookup(
+    map: &BTreeMap<String, i32>,
+    account: &str,
+    raw: &str,
+    id: &str,
+    alias: bool,
+) -> Option<i32> {
     let plain = raw.trim_start_matches('@');
     let at = format!("@{plain}");
-    // Compare both forms before accepting a plain offset. For example,
-    // work:101 takes precedence over team when the alias resolves to 101.
-    let keys = [raw, plain, &at, id];
+    // Prefer a stable ID within each scope. An alias shadows only the bare
+    // spelling. @name can resolve to an entirely different dialog.
+    let keys = [id, raw, plain, &at];
+    let keys = if alias { &keys[..2] } else { &keys[..] };
     keys.iter()
         .find_map(|key| map.get(&format!("{account}:{key}")))
         .or_else(|| keys.iter().find_map(|key| map.get(*key)))
@@ -33,17 +40,27 @@ pub(super) async fn apply_after(
         PeerArg::Name(name) => name,
         PeerArg::Id(_) => &id,
     };
-    let mut bound = lookup(map, account, raw, &id);
+    let offset = |raw: &str| -> Result<_> {
+        let bare = raw.trim_start_matches('@');
+        let shadowed = bare.eq_ignore_ascii_case("me")
+            || bare.eq_ignore_ascii_case("self")
+            || bare.parse::<i64>().is_ok()
+            || reader.app.mirror.alias(account, bare)?.is_some();
+        Ok(lookup(map, account, raw, &id, shadowed))
+    };
+    let mut bound = offset(raw)?;
     if bound.is_none() && !map.is_empty() {
         reader.charge("peer_dialogs")?;
         let peer = reader.account.client.resolve_peer(p).await?;
         ensure!(peer.id() == p.id, "PEER_NOT_FOUND: invalid chat");
         reader.remember(peer);
-        bound = reader.peers.get(&cid(p)).and_then(|card| {
-            card["username"]
-                .as_str()
-                .and_then(|u| lookup(map, account, u, &id))
-        });
+        if let Some(name) = reader
+            .peers
+            .get(&cid(p))
+            .and_then(|card| card["username"].as_str())
+        {
+            bound = offset(&format!("@{name}"))?;
+        }
     }
     if let Some(after) = bound {
         w.after = Some(after);
@@ -328,6 +345,17 @@ mod tests {
     }
 
     #[test]
+    fn alias_and_username_may_identify_different_dialogs() {
+        let map = BTreeMap::from([("work:team".to_owned(), 10), ("work:@team".to_owned(), 400)]);
+        assert_eq!(lookup(&map, "work", "team", "101", true), Some(10));
+        assert_eq!(lookup(&map, "work", "@team", "202", true), Some(400));
+        assert_eq!(lookup(&map, "work", "@team", "101", false), Some(400));
+        let alias_only = BTreeMap::from([("work:team".to_owned(), 10)]);
+        assert_eq!(lookup(&alias_only, "work", "@team", "202", true), None);
+        assert_eq!(lookup(&alias_only, "work", "@team", "202", false), Some(10));
+    }
+
+    #[test]
     fn scoped_after_and_per_entry_overrides() -> Result<()> {
         let args = serde_json::from_value(json!({
             "chats":[
@@ -342,7 +370,7 @@ mod tests {
         assert_eq!(first.account, "work");
         assert_eq!(first.chat, PeerArg::Name("alice".into()));
         let map = args.after_map.as_ref().unwrap();
-        assert_eq!(lookup(map, first.account, "alice", "12"), Some(10));
+        assert_eq!(lookup(map, first.account, "alice", "12", false), Some(10));
         assert_eq!(first.window.topic, Some(3));
         assert_eq!(first.window.limit, MAX_PER_CHAT);
         let second = entry(&args, 1)?;
@@ -351,7 +379,7 @@ mod tests {
         assert!(entry(&args, 2).is_err());
         let last = entry(&args, 3)?;
         assert_eq!(last.account, "default");
-        assert_eq!(lookup(map, last.account, "@alice", "12"), Some(1));
+        assert_eq!(lookup(map, last.account, "@alice", "12", false), Some(1));
         assert_eq!(last.window.topic, Some(3));
         assert!(
             serde_json::from_value::<Messages>(json!({"chats":[{"chat":1,"topic":2}]})).is_err()

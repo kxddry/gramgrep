@@ -222,7 +222,11 @@ async fn scoped_chat_id_wins_over_the_plain_alias_offset() -> Result<()> {
     app.mirror.set_alias("work", CHAT, Some("team"))?;
     for (offsets, expected) in [
         (json!({"team":44, (format!("work:{CHAT}")):40}), 40),
-        (json!({"team":44, "work:@team":41}), 41),
+        (json!({"team":44, "work:@team":41}), 44),
+        (
+            json!({"work:team":44,"work:@team":400,(format!("work:{CHAT}")):40}),
+            40,
+        ),
         (json!({"team":42}), 42),
     ] {
         let args = json!({
