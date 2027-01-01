@@ -305,6 +305,7 @@ pub(crate) fn contextual(m: &e::Message, chat: Option<&Value>, self_id: Option<i
         e::Message::Empty(_) => return Value::Null,
         e::Message::Message(x) => {
             message_fields(&mut row, x);
+            flag(&mut row, "from_scheduled", x.from_scheduled);
             (
                 x.date,
                 x.out,
@@ -360,7 +361,8 @@ pub(crate) fn contextual(m: &e::Message, chat: Option<&Value>, self_id: Option<i
             optional(&mut row, "reply_quote", h.quote_text.as_deref().map(text));
         }
         Some(e::MessageReplyHeader::MessageReplyStoryHeader(h)) => {
-            row["reply_story_id"] = json!(h.story_id)
+            row["reply_story_id"] = json!(h.story_id);
+            row["reply_story_peer_id"] = json!(signed(&h.peer));
         }
         _ => {}
     }

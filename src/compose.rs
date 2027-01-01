@@ -20,6 +20,7 @@ use std::{
 };
 
 mod probe;
+mod stories;
 mod uploads;
 pub(crate) use uploads::{ObservedUploadRpc, Uploads};
 
@@ -422,6 +423,10 @@ fn draft_rows(
         if topic.is_some() && topic != top || !app.config.allows(chat, top) {
             continue;
         }
+        let story = match &d.reply_to {
+            Some(e::InputReplyTo::Story(h)) => Some(h.story_id),
+            _ => None,
+        };
         let reply = match d.reply_to {
             Some(e::InputReplyTo::Message(h)) => Some(h),
             _ => None,
@@ -429,9 +434,13 @@ fn draft_rows(
         let reply = reply
             .map(|v| v.reply_to_msg_id)
             .filter(|n| *n > 0 && Some(*n) != top);
-        drafts.push(json!({"account":account.label,"chat_id":chat,"topic_id":top,"reply_to":reply,
+        let mut row = json!({"account":account.label,"chat_id":chat,"topic_id":top,"reply_to":reply,
             "text":record::text(&d.message),"date":record::iso(d.date),"chat_title":info.map(|x|record::name(&x.0)),
-            "chat_username":info.and_then(|x|x.1.as_deref()).map(record::name),"chat_type":info.map(|x|x.3)}));
+            "chat_username":info.and_then(|x|x.1.as_deref()).map(record::name),"chat_type":info.map(|x|x.3)});
+        if let Some(id) = story {
+            row["reply_story_id"] = json!(id);
+        }
+        drafts.push(row);
     }
     if sync {
         let _ = app.mirror.snapshot(&account.label, started, |tx, changes| {
@@ -452,7 +461,45 @@ fn draft_rows(
     Ok(drafts)
 }
 
+// A read-back is evidence about the current remote draft, never authority to
+// overwrite a newer edit. In a forum a save without a topic targets General.
+fn draft_verification(
+    rows: &[Value],
+    label: &str,
+    target: Target,
+    text: &str,
+    reply: Option<i32>,
+) -> &'static str {
+    let mut matching = rows.iter().filter(|row| {
+        row["account"] == label
+            && row["chat_id"] == target.cid
+            && (row["topic_id"].as_i64() == target.topic.map(i64::from)
+                || target.topic.is_none() && row["topic_id"] == 1)
+    });
+    let Some(row) = matching.next() else {
+        return "missing";
+    };
+    if matching.next().is_some() {
+        return "ambiguous";
+    }
+    if row["text"] == text
+        && row["reply_to"].as_i64() == reply.map(i64::from)
+        && row["reply_story_id"].is_null()
+    {
+        "matched"
+    } else {
+        "changed"
+    }
+}
+
+fn followup_budget(app: &App, started: Instant) -> Duration {
+    let timeout =
+        Duration::from_secs(app.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as u64);
+    timeout.saturating_sub(started.elapsed()) / 2
+}
+
 pub(crate) async fn draft(app: &App, account: &Account, args: &Draft) -> Result<Output> {
+    let started = Instant::now();
     let topic = optional_id(args.topic_id)?;
     let action = args.action.unwrap_or(DraftAction::List);
     if action != DraftAction::Save {
@@ -486,12 +533,37 @@ pub(crate) async fn draft(app: &App, account: &Account, args: &Draft) -> Result<
     let mut target = Target::resolve(app, account, chat, topic).await?;
     let reply = reply_header(app, account, reply, &mut target).await?;
     let (p, topic) = (target.peer, target.topic);
+    let expected = record::text(&body.0);
     save(app, account, p, topic, reply, body).await?;
-    Ok(Output::new(if action == DraftAction::Clear {
-        json!({"cleared":true,"chat_id":cid(p),"topic_id":topic})
-    } else {
-        json!({"saved":true,"chat_id":cid(p),"topic_id":topic,"reply_to":args.reply_to})
-    }))
+    if action == DraftAction::Clear {
+        return Ok(Output::new(
+            json!({"cleared":true,"chat_id":cid(p),"topic_id":topic}),
+        ));
+    }
+    let mut data = json!({"saved":true,"chat_id":cid(p),"topic_id":topic,"reply_to":args.reply_to});
+    let check = list_drafts(app, account, Some(p), topic, false);
+    let state = match tokio::time::timeout(followup_budget(app, started), check).await {
+        Ok(Ok(rows)) => draft_verification(
+            &rows,
+            &account.label,
+            target,
+            &expected,
+            args.reply_to.filter(|id| Some(*id) != topic),
+        ),
+        Ok(Err(err)) => {
+            app.rpc_error(account, &err);
+            data["verification_error"] = crate::failure(&err)["error"].take();
+            "unavailable"
+        }
+        Err(_) => "unavailable",
+    };
+    data["verification"] = json!(state);
+    if state != "matched" {
+        data["warning"] = json!(
+            "Save acknowledged. Check draft list for this account, chat and topic before any further write. Do not retry automatically."
+        );
+    }
+    Ok(Output::new(data))
 }
 fn reactions(a: &Send) -> Result<(Vec<e::Reaction>, Vec<String>)> {
     ensure!(
@@ -501,6 +573,7 @@ fn reactions(a: &Send) -> Result<(Vec<e::Reaction>, Vec<String>)> {
             && a.quote_offset.is_none()
             && a.parse_mode.is_none()
             && a.reply_to.is_none()
+            && a.reply_story_id.is_none()
             && a.schedule_at.is_none()
             && a.upload_id.is_none()
             && a.silent != Some(true)
@@ -725,13 +798,24 @@ fn sent_data(
         scheduled,
     } = receipt;
     let scheduled = scheduled.or_else(|| when.is_none().then_some(false));
+    let delivery_state = match scheduled {
+        Some(true) => "scheduled",
+        Some(false) => "sent",
+        None => "unknown",
+    };
     let mut data = json!({
         "sent":true, "account":account, "chat_id":target.cid, "topic_id":target.topic,
+        "delivery_state":delivery_state,
         "reply_to":reply_to, "message_id":ids[0], "date":date.map(record::iso),
         "scheduled":scheduled, "draft_cleared":false,
     });
     if scheduled == Some(false) {
         add_link(&mut data, target.peer, target.topic, ids[0]);
+    } else if scheduled == Some(true) {
+        data["scheduled_id"] = json!(ids[0]);
+        if ids.len() > 1 {
+            data["scheduled_ids"] = json!(ids);
+        }
     }
     if ids.len() > 1 {
         data["message_ids"] = json!(ids);
@@ -823,10 +907,15 @@ pub(crate) async fn send(app: &App, account: &Account, args: &Send) -> Result<Ou
     );
     let when = args.schedule_at.as_deref().map(schedule).transpose()?;
     validate_schedule(when, Utc::now().timestamp())?;
+    let story = stories::validate(args)?;
     let mut target = Target::resolve(app, account, &args.chat, topic).await?;
-    let reply = reply_header(app, account, reply, &mut target).await?;
+    let reply = match story {
+        Some(id) => Some(stories::header(app, account, target.peer, id).await?),
+        None => reply_header(app, account, reply, &mut target).await?,
+    };
     let (p, chat) = (target.peer, target.cid);
     let action = match paths.len() {
+        0 if story.is_some() => "reply_story",
         0 => "send_message",
         1 => "send_file",
         _ => "send_album",
@@ -865,10 +954,11 @@ pub(crate) async fn send(app: &App, account: &Account, args: &Send) -> Result<Ou
             ))
         })
         .await?;
+    if let Some(id) = story {
+        data["reply_story_id"] = json!(id);
+    }
     if clear {
-        let timeout =
-            Duration::from_secs(app.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as u64);
-        let budget = timeout.saturating_sub(started.elapsed()) / 2;
+        let budget = followup_budget(app, started);
         data["draft_cleared"] = json!(clear_after_send(app, account, target, budget).await);
     }
     Ok(Output::new(data))
@@ -1001,14 +1091,20 @@ mod tests {
             )
         };
         let queued = data(Some(true), Some(42));
+        assert_eq!(queued["delivery_state"], "scheduled");
+        assert_eq!(queued["scheduled_id"], 8);
         assert_eq!(queued["reply_to"], 5);
         assert!(queued["link"].is_null());
         assert_eq!(queued["schedule_at"], record::iso(42));
         assert!(data(Some(true), None)["link"].is_null());
         let unknown = data(None, Some(42));
+        assert_eq!(unknown["delivery_state"], "unknown");
+        assert!(unknown.get("scheduled_id").is_none());
         assert!(unknown["link"].is_null() && unknown["scheduled"].is_null());
         assert!(unknown["warning"].is_string());
         let immediate = data(Some(false), Some(42));
+        assert_eq!(immediate["delivery_state"], "sent");
+        assert!(immediate.get("scheduled_id").is_none());
         assert_eq!(immediate["link"], "https://t.me/c/10/8");
         assert_eq!(immediate["scheduled"], false);
         assert!(immediate["schedule_at"].is_null() && immediate["warning"].is_string());
@@ -1195,6 +1291,30 @@ mod tests {
         }
         assert!(!app.config.data_dir.join("audit.jsonl").exists());
         Ok(())
+    }
+
+    #[test]
+    fn acknowledged_draft_may_be_missing_or_replaced() {
+        let target = Target::offline(PeerId::channel(10).unwrap(), Some(7));
+        let check = |rows: &[Value]| draft_verification(rows, "work", target, "hello", Some(42));
+        let mut row = json!({"account":"work","chat_id":target.cid,"topic_id":7,"text":"hello","reply_to":42});
+        assert_eq!(check(&[]), "missing");
+        assert_eq!(check(std::slice::from_ref(&row)), "matched");
+        assert_eq!(check(&[row.clone(), row.clone()]), "ambiguous");
+        for (field, value) in [
+            ("account", json!("other")),
+            ("chat_id", json!(10)),
+            ("topic_id", json!(8)),
+        ] {
+            let mut other = row.clone();
+            other[field] = value;
+            assert_eq!(check(&[other]), "missing");
+        }
+        row["text"] = json!("edited on phone");
+        assert_eq!(check(std::slice::from_ref(&row)), "changed");
+        row["text"] = json!("hello");
+        row["reply_to"] = json!(43);
+        assert_eq!(check(&[row]), "changed");
     }
 
     #[tokio::test]

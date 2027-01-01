@@ -5,7 +5,6 @@ use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt, OsMetadataEx
 use cap_std::fs::{Dir, Metadata, OpenOptions, OpenOptionsExt};
 use std::{fs, os::windows::fs::OpenOptionsExt as _, path::Prefix};
 
-const DENIED: &str = "PATH_OUTSIDE_ROOTS: unsafe Windows transfer path";
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const REPARSE_POINT: u32 = 0x400;

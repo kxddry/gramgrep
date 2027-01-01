@@ -28,6 +28,25 @@ fn rich(s: &str) -> e::TextWithEntities {
 }
 
 #[test]
+fn live_schedule_and_story_evidence_are_distinct() {
+    let mut m = message();
+    m.from_scheduled = true;
+    m.reply_to = Some(
+        t::MessageReplyStoryHeader {
+            peer: t::PeerUser { user_id: 23 }.into(),
+            story_id: 7,
+        }
+        .into(),
+    );
+    let row = raw(&m.into());
+    assert_eq!(row["from_scheduled"], true);
+    assert_eq!(row["reply_story_id"], 7);
+    assert_eq!(row["reply_story_peer_id"], 23);
+    assert!(row.get("scheduled_id").is_none());
+    assert!(row["reply_to"].is_null());
+}
+
+#[test]
 fn topic_boundaries_and_reply_headers() {
     let mut m = message();
     let mut h = t::MessageReplyHeader::from_bytes(&0u32.to_bytes()).unwrap();

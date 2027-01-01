@@ -115,19 +115,19 @@ catalog! {
     READ {
         "health" Health "Account readiness, capabilities, rate limits and version. check_updates contacts GitHub.",
         "sql" Sql "One read-only SQLite query over the local mirror. Inspect telegram://schema and check coverage before counting.",
-        "chats" Chats "List dialogs or inspect one chat. archived defaults to false, null includes both. Use include for forum topics or members.",
-        "messages" Messages "History by chat, ids, around_id, query or comments_of. For one account pass meta.next_after_id as after_id or meta.next_before_id as before_id. With chats or after_map (up to 20), check each data.chats entry. For account=all normal chat scans repeat the same args with cursor=meta.next_cursor. Follow continuations even after empty pages. Reuse transcript. For missing voice and video note text, use data.batch_transcribe calls with msg_ids. transcript_source only labels existing text.",
+        "chats" Chats "List dialogs or inspect one chat. archived defaults to false, null includes both. Use include for topics, members or coverage of local history. Null coverage means unknown.",
+        "messages" Messages "History by chat, ids, around_id, query or comments_of. For one account continue with meta.next_after_id or meta.next_before_id. For chats or after_map (up to 20 per call), check meta.summary and each chat. Use meta.resume.args for skipped targets after retry_after_sec. For account=all normal chat scans repeat the original args with cursor=meta.next_cursor. Follow continuations even after empty pages. Use kind=scheduled for queue IDs. Reuse transcript or use data.batch_transcribe with msg_ids for missing voice and video note text.",
         "search" Search "Live message search across my_chats or public discovery. Reuse meta.next_cursor with the same filters.",
         "people" People "Resolve query, inspect profiles, contacts, aliases or stories.",
-        "media" Media "Transcribe voice and video notes together with action=transcribe, account, chat and msg_ids. Keep topic_id if supplied. Read items[].transcript and errors. Use download only for requested file exports. Transcription and full inspection may upload audio. Also view JPEGs, build sheets or inspect video at_sec or start_sec/end_sec.",
+        "media" Media "Transcribe voice and video notes together with action=transcribe, account, chat and msg_ids. Keep topic_id if supplied. Check meta.summary, data.items[].transcript and data.errors even on success. Use download only for requested file exports. Transcription and full inspection may upload audio. Also view JPEGs, build sheets or inspect video at_sec or start_sec/end_sec.",
         "wait" Wait "Wait for events. Use after_seq=-1 for new events or continue with boot_id and sequence.",
         "batch" Batch "Compose up to eight reads. Each step has id, tool, args and optional where, select or for_each. Reference $step.field or $item.id.",
     }
     WRITE {
-        "draft" Draft "List, save or clear Telegram drafts. Saving does not send.",
-        "send" Send "Send text, attachments or reactions. For pending uploads repeat the same arguments with upload_id. Confirm sent before reporting delivery.",
+        "draft" Draft "List, save or clear Telegram drafts. Saving does not send. Check verification after saving. If it differs from matched, inspect the target before another write.",
+        "send" Send "Send text, attachments or reactions. File paths must exist on the MCP server host. Resume uploads with identical args and upload_id. Use reply_story_id for immediate text to an active story owner with an explicit account. Check delivery_state. A scheduled message is queued. Never resend an uncertain delivery.",
         "forward" Forward "Forward existing messages from chat to to_chat. Preserves attribution by default.",
-        "message_action" MessageAction "Act on verified messages, including edits, deletion, pinning, polls and buttons.",
+        "message_action" MessageAction "Edit, delete, pin, forward, vote or click. To send_scheduled_now or cancel_scheduled, pass account, chat, scheduled_id from kind=scheduled and the matching topic_id. On uncertainty check the queue and live history. Never create a replacement copy.",
         "triage" Triage "Change read state, notifications, membership, folders, topics or local aliases.",
         "watch" Watch "Manage rules delivering matching events to an allowed webhook.",
     }

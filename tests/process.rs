@@ -99,7 +99,7 @@ fn examples() -> Value {
     json!({
         "health": {"check_updates":false},
         "sql": {"sql":"SELECT ? AS answer","params":[42]},
-        "chats": {"archived":null,"chat_type":"supergroup","include":["folders"]},
+        "chats": {"archived":null,"chat_type":"supergroup","include":["folders","coverage"]},
         "messages": {"chat":-1_001_234_567_890_i64,"kind":"normal","include":["read_by","transcript_source"]},
         "search": {"query":"needle","scope":"public_posts","check_only":true},
         "people": {"action":"aliases","account":"default"},
@@ -189,6 +189,38 @@ async fn multi_account_health_sql_and_wait() -> Result<()> {
         assert!(!result["boot_id"].as_str().unwrap().is_empty());
         assert_eq!(result["boot_id"], health["boot_id"]);
         assert_eq!(result["events"], json!([]));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn queue_and_story_operations_are_discoverable_and_never_batch_writes() -> Result<()> {
+    offline("all", "", async |client| {
+        let tools = client.list_all_tools().await?;
+        for (name, args) in [
+            (
+                "message_action",
+                json!({"action":"send_scheduled_now","account":"work","chat":42,"scheduled_id":8}),
+            ),
+            (
+                "message_action",
+                json!({"action":"cancel_scheduled","account":"work","chat":42,"scheduled_id":8}),
+            ),
+            (
+                "send",
+                json!({"account":"work","chat":42,"reply_story_id":8,"text":"hello"}),
+            ),
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == format!("test_{name}"))
+                .unwrap();
+            check_schema(tool, name, &args);
+            call(client, name, &args, Some("ACCOUNT_OFFLINE")).await?;
+            let steps = json!({"steps":[{"id":"try_write","tool":name,"args":args}]});
+            call(client, "batch", &steps, Some("BATCH_TOOL_FORBIDDEN")).await?;
+        }
         Ok(())
     })
     .await

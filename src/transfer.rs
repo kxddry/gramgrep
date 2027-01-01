@@ -7,6 +7,9 @@ use std::{
 };
 
 #[cfg(any(unix, windows))]
+const DENIED: &str = "PATH_OUTSIDE_ROOTS: use a safe path under an allowed directory on the MCP server host. For a remote server, transfer local files there first";
+
+#[cfg(any(unix, windows))]
 fn download_base(cfg: &Config) -> &Path {
     match cfg.get("TELEGRAM_DOWNLOAD_SUBDIR") {
         None | Some(".") => Path::new(""),
@@ -47,7 +50,6 @@ mod platform {
         .union(OFlags::CLOEXEC)
         .union(OFlags::NOFOLLOW)
         .union(OFlags::RDONLY);
-    const DENIED: &str = "PATH_OUTSIDE_ROOTS: unsafe transfer path";
 
     fn roots(cfg: &Config) -> Result<Vec<PathBuf>> {
         let roots = cfg

@@ -309,6 +309,7 @@ pub(crate) struct Send {
     pub(crate) voice_note: Option<bool>,
     pub(crate) quote: Option<String>,
     pub(crate) quote_offset: Option<i32>,
+    pub(crate) reply_story_id: Option<i32>,
     pub(crate) link_preview: Option<bool>,
     pub(crate) account: Option<String>,
     pub(crate) parse_mode: Option<Parse>,
