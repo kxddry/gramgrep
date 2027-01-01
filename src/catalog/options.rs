@@ -38,6 +38,7 @@ options! {
     }
     ChatInfo {
         Full => "full",
+        Coverage => "coverage",
         Topics => "topics",
         Participants => "participants",
         Admins => "admins",

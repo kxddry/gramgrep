@@ -1,4 +1,5 @@
 use super::*;
+mod coverage;
 mod saved;
 use grammers_client::InvocationError;
 use rusqlite::params;
@@ -11,6 +12,7 @@ impl ChatInfo {
             | Self::Admins
             | Self::Banned
             | Self::Full
+            | Self::Coverage
             | Self::Stats
             | Self::SavedTags
             | Self::SavedDialogs => true,
@@ -328,6 +330,7 @@ pub(crate) async fn chats(app: &App, ac: &Account, a: &Chats, replayed: usize) -
         if sync {
             save_card(app, ac, &c, started)?;
         }
+        coverage::attach(app, ac, a, std::slice::from_mut(&mut c))?;
         return Ok(Output::new(c).with_meta(json!({"truncated":!truncated.is_empty(),"truncated_sections":truncated,"next_cursor":cursor})));
     }
     let filters = Filters::new(app, ac, FilterSource::Chats(a)).await?;
@@ -514,6 +517,7 @@ pub(crate) async fn chats(app: &App, ac: &Account, a: &Chats, replayed: usize) -
         meta["unverified_forums"] = json!(unverified);
         meta["truncated"] = json!(true);
     }
+    coverage::attach(app, ac, a, &mut rows)?;
     let mut data = json!({"chats":rows});
     if a.includes(ChatInfo::Folders) {
         data["folders"] = Value::Array(filters.folders);
@@ -746,6 +750,7 @@ mod tests {
             ChatInfo::Admins,
             ChatInfo::Banned,
             ChatInfo::Full,
+            ChatInfo::Coverage,
             ChatInfo::Stats,
             ChatInfo::SavedTags,
             ChatInfo::SavedDialogs,
