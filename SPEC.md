@@ -32,6 +32,18 @@ Parse the first text block as JSON. Any following image blocks contain JPEGs in 
 | `meta.truncated=true` | Check limits, `meta.stopped_reason` and any continuation. Some scans and size limits have no cursor. |
 | `meta.next_cursor` | Repeat the original arguments with `cursor` set to this token. On `INVALID_CURSOR`, restart the query and deduplicate. |
 
+For multi-chat `messages` and batched `media`, inspect `meta.summary` even on success. Its counts satisfy `requested = succeeded + failed + skipped`. Counts refer to requested targets on this call. One successfully checked empty chat counts as one success. Eight chats skipped by a rate limit count as zero successes.
+
+| `status` | Meaning |
+| --- | --- |
+| `complete` | Every target succeeded and the requested page has no known continuation. |
+| `truncated` | All targets succeeded, but at least one result was cut short. Inspect continuations. |
+| `partial` | Some targets succeeded and some failed or were skipped. |
+| `failed` | At least one target failed and none succeeded. |
+| `skipped` | All targets were skipped. |
+
+The summary describes the source read. Nested batch steps carry it in the step's data before selection and response size limits. Inspect individual errors and page boundaries separately. A full page of failed transcriptions can have `truncated=false` and `status="failed"`. Retry only eligible missing items under the [speech policy](#inspection-and-speech).
+
 Dialog, search and merged history cursors live in memory for up to 15 minutes. A restart, eviction or changed source can invalidate a cursor earlier. Under a chat allowlist, a scan can reach its limit before finding another visible result.
 
 The default call deadline is 55 seconds (`TELEGRAM_TOOL_TIMEOUT_SECONDS`), including all steps of a batch. Rate limits apply per account and operation, with extra limits for some peers. One tool call can make several Telegram requests. Check `health` for rate state. After a write timeout, [verify the result before retrying](#delivery-and-retries).
@@ -45,6 +57,7 @@ Read `data.accounts` and `data.default_account` from the `health` tool. Each acc
 | Account | Label bound to the Telegram user ID on connection |
 | Chat | `account`, signed 64-bit `chat_id` |
 | Message | `account`, `chat_id`, `id` in live message rows or `msg_id` in SQL and events |
+| Queued message | `account`, `chat_id`, `scheduled_id` and the matching topic when present. Queue IDs have a separate namespace. |
 | Forum topic | `account`, `chat_id`, `topic_id`. General is topic 1. |
 
 Message, story and topic IDs in tool requests are positive signed 32-bit integers. An ordinary group reply thread does not count as a forum topic.
@@ -85,9 +98,13 @@ For independent offsets, send `messages` with `chats` instead of `chat`. The ser
 
 1. Supply a peer or an object with exactly one of `chat`, `chat_id` or `id`. For example, `{"chat":101,"account":"work","after_id":42,"topic_id":null}`.
 2. Omitted `account`, `topic_id` and `after_id` inherit the outer values. Explicit `null` clears an inherited topic or offset. Each account must be a single label. The outer request also rejects `account="all"`.
-3. Use `after_map` to fill missing lower bounds, for example `{"work:101":42,"202":0}`. An account-qualified match takes priority over a plain key. With no `chats`, the map keys select the chats and each key supplies its own offset.
+3. Use `after_map` to fill missing lower bounds, for example `{"work:101":42,"202":0}`. Use account-qualified numeric IDs for stable identity. Among the supplied chat name and resolved numeric ID, a scoped key wins over a plain key and the numeric ID wins within a scope. A bare local alias and an explicit `@username` have independent offsets, even when spelled alike. A lookup by the peer's public username is a fallback when no direct key matches. With no `chats`, the map keys select the chats and each key supplies its own offset.
 4. Save progress separately for each account, chat and topic. Check `data.chats`, `data.errors`, `meta.truncated`, `meta.skipped_timeout` and `meta.skipped_rate_limited`. Each error identifies the account, requested chat and effective `topic_id` when set. Keep the prior offset for failed or skipped chats.
 5. In a multi-chat read, look for `next_after_id` or `next_before_id` on each `data.chats` entry. Use a separate `chat` request for each distinct upper bound because `before_id` applies to the whole batch.
+
+In a multi-chat result, `data.chats[].index` and `data.errors[].index` start at zero relative to this request. Map-only requests follow sorted keys. If a limit, time budget or the 20-chat cap stops processing, `meta.stopped_reason` names `rate_limited`, `timeout_budget` or `max_chats`. Wait for `meta.retry_after_sec` when present, then call `messages` with `meta.resume.args`. This continues with the skipped targets only. Handle failed entries and truncated individual histories separately.
+
+When the argument serialization exceeds 8192 bytes, `meta.resume.args_omitted="size"` replaces the arguments. Use the zero-based `meta.resume.from_index` to take the remaining suffix of `chats` (retain the full offset map) or of the sorted keys for a map-only request. Preserve the resolved account and filters.
 
 ### Merged history
 
@@ -110,6 +127,8 @@ Call `messages` directly with `account="all"` and one `chat`. For example, start
 New messages and edits in `wait` and `watch` include a `service` boolean for Telegram service notifications. Sync checkpoints the Telegram update position after a whole batch. A failed batch can replay events after reconnect. Deduplicate new messages by account, chat and message ID.
 
 ## Local analysis
+
+Request `chats(include=["coverage"])` for a single chat or a dialog list. Each card's `coverage` reports `history_complete`, `oldest_synced_date_utc`, `synced_messages_count` and `last_backfill_at` for its account. A newer live top invalidates a prior completion flag. Null coverage means unknown, including list entries restricted to individual topics. Inspecting whole-chat coverage directly needs whole-chat access. These fields describe the retained mirror. Verify recent activity and gaps with live reads before claiming that a time interval contains no matches.
 
 Use `sql` to query the local SQLite mirror, including when Telegram is offline. Inspect `telegram://schema` first. SQL spans every retained account. Bind an account filter when you need one identity. A nonempty chat allowlist disables SQL and its resources.
 
@@ -282,11 +301,27 @@ Immediately before a cloud upload, the server records a two-minute retry guard i
 | `triage` | Manage read receipts, unread marks, notifications, dialog pins, archives, membership, blocking, topics, folders and local aliases. |
 | `watch` | `list`, `create`, `test` or `delete` rules in a separate SQLite store. A test sends a real HTTP request. |
 
+### Draft verification
+
+After `draft(action="save")`, `saved=true` records Telegram's acknowledgement. A bounded live read checks the rendered text and reply target in the same account, chat and topic. `verification` is `matched`, `missing`, `changed`, `ambiguous` or `unavailable`. The comparison uses the text visible to MCP and ignores formatting entities. A client can edit a draft at any time. Inspect the addressed draft with `action="list"` before making any further changes. A failed verification never replays the save.
+
+### Story replies and attachments
+
+Use the story ID from `people(action="stories", story_scope="active")` as `send.reply_story_id` with an explicit account, the owner as `chat` and immediate text. Both `people` and `send` must be enabled. Only active user stories are supported. The server verifies the owner and expiry, then sends a story reply. An unavailable story stops the operation. For verification, inspect `reply_story_id` and `reply_story_peer_id` in live history.
+
+File paths resolve on the host running tdotme. Stage files in an approved directory on that host before calling `send`. Keep them available until a pending upload finishes. Check delivery before removing temporary copies.
+
 ### Delivery and retries
 
 1. When `send` returns `sent=false` with `status="uploading"`, repeat the same arguments plus `upload_id` on the same server within five minutes. Staging and delivery have separate audit records.
-2. Inspect `sent`, `message_id`, `scheduled` and any `warning`. A message ID with `scheduled=null` leaves scheduling uncertain. Check the scheduled queue before reporting delivery. Check `draft_cleared` separately when requested.
+2. Inspect `delivery_state` for text and file sends. `scheduled` means queued, `sent` means Telegram accepted immediate delivery, and `unknown` requires reconciliation. None implies the recipient has read the message. The legacy `sent=true` also applies to queue acknowledgements. Inspect `warning` and `draft_cleared` separately.
 3. On `SEND_UNCONFIRMED`, a timeout or a lost response, check Telegram before resubmitting. The MTProto client disables automatic replay after ambiguous I/O errors. A failed response can follow a successful remote change.
+
+### Scheduled messages
+
+1. Read `messages(kind="scheduled")` for the intended account, chat and topic. The receipt and each queued row expose `scheduled_id`. Album receipts also carry `scheduled_ids`. Existing `id` or `message_id` fields in this context identify queue entries only. Never pass them to an ordinary edit or delete.
+2. To act on one verified entry, call `message_action` with `action="send_scheduled_now"` or `action="cancel_scheduled"`, explicit `account`, `chat`, `scheduled_id` and the matching `topic_id` if present. Sending now also needs the `send` grant. The operation targets the existing entry in Telegram's queue.
+3. Check `delivery_state`. A confirmed publication returns `sent` and its live `message_id`, even when publication won a race with cancellation. Confirmed removal returns `cancelled`. A missing entry (`SCHEDULED_MESSAGE_UNAVAILABLE`), unmatched response or dispatch timeout leaves the outcome unknown. Check `error.detail`, the queue and live history. The `from_scheduled` flag identifies a published scheduled message. Identical text or identical numeric IDs alone cannot prove the mapping. Never create a copy to resolve an uncertain state.
 
 ### Webhook delivery
 

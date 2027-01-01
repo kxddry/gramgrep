@@ -57,9 +57,9 @@ An agent can pass message text, contact details, filenames, transcripts and inli
 | Grant | Side effects to review |
 | --- | --- |
 | `draft` | Save or clear a cloud draft. Clearing a draft during `send` also needs this grant. |
-| `send` | Send messages or reactions, schedule delivery and upload files from approved roots. |
+| `send` | Send messages or reactions, schedule delivery and upload files from approved roots on the server. Replying to a user story also requires `people`. |
 | `forward` | Send existing messages to another chat, optionally hiding attribution or captions. |
-| `message_action` | Edit, delete, pin, unpin, vote, invoke bot callbacks and forward **even without `forward`**. Plain reply buttons also need `send`. Channel and supergroup deletion affects everyone. |
+| `message_action` | Edit, delete, cancel queued entries, pin, unpin, vote, invoke bot callbacks and forward **even without `forward`**. Sending queued messages now and plain reply buttons also need `send`. Channel and supergroup deletion affects everyone. |
 | `triage` | Send read receipts, change unread marks, notifications, folders, topics, membership, blocking and local aliases. |
 | Explicit `media` | Save downloads under the first approved root. Existing destination files can be replaced. |
 | `watch` | Persist rules, test endpoints and send matching message contents and sender details to allowed destinations. |

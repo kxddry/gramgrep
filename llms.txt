@@ -10,6 +10,10 @@ For a normal chat scan with account=all, repeat the direct messages call with th
 
 Reuse transcript for voice and video notes. For missing text check uploads_audio and use authorized calls from messages data.batch_transcribe. Call media with action=transcribe and up to 10 msg_ids per account, chat and topic. Read items[].transcript and errors. Skip download and force.
 
+Check chats(include=["coverage"]) for mirror coverage. For multi-chat messages and media batches check meta.summary even when ok=true. After a rate limit wait for retry_after_sec and pass meta.resume.args to messages for the skipped chats.
+
+Check verification after saving a draft. For text and files check delivery_state. A scheduled message is in the queue. Address it by account, chat, topic and scheduled_id with message_action send_scheduled_now or cancel_scheduled. Check the queue and live history on ambiguity. Never send a replacement copy to verify delivery. File paths resolve on the server host.
+
 ## Documentation
 
 - [Overview](https://github.com/kxddry/tdotme#readme): Quickstart, examples and measured performance.

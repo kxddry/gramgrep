@@ -99,13 +99,17 @@ Check `data.results.context`, `data.errors` and `meta.truncated`. One MCP call c
 ## Keep the context small
 
 - **Control context size.** Use `select`, `where` and a byte budget to keep results small. In the [local search benchmark](benchmarks/README.md), returning only IDs for the same 20 matches cut response text from 3,487 to 577 bytes.
-- **Limit tool discovery.** The full 15-tool catalog fits in 14.5 KiB of compact JSON. Set `TELEGRAM_EXPOSED_TOOLS=search,messages,batch` to advertise just those tools and `health`.
+- **Limit tool discovery.** The full 15-tool catalog fits in 16 KiB of compact JSON without a prefix. Set `TELEGRAM_EXPOSED_TOOLS=search,messages,batch` to advertise just those tools and `health`.
 - **Choose live or local data.** Use `search` for live Telegram results. Use `sql` for joins, counts and full-text search across cached messages and voice transcripts. Check coverage before counting. The mirror retains 90 days by default and can be incomplete.
 - **Read only what changed.** Resume `wait` with a cursor or fetch new messages from up to 20 chats using per-chat offsets. Track each message by account, chat and message ID.
 - **Transcribe voice notes.** Use `media` with `action="transcribe"` and your OpenAI-compatible provider without Premium or file export. [Local models](docs/voice.md) require a separate opt-in build.
 - **Inspect attachments selectively.** Read metadata, preview documents, view a contact sheet or request one frame from a video. Video decoding and audio extraction use optional FFmpeg tools.
 
 ## Choose the tools your agent gets
+
+Check `meta.summary` on multi-chat and media reads. If Telegram rate-limits a group of reads, `messages` offers the remaining targets in `meta.resume.args`. Use `chats(include=["coverage"])` to check the local mirror before counting.
+
+Draft saves include a read-back check. When sending is enabled, `delivery_state` distinguishes queued messages from immediate sends. To send a queued message now or cancel it, use its [scheduled ID](SPEC.md#scheduled-messages). You can also reply to an active user story with [`reply_story_id`](SPEC.md#story-replies-and-attachments).
 
 | Task | Tools |
 | --- | --- |

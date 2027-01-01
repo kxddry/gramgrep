@@ -18,8 +18,13 @@ The server supplies tool schemas and brief operating instructions during discove
 | Which voice note mentioned the deadline? | Search `transcripts_fts` through `sql` | Read the matching message and check the date. Transcripts may be incomplete or inaccurate. |
 | Is the new layout in the demo? | `media` with `action="info"` | Use `inspect` with `at_sec` for a frame, or `start_sec` and `end_sec` for a window |
 | Did the team reply while I was working? | `wait` with a saved cursor | Recover gaps with bounded history and deduplicate by account, chat and message ID |
+| Did the scheduled messages go out? | Read the queue with `messages(kind="scheduled")` and check live history for `from_scheduled` | For an authorized immediate send, use `message_action(action="send_scheduled_now")` on the existing queue ID. Never resend the text to resolve uncertainty. |
+| Is the draft still there? | Check `verification` after saving | If it differs from `matched`, list drafts for that account, chat and topic before any further write |
+| Does local history cover this question? | `chats(include=["coverage"])` | Use live history or search for missing dates and current activity |
 
 Resources and tools depend on the profile. A chat allowlist disables local SQL and the inbox resource.
+
+For multi-chat checks, count verified targets using `meta.summary`. If 45 of 53 chats were checked, report 45 and resume the other eight with `meta.resume.args` after the indicated delay. Check each successful chat for a continuation and review failed entries separately. A zero count only answers the question for a chat you actually checked.
 
 For notes that need text, use each relevant `data.batch_transcribe` entry's `tool` and `args`. Keep only the IDs you need. A call such as `media(action="transcribe", account="work", chat=37, msg_ids=[17,16,14])` covers up to 10 notes in the same account, chat and topic. Keep `topic_id` when supplied. [Local or external speech](voice.md) works without a file export or Telegram Premium.
 

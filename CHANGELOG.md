@@ -1,3 +1,24 @@
+# tdotme 0.3.0
+
+## Scheduled messages
+
+- Check `delivery_state` on text and file sends. A `scheduled` receipt confirms a queue entry. The legacy `sent` flag remains true when Telegram accepts it.
+- Read `messages(kind="scheduled")`, then use `message_action` with `send_scheduled_now` or `cancel_scheduled` and the original account, chat, topic and `scheduled_id`. Sending now also requires the `send` grant. A missing entry or ambiguous response needs reconciliation. The server never sends a replacement copy.
+
+## Reliable reads
+
+- Continue history scans through sparse topics, date bounds and equal message IDs on different accounts. Follow the [history cursors](https://github.com/kxddry/tdotme/blob/tdotme-v0.3.0/SPEC.md#incremental-history) even on empty pages.
+- Multi-chat reads and media batches report per-target outcomes in `meta.summary`. Multi-chat reads provide `meta.resume` for skipped targets. Request `coverage` in `chats` to see how much history the local mirror holds.
+- Direct history reads group missing voice and video note transcripts into suggested calls. Check the provider and upload policy before invoking them.
+
+## Drafts, stories and files
+
+- Draft saves report a separate read-back result. An unverified save never triggers a second write.
+- Reply to an active user story with `send`, an explicit account and `reply_story_id`. Both `send` and `people` must be enabled.
+- Attachment paths are resolved on the MCP server host. Path errors now explain where to stage local files.
+
+The default tool grants are unchanged. Reconnect MCP clients after upgrading to refresh their tool schemas. See the [delivery contract](https://github.com/kxddry/tdotme/blob/tdotme-v0.3.0/SPEC.md#delivery-and-retries).
+
 # tdotme 0.2.1
 
 ## Voice notes and transcripts
