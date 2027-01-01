@@ -26,6 +26,27 @@ const DEFAULT_BYTES: u32 = 96_000;
 const MAX_BYTES: u32 = 200_000;
 const RETURN_MARGIN: Duration = Duration::from_millis(250);
 
+// Count completed targets independently of the rows they returned. In
+// particular, an empty chat succeeds, while a skipped chat is still unknown.
+pub(crate) fn summary(requested: usize, succeeded: usize, failed: usize, truncated: bool) -> Value {
+    let skipped = requested - succeeded - failed;
+    let status = match (succeeded, failed, skipped) {
+        (_, 0, 0) if truncated => "truncated",
+        (_, 0, 0) => "complete",
+        (0, 0, _) => "skipped",
+        (0, _, _) => "failed",
+        _ => "partial",
+    };
+    json!({"status":status,"requested":requested,"succeeded":succeeded,
+        "failed":failed,"skipped":skipped})
+}
+
+// Bound argument echoes before copying potentially large queries or maps.
+pub(crate) fn can_echo_args(args: &impl serde::Serialize) -> bool {
+    const MAX_ECHO_BYTES: usize = 8192;
+    serde_json::to_writer(&mut Budget(MAX_ECHO_BYTES), args).is_ok()
+}
+
 // A template can supply an action but never a tool name or an argument key.
 // Check literal actions up front and canonicalize resolved actions before
 // parsing any other fields, even when continue_on_error is set.
@@ -147,7 +168,7 @@ fn rate_limited(detail: &Value) -> bool {
         || detail["retry_after_sec"].is_number()
 }
 
-fn collect(out: Output, meta: &mut Value, images: &mut Vec<Vec<u8>>) -> Value {
+fn collect(mut out: Output, meta: &mut Value, images: &mut Vec<Vec<u8>>) -> Value {
     let remaining = MAX_IMAGES - images.len();
     if out.images.len() > remaining {
         meta["images_truncated"] = json!(true);
@@ -156,6 +177,11 @@ fn collect(out: Output, meta: &mut Value, images: &mut Vec<Vec<u8>>) -> Value {
     images.extend(out.images.into_iter().take(remaining));
     if out.meta["truncated"] == true {
         meta["truncated"] = json!(true);
+    }
+    // Keep source counts even after a projection. Resume arguments belong
+    // to direct calls only, since the batch byte budget can trim strings.
+    if out.meta["summary"].is_object() {
+        out.data["summary"] = out.meta["summary"].take();
     }
     // History records skipped targets in metadata. Media returns the last
     // failed target together with the items that preceded the rate limit.

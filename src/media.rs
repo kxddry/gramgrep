@@ -599,14 +599,24 @@ impl Batch {
                     .map(|next| app.save_media_position(next.scope, next.offset))
             }
         });
+        let truncated = cursor.is_some() || scanned < total || retry_page;
+        let summary = crate::batch::summary(total, self.items.len(), self.errors.len(), truncated);
         let mut out = Output::new(json!({
             "action":act, "source":source, "count":self.items.len(), "items":self.items,
             "errors":self.errors, "rate_limited_remaining":total-scanned,
         }))
         .with_meta(json!({
             "account":label, "returned":self.items.len(), "scanned":scanned,
-            "truncated":cursor.is_some() || scanned < total || retry_page,
+            "truncated":truncated, "summary":summary,
         }));
+        if self.limited {
+            out.meta["stopped_reason"] = json!("rate_limited");
+            if let Some(last) = self.errors.last()
+                && last["error"]["retry_after_sec"].is_number()
+            {
+                out.meta["retry_after_sec"] = last["error"]["retry_after_sec"].clone();
+            }
+        }
         if retry_page {
             out.meta["retry_page"] = json!(true);
         }

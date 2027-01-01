@@ -9,6 +9,45 @@ async fn offline(settings: &str) -> Result<(tempfile::TempDir, App)> {
 }
 
 #[tokio::test]
+async fn transcription_summary_distinguishes_all_failed_and_mixed_without_resubmission()
+-> Result<()> {
+    let (_dir, app) = offline("").await?;
+    for successes in [0, 7] {
+        let mut batch = Batch::default();
+        for id in 1..=TRANSCRIBE_LIMIT {
+            let result = if id <= successes {
+                Ok(Output::new(json!({"msg_id":id,"transcript":"cached"})))
+            } else {
+                Err(anyhow::anyhow!("STALE_RECORDING: recording changed"))
+            };
+            assert!(batch.push("work", result, || json!({"msg_id":id})));
+        }
+        let out = batch
+            .finish(
+                &app,
+                "work",
+                MediaAction::Transcribe,
+                TRANSCRIBE_LIMIT,
+                None,
+            )
+            .await?;
+        let status = if successes == 0 { "failed" } else { "partial" };
+        assert_eq!(out.envelope()["ok"], true);
+        assert_eq!(out.meta["truncated"], false);
+        assert_eq!(
+            out.meta["summary"],
+            json!({
+                "status":status,"requested":TRANSCRIBE_LIMIT,"succeeded":successes,
+                "failed":TRANSCRIBE_LIMIT-successes,"skipped":0
+            })
+        );
+        assert_eq!(out.data["errors"][0]["index"], successes);
+        assert!(out.meta.get("resume").is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_sheets_retry_the_original_page_even_on_the_last_tile() -> Result<()> {
     let (_dir, app) = offline("").await?;
     let scope = json!(["media:photos", "default", 77, -55, 13, 0, 5000]);
@@ -44,6 +83,9 @@ async fn interrupted_sheets_retry_the_original_page_even_on_the_last_tile() -> R
         assert_eq!(out.meta["retry_page"], true);
         assert_eq!(out.meta["truncated"], true);
         assert_eq!(out.meta["scanned"], 2);
+        assert_eq!(out.meta["summary"]["skipped"], total - 2);
+        assert_eq!(out.meta["summary"]["status"], "partial");
+        assert_eq!(out.meta["retry_after_sec"], 31);
         assert_eq!(out.meta.get("next_cursor").and_then(Value::as_str), token);
         assert_eq!(out.data["rate_limited_remaining"], total - 2);
         assert_eq!(out.data["errors"][0]["error"]["retry_after_sec"], 31);
@@ -65,6 +107,7 @@ async fn interrupted_sheets_retry_the_original_page_even_on_the_last_tile() -> R
     let next = out.meta["next_cursor"].as_str().unwrap();
     assert_ne!(next, current);
     assert_ne!(next, "840");
+    assert_eq!(out.meta["summary"]["status"], "truncated");
     assert_eq!(app.load_media_position(&scope, next)?, json!(840));
     assert!(out.meta.get("retry_page").is_none());
     Ok(())

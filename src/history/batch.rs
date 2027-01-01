@@ -115,6 +115,32 @@ fn target<'a>(
     })
 }
 
+fn resume(default: &str, args: &Messages, from: usize) -> Value {
+    let mut hint = json!({"from_index":from});
+    if !crate::batch::can_echo_args(args) {
+        hint["args_omitted"] = json!("size");
+        return hint;
+    }
+    let mut next = json!(args);
+    // Drop absent top-level options, preserving explicit nulls inside each
+    // ChatTarget (which can clear inherited topic and history boundaries).
+    next.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+    next["account"] = json!(default);
+    if let Some(chats) = next.get_mut("chats").and_then(Value::as_array_mut) {
+        // The entire lookup map matters here: aliases can resolve to numeric
+        // keys or a username that is unknown until we reach the target.
+        chats.drain(..from);
+    } else if let Some(map) = &args.after_map {
+        // In map-only mode each sorted key is a target with its own offset.
+        let remaining = next["after_map"].as_object_mut().unwrap();
+        for key in map.keys().take(from) {
+            remaining.remove(key);
+        }
+    }
+    hint["args"] = next;
+    hint
+}
+
 pub(super) async fn run(app: &App, default: &str, args: &Messages) -> Result<Output> {
     let start = Instant::now();
     let budget = Duration::from_secs(app.config.number("TELEGRAM_TOOL_TIMEOUT_SECONDS", 55) as u64);
@@ -144,7 +170,7 @@ pub(super) async fn run(app: &App, default: &str, args: &Messages) -> Result<Out
     let mut scanned = 0;
     let mut total = 0;
     for (index, entry) in entries.iter().enumerate() {
-        if !chats.is_empty() && budget.saturating_sub(start.elapsed()) < TIME_RESERVE {
+        if index > 0 && budget.saturating_sub(start.elapsed()) < TIME_RESERVE {
             truncated = true;
             meta["stopped_reason"] = json!("timeout_budget");
             meta["skipped_timeout"] = json!(&entries[index..]);
@@ -169,7 +195,7 @@ pub(super) async fn run(app: &App, default: &str, args: &Messages) -> Result<Out
         match result {
             Ok((mut out, title)) => {
                 let count = out.meta["returned"].as_u64().unwrap_or_default();
-                let mut c = json!({"account":label,"chat_id":out.data["chat_id"],"chat_title":title,"count":count});
+                let mut c = json!({"index":index,"account":label,"chat_id":out.data["chat_id"],"chat_title":title,"count":count});
                 c["messages"] = out.data["messages"].take();
                 if let Some(topic) = target.window.topic {
                     c["topic_id"] = json!(topic);
@@ -200,10 +226,12 @@ pub(super) async fn run(app: &App, default: &str, args: &Messages) -> Result<Out
                     || matches!(err.downcast_ref::<InvocationError>(), Some(InvocationError::Rpc(rpc)) if rpc.code == 420)
                 {
                     truncated = true;
+                    meta["stopped_reason"] = json!("rate_limited");
                     meta["skipped_rate_limited"] = json!(&entries[index..]);
                     meta["retry_after_sec"] = detail["retry_after_sec"].clone();
                     break;
                 }
+                detail["index"] = json!(index);
                 detail["account"] = json!(label);
                 detail["chat"] = json!(target.raw);
                 if let Some(topic) = target.window.topic {
@@ -217,12 +245,77 @@ pub(super) async fn run(app: &App, default: &str, args: &Messages) -> Result<Out
     meta["scanned"] = json!(scanned);
     meta["returned"] = json!(total);
     meta["truncated"] = json!(truncated);
+    meta["summary"] = crate::batch::summary(size, chats.len(), errors.len(), truncated);
+    let processed = chats.len() + errors.len();
+    if processed < size {
+        if processed == MAX_CHATS {
+            meta["stopped_reason"] = json!("max_chats");
+        }
+        meta["resume"] = resume(default, args, processed);
+    }
     Ok(Output::new(json!({"chats":chats,"errors":errors})).with_meta(meta))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn map_only_timeout_resumes_in_sorted_key_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = crate::Config::from_profile_str(
+            "TELEGRAM_TOOL_TIMEOUT_SECONDS=1",
+            &dir.path().join("test.env"),
+        )?;
+        let app = App::start(cfg, true).await?;
+        let out = app
+            .call(
+                "messages",
+                json!({
+                    "after_map":{"work:a":5,"a":12,"b":23},"before_id":50,"topic_id":7
+                }),
+            )
+            .await?;
+        assert_eq!(out.meta["stopped_reason"], "timeout_budget");
+        assert_eq!(out.meta["summary"]["skipped"], 2);
+        assert_eq!(out.data["errors"][0]["chat"], "a");
+        assert_eq!(
+            out.meta["resume"],
+            json!({
+                "from_index":1,"args":{"account":"default","after_map":{"b":23,"work:a":5},
+                    "before_id":50,"topic_id":7}
+            })
+        );
+        let next = app
+            .call("messages", out.meta["resume"]["args"].clone())
+            .await?;
+        assert_eq!(next.data["errors"][0]["chat"], "b");
+        assert_eq!(
+            next.meta["resume"]["args"]["after_map"],
+            json!({"work:a":5})
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chat_cap_keeps_a_resume_index_even_when_args_are_too_large() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = crate::Config::from_profile_str("", &dir.path().join("test.env"))?;
+        let app = App::start(cfg, true).await?;
+        let mut args = json!({"chats":(1..=MAX_CHATS+1).collect::<Vec<_>>()});
+        let out = app.call("messages", args.clone()).await?;
+        assert_eq!(out.meta["summary"]["failed"], MAX_CHATS);
+        assert_eq!(out.meta["summary"]["skipped"], 1);
+        assert_eq!(out.meta["stopped_reason"], "max_chats");
+        assert_eq!(out.meta["resume"]["args"]["chats"], json!([MAX_CHATS + 1]));
+        args["query"] = json!("x".repeat(9000));
+        let out = app.call("messages", args).await?;
+        assert_eq!(
+            out.meta["resume"],
+            json!({"from_index":MAX_CHATS,"args_omitted":"size"})
+        );
+        Ok(())
+    }
 
     fn entry(args: &Messages, index: usize) -> Result<Target<'_>> {
         target(

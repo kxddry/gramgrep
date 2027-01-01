@@ -70,6 +70,32 @@ fn response_budget() {
 }
 
 #[tokio::test]
+async fn nested_source_summaries_survive_projection_and_keep_errors() -> Result<()> {
+    let (_dir, app) = offline(&[]).await?;
+    let out = app
+        .call(
+            "batch",
+            json!({"steps":[
+                {"id":"h","tool":"messages","args":{"chats":[11,12]},"select":["chats"]},
+                {"id":"m","tool":"media","args":{"chat":11,"msg_ids":[1,2]},"select":["items"]}
+            ]}),
+        )
+        .await?;
+    for step in ["h", "m"] {
+        let result = &out.data["results"][step];
+        assert_eq!(
+            result["summary"],
+            json!({
+                "status":"failed","requested":2,"succeeded":0,"failed":2,"skipped":0
+            })
+        );
+        assert_eq!(result["errors"][1]["index"], 1);
+        assert!(result.get("resume").is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn pipeline() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let cfg = crate::Config::from_values(Default::default(), &dir.path().join(".env"))?;

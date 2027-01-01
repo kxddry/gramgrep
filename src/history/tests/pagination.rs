@@ -317,6 +317,142 @@ async fn empty_general_page_can_resume_backwards() -> Result<()> {
     Ok(())
 }
 
+fn flood_wait(seconds: u32) -> Result<Page> {
+    Err(grammers_client::InvocationError::Rpc(
+        t::RpcError {
+            error_code: 420,
+            error_message: format!("FLOOD_WAIT_{seconds}"),
+        }
+        .into(),
+    )
+    .into())
+}
+
+#[tokio::test]
+async fn queue_check_resumes_after_two_chat_caps_and_a_rate_limit() -> Result<()> {
+    let (_dir, mut app) = forum().await?;
+    let calls = Mutex::new(0);
+    app.history_page = Some(Arc::new(move |_, _, _, _| {
+        let mut count = calls.lock().unwrap();
+        *count += 1;
+        if *count == 46 {
+            return flood_wait(16);
+        }
+        Ok(page(vec![], 0, false))
+    }));
+    let chats: Vec<_> = (-53..0).collect();
+    let mut args = json!({"account":"work","chats":chats,"kind":"scheduled"});
+    let mut verified = vec![];
+    for (checked, skipped) in [(20, 33), (20, 13), (5, 8), (8, 0)] {
+        let out = app.call("messages", args).await?;
+        assert_eq!(out.meta["summary"]["succeeded"], checked);
+        assert_eq!(out.meta["summary"]["skipped"], skipped);
+        verified.extend(
+            out.data["chats"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["chat_id"].as_i64().unwrap()),
+        );
+        if skipped == 8 {
+            assert_eq!(verified.len(), 45);
+            assert_eq!(out.meta["retry_after_sec"], 16);
+        }
+        args = out.meta["resume"]["args"].clone();
+    }
+    assert!(args.is_null());
+    assert_eq!(verified, chats);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_queue_check_distinguishes_eight_skips_from_eight_empty_chats() -> Result<()> {
+    let (_dir, mut app) = forum().await?;
+    let args = json!({"account":"work","chats":[-11,-12,-13,-14,-15,-16,-17,-18],
+        "kind":"scheduled","sync_to_db":false});
+    app.history_page = Some(Arc::new(|_, _, _, _| flood_wait(16)));
+    let first = app.call("messages", args.clone()).await?;
+    assert_eq!(first.envelope()["ok"], true);
+    assert_eq!(first.data["chats"], json!([]));
+    assert_eq!(first.data["errors"], json!([]));
+    assert_eq!(
+        first.meta["summary"],
+        json!({
+            "requested":8,"succeeded":0,"failed":0,"skipped":8,"status":"skipped"
+        })
+    );
+    assert_eq!(first.meta["retry_after_sec"], 16);
+    assert_eq!(first.meta["stopped_reason"], "rate_limited");
+    let next = &first.meta["resume"];
+    assert_eq!(next["from_index"], 0);
+    assert_eq!(next["args"], args);
+
+    let pages = (0..8)
+        .map(|_| (0, page(vec![], 0, false)))
+        .collect::<Vec<_>>();
+    let last = history(&app, next["args"].clone(), pages).await?;
+    assert_eq!(last.meta["returned"], 0);
+    assert_eq!(
+        last.meta["summary"],
+        json!({
+            "requested":8,"succeeded":8,"failed":0,"skipped":0,"status":"complete"
+        })
+    );
+    assert!(last.meta.get("resume").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn partial_history_resumes_only_skipped_targets_with_original_bounds() -> Result<()> {
+    let (_dir, mut app) = forum().await?;
+    let args = json!({
+        "topic_id":7,"after_id":5,"before_id":45,"reverse":true,"limit":2,
+        "sync_to_db":false,"from_date":"2026-12-30","after_map":{(format!("work:{CHAT}")):40},
+        "chats":[
+            {"account":"default","chat":CHAT},
+            {"account":"work","chat":CHAT},
+            {"account":"work","chat":CHAT,"topic_id":null,"after_id":null},
+            {"account":"work","chat":CHAT,"topic_id":8,"after_id":42}
+        ]
+    });
+    app.history_page = Some(Arc::new(|label, asc, bound, _| {
+        assert_eq!(label, "work");
+        assert!(asc);
+        match bound {
+            5 => Ok(page(vec![], 0, false)),
+            40 => flood_wait(2),
+            _ => panic!("unexpected bound {bound}"),
+        }
+    }));
+    let out = app.call("messages", args.clone()).await?;
+    assert_eq!(
+        out.meta["summary"],
+        json!({
+            "requested":4,"succeeded":1,"failed":1,"skipped":2,"status":"partial"
+        })
+    );
+    assert_eq!(out.data["errors"][0]["index"], 0);
+    assert_eq!(out.data["chats"][0]["index"], 1);
+    assert_eq!(out.meta["resume"]["from_index"], 2);
+    let next = &out.meta["resume"]["args"];
+    assert_eq!(next["account"], "default");
+    assert_eq!(next["chats"], json!([args["chats"][2], args["chats"][3]]));
+    assert_eq!(next["after_map"], args["after_map"]);
+    let last = history(
+        &app,
+        next.clone(),
+        [
+            (40, page(vec![message(41, 7)], 1, false)),
+            (42, page(vec![message(44, 8), message(43, 7)], 2, false)),
+        ],
+    )
+    .await?;
+    assert_eq!(ids(&last.data["chats"][0]), [41]);
+    assert_eq!(ids(&last.data["chats"][1]), [44]);
+    assert_eq!(last.meta["summary"]["status"], "complete");
+    Ok(())
+}
+
 #[tokio::test]
 async fn empty_general_page_in_a_batch_can_resume_forwards() -> Result<()> {
     let (_dir, app) = forum().await?;
@@ -333,6 +469,8 @@ async fn empty_general_page_in_a_batch_can_resume_forwards() -> Result<()> {
     assert_eq!(chat["account"], "work");
     assert_eq!(chat["topic_id"], 1);
     assert_eq!(chat["truncated"], true);
+    assert_eq!(first.meta["summary"]["status"], "truncated");
+    assert!(first.meta.get("resume").is_none());
     assert_eq!(chat["next_after_id"], 210);
     args["chats"][0]["after_id"] = chat["next_after_id"].clone();
     let last = history(&app, args, [(210, page(vec![message(211, 1)], 1, false))]).await?;
