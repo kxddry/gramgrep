@@ -9,7 +9,9 @@ const MAX_TARGETS: usize = 100;
 fn validate_fields(args: &MessageAction) -> Result<()> {
     use Action::*;
     check_fields!(args, MessageAction {
-        chat, account, topic_id, msg_id;
+        chat, account, topic_id;
+        scheduled_id => SendScheduledNow | CancelScheduled,
+        msg_id => Forward | Delete | Edit | Pin | Unpin | ClickButton | VotePoll,
         msg_ids => Forward | Delete,
         to_chat => Forward,
         to_topic_id => Forward,
@@ -288,6 +290,9 @@ pub(crate) async fn message_action(
     if action == Action::Forward {
         return dispatch_forward(app, account, &as_forward(args)?, operation).await;
     }
+    if matches!(action, Action::SendScheduledNow | Action::CancelScheduled) {
+        return scheduled::run(app, account, args).await;
+    }
     let ids = targets(args.msg_id, args.msg_ids.as_deref())?;
     let src = Target::resolve(app, account, &args.chat, optional_id(args.topic_id)?).await?;
     let op = Mutation {
@@ -339,7 +344,9 @@ pub(crate) async fn message_action(
         Action::VotePoll => {
             buttons::vote(&op, src, msg, args.options.as_deref(), &mut data, started).await?
         }
-        Action::Forward => unreachable!("forward handled before fetching the messages"),
+        Action::Forward | Action::SendScheduledNow | Action::CancelScheduled => {
+            unreachable!("handled before fetching live messages")
+        }
     }
     Ok(Output::new(data))
 }

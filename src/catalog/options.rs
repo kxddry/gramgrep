@@ -120,6 +120,8 @@ options! {
     Action {
         ClickButton => "click_button",
         VotePoll => "vote_poll",
+        SendScheduledNow => "send_scheduled_now",
+        CancelScheduled => "cancel_scheduled",
         Edit => "edit",
         Delete => "delete",
         Forward => "forward",

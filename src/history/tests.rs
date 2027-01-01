@@ -254,6 +254,9 @@ async fn topic_scoped_scheduled_messages_are_filtered_and_never_indexed() {
     let row = r.serialize(&msg.into(), w).unwrap();
     let (out, _) = r.finish(vec![row]).await.unwrap();
     assert_eq!(out.data["messages"][0]["topic_id"], 7);
+    assert_eq!(out.data["messages"][0]["scheduled_id"], 11);
+    assert_eq!(out.data["messages"][0]["delivery_state"], "scheduled");
+    assert!(out.data["messages"][0].get("link").is_none());
     assert_eq!(
         app.mirror
             .lock()

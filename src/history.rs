@@ -501,7 +501,15 @@ impl<'a> Reader<'a> {
             }
             _ => {}
         }
-        let row = record::contextual(m, chat, Some(self.account.user_id));
+        let mut row = record::contextual(m, chat, Some(self.account.user_id));
+        if matches!(self.mode, Mode::Scheduled) {
+            // A live link with this ID could point to a different message.
+            if let Some(fields) = row.as_object_mut() {
+                fields.remove("link");
+            }
+            row["scheduled_id"] = json!(m.id());
+            row["delivery_state"] = json!("scheduled");
+        }
         if self.from.is_some_and(|p| row["sender_id"] != cid(p)) {
             return None;
         }

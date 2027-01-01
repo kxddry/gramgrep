@@ -35,6 +35,7 @@ mod folders;
 mod membership;
 mod messages;
 mod receipts;
+mod scheduled;
 mod triage;
 
 pub(crate) use messages::{forward, message_action};

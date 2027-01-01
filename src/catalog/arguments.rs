@@ -345,6 +345,7 @@ pub(crate) struct MessageAction {
     pub(crate) chat: Peer,
     pub(crate) account: Option<String>,
     pub(crate) topic_id: Option<i32>,
+    pub(crate) scheduled_id: Option<i32>,
     pub(crate) msg_id: Option<i32>,
     pub(crate) msg_ids: Option<Vec<i32>>,
     pub(crate) text: Option<String>,
