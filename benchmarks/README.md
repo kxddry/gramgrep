@@ -27,7 +27,7 @@ On the same machine, a separate release process used **15,408 KiB of resident me
 
 To repeat the observation, start `tdotme serve --offline --transport stdio` with a fresh empty data directory and `TG_UPDATE_CHECK=off`. Have a stdio client initialize MCP and call `health` once. With the connection open, run `ps -p <server-pid> -o rss=` one second after the response. The measurement covers only the server process.
 
-The 0.3.0 catalog of 15 tools serialized to **16,168 bytes** of compact JSON without a tool prefix. Run `cargo test --locked --test offline tool_contracts -- --nocapture` to measure it. This counts the tool array, including descriptions and input schemas. A client can add its own formatting and instructions.
+The 0.4.0 catalog of 15 tools serialized to **16,953 bytes** of compact JSON without a tool prefix. Run `cargo test --locked --test offline tool_contracts -- --nocapture` to measure it. This counts the tool array, including descriptions and input schemas. A client can add its own formatting and instructions.
 
 ## What the numbers cover
 

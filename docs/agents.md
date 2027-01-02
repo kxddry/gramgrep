@@ -21,8 +21,12 @@ The server supplies tool schemas and brief operating instructions during discove
 | Did the scheduled messages go out? | Read the queue with `messages(kind="scheduled")` and check live history for `from_scheduled` | For an authorized immediate send, use `message_action(action="send_scheduled_now")` on the existing queue ID. Never resend the text to resolve uncertainty. |
 | Is the draft still there? | Check `verification` after saving | If it differs from `matched`, list drafts for that account, chat and topic before any further write |
 | Does local history cover this question? | `chats(include=["coverage"])` | Use live history or search for missing dates and current activity |
+| Who saw my last story? | `people(action="stories", query="me")` with the correct account | Use its ID with `people(action="story_viewers")` on the same account. Follow the cursor and check `meta.partial`. |
+| Reply to the story I picked | Check the active story's owner and ID, then inspect it with `media` | With approval, pass `reply_story_id` to `send` with a message, attachment or a single reaction. |
 
 Resources and tools depend on the profile. A chat allowlist disables local SQL and the inbox resource.
+
+For [personal publication](../SPEC.md#story-replies-and-attachments), confirm the account, file and exact audience. Use `story_audience` only for publishing. Omit it for a private save. If the receipt is unclear, inspect your own active list before any retry.
 
 For multi-chat checks, count verified targets using `meta.summary`. If 45 of 53 chats were checked, report 45 and resume the other eight with `meta.resume.args` after the indicated delay. Check each successful chat for a continuation and review failed entries separately. A zero count only answers the question for a chat you actually checked.
 

@@ -1,3 +1,16 @@
+# tdotme 0.4.0
+
+## Telegram stories
+
+Use the existing `people`, `media` and `send` tools. Reconnect clients to pick up the new arguments.
+
+- Reply to an active user story with text, a photo, video or Ogg/Opus voice note. Use `reply_story_id` and the owner's chat. A file reply checks the story again after upload.
+- Use the same target to set or remove a reaction. Check `sent_reaction` in the story list when reconciling an uncertain response.
+- Publish one vertical photo or video to your own account for 24 hours. Use `chat="me"`, an explicit account and `story_audience` set to `close_friends`, `contacts` or `everyone`. Check `published`, `story_id` and `audience_verified`.
+- Use `people(action="story_viewers")` on your own stories. The response distinguishes viewers, public forwards and reposts. Check `meta.next_cursor` and `meta.partial` before reporting totals.
+
+The default profile still disables sending. An unrestricted profile with the `send` grant and upload access can now publish personal stories. Chat allowlists block publication. See [permissions](https://github.com/kxddry/tdotme/blob/tdotme-v0.4.0/SECURITY.md#tool-grants) and the [story contract](https://github.com/kxddry/tdotme/blob/tdotme-v0.4.0/SPEC.md#story-replies-and-attachments).
+
 # tdotme 0.3.0
 
 ## Scheduled messages

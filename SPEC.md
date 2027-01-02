@@ -77,7 +77,7 @@ Merged results carry `account` on each row. The server applies the overall limit
 | `chats` | List dialogs or pass `chat` to inspect one. Use `include` for topics, participants, admins, drafts, saved sections or full details. | 30 / 200 |
 | `messages` | Read history, `ids`, context around `around_id`, or filter by `query`, `from_user` or `topic_id`. | 30 / 200 for a single scan |
 | `search` | Search `my_chats` by default. `public_chats` discovers peers without pagination. `public_posts` uses Telegram's search quota. | 20 / 100 |
-| `people` | Resolve `query` or inspect profiles, contacts, aliases, common chats, photos and stories. Alias lists also work offline. | 50 / 200, up to 1,000 for contacts |
+| `people` | Resolve `query` or inspect profiles, contacts, aliases, common chats, photos, stories and your own story viewers. Alias lists also work offline. | 50 / 200, up to 1,000 for contacts |
 
 For dialog lists, omit `archived` or pass `false` for the main folder. Pass `true` for the archive or explicit JSON `null` for both. With `public_posts`, use `check_only=true` to inspect `data.quota`. The server does not authorize paid search.
 
@@ -295,7 +295,7 @@ Immediately before a cloud upload, the server records a two-minute retry guard i
 | Tool | Operations and constraints |
 | --- | --- |
 | `draft` | `list`, `save` or `clear` a cloud draft. `send` with `clear_draft=true` also requires this grant. |
-| `send` | Send text, one `file_path` or an album of 2 to 10 `file_paths`. Reply quotes use UTF-16 offsets. For reactions, supply `msg_id` and a `reaction` string or array. |
+| `send` | Send text, one `file_path` or an album of 2 to 10 `file_paths`. Reply quotes use UTF-16 offsets. Message reactions take `msg_id` and a `reaction` string or array. [Story actions](#story-replies-and-attachments) use separate IDs. |
 | `forward` | Supply `chat`, `to_chat` and either `msg_id` or up to 100 distinct `msg_ids`. `hide_caption=true` requires `hide_author=true`. |
 | `message_action` | Edit, delete, forward, pin, unpin, click buttons or vote. For `vote_poll`, use the poll's string tokens in `options`. An empty array retracts a vote when allowed. |
 | `triage` | Manage read receipts, unread marks, notifications, dialog pins, archives, membership, blocking, topics, folders and local aliases. |
@@ -307,7 +307,20 @@ After `draft(action="save")`, `saved=true` records Telegram's acknowledgement. A
 
 ### Story replies and attachments
 
-Use the story ID from `people(action="stories", story_scope="active")` as `send.reply_story_id` with an explicit account, the owner as `chat` and immediate text. Both `people` and `send` must be enabled. Only active user stories are supported. The server verifies the owner and expiry, then sends a story reply. An unavailable story stops the operation. For verification, inspect `reply_story_id` and `reply_story_peer_id` in live history.
+Use `people(action="stories", query="me")` for your own stories or pass the owner's username. The active list is the default. Keep the account, `peer_id` and `id` together. Story IDs can repeat across owners. Pass the owner as `chat` and the ID as `story_id` to `media` to inspect the content.
+
+| Intent | Tool and arguments |
+| --- | --- |
+| Reply to an active user story | `send` with `account`, owner as `chat`, `reply_story_id` and text or one `file_path`. Photos use JPEG or PNG. Video uses MP4 or MOV. Voice replies use an Ogg/Opus file and `voice_note=true`. |
+| Set or remove a story reaction | Use the same `send` target with one `reaction` (emoji or `custom:ID`) or `remove_reaction=true`. Omit text, files, `msg_id` and `big`. |
+| Publish a personal story | `send` with explicit `account`, `chat="me"`, one vertical photo or video up to 30 MiB, and `story_audience` set to `close_friends`, `contacts` or `everyone`. Optional `text` is the caption. |
+| List your story's viewers | `people(action="story_viewers", account="work", story_id=42)`. Omit `query` or use `me`. Replace the label and ID with the actual owner account and its story ID. |
+
+Replies and reactions require both `people` and `send`. The server verifies the owner and expiry before sending and rechecks the story after uploading a reply. Unavailable stories stop the operation. Replies are immediate and support one attachment. For verification, inspect `reply_story_id` and `reply_story_peer_id` in live history, or `sent_reaction` in the story list. The server uses ffprobe for voice and video validation.
+
+Publication requires the `send` grant and a profile without a chat allowlist. Specify the audience only when authorized to publish. Omitting `story_audience` keeps the ordinary Saved Messages behavior for `chat="me"`. An explicit null or an unsupported audience is invalid. The server checks availability before staging and posts for 24 hours without pinning. On success check `published`, `story_id` and `delivery_state="published"`. With `audience_verified=false`, Telegram assigned an ID without confirming the audience. Recheck your active stories before reporting visibility. After an uncertain response, verify the existing story before any new attempt.
+
+Viewer results identify the `owner_id` and `story_id`. Each `viewers[]` row describes a view with an optional reaction, a public forward with a message ID, or a public repost with a `repost_story_id`. Keep each row's `peer_id`. A forward identifies its public destination. Check `meta.partial` for known gaps, then continue with the same account and story using `cursor=meta.next_cursor` while available. A chat allowlist requires access to the owner, filters the results and suppresses overall counts. Telegram can limit availability of older viewer lists. When available, `has_viewers` on your own story indicates whether Telegram still exposes the list.
 
 File paths resolve on the host running tdotme. Stage files in an approved directory on that host before calling `send`. Keep them available until a pending upload finishes. Check delivery before removing temporary copies.
 

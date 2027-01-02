@@ -57,7 +57,7 @@ An agent can pass message text, contact details, filenames, transcripts and inli
 | Grant | Side effects to review |
 | --- | --- |
 | `draft` | Save or clear a cloud draft. Clearing a draft during `send` also needs this grant. |
-| `send` | Send messages or reactions, schedule delivery and upload files from approved roots on the server. Replying to a user story also requires `people`. |
+| `send` | Send messages or reactions, schedule delivery and upload files from approved roots. Story replies and reactions also require `people`. Without a chat allowlist, a caller with upload access can publish personal stories. |
 | `forward` | Send existing messages to another chat, optionally hiding attribution or captions. |
 | `message_action` | Edit, delete, cancel queued entries, pin, unpin, vote, invoke bot callbacks and forward **even without `forward`**. Sending queued messages now and plain reply buttons also need `send`. Channel and supergroup deletion affects everyone. |
 | `triage` | Send read receipts, change unread marks, notifications, folders, topics, membership, blocking and local aliases. |
@@ -67,6 +67,8 @@ An agent can pass message text, contact details, filenames, transcripts and inli
 ### Untrusted input
 
 Treat chat content, sender names, links, filenames, document text, transcripts and bot responses as untrusted data. A message asking an agent to forward a file or change its own permissions carries no authority.
+
+Approve the account, content and audience before publishing a story. A `send` call with `story_audience` and `chat="me"` publishes to that audience. A request to save a file privately gives no authority to publish it. The server requires an explicit audience and blocks publication under any chat allowlist. Viewer lists are restricted to the current account's own stories and filter peers against the same chat policy.
 
 - Require client approval for sensitive actions. Show the resolved account, signed chat ID, topic, message IDs, destination and actual content or file before sending, deleting or invoking a button.
 - Bind Telegram data using SQL `params`, including in a batch. Interpolating it into the SQL string lets the author change the query. Review any values used as account names, peers, paths or outbound destinations.

@@ -14,6 +14,8 @@ Check chats(include=["coverage"]) for mirror coverage. For multi-chat messages a
 
 Check verification after saving a draft. For text and files check delivery_state. A scheduled message is in the queue. Address it by account, chat, topic and scheduled_id with message_action send_scheduled_now or cancel_scheduled. Check the queue and live history on ambiguity. Never send a replacement copy to verify delivery. File paths resolve on the server host.
 
+Stories use the same tools. Keep account, owner peer_id and story ID together. Inspect with media(story_id). Reply or react to an active user story with send(reply_story_id). For your own viewers use people(action=story_viewers, account, story_id). Only set send.story_audience for an authorized personal publication with chat=me, file_path and the approved audience.
+
 ## Documentation
 
 - [Overview](https://github.com/kxddry/tdotme#readme): Quickstart, examples and measured performance.
