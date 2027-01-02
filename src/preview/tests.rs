@@ -241,13 +241,13 @@ fn pdf_budget_includes_repeated_contents_pages_and_font_maps() -> Result<()> {
     Ok(())
 }
 
-fn installed() -> bool {
+pub(crate) fn installed() -> bool {
     ["ffmpeg", "ffprobe"]
         .iter()
         .all(|bin| crate::decoder::command(bin).is_ok())
 }
 
-async fn generate(name: &str, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) async fn generate(name: &str, args: &[&str]) -> Result<Vec<u8>> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join(name);
     let mut cmd = crate::decoder::command("ffmpeg")?;

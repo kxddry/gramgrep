@@ -94,6 +94,7 @@ impl People {
 enum CursorScope {
     Chats(String, i64, Chats),
     Search(String, i64, Search),
+    StoryViewers(String, i64, i32),
 }
 
 #[derive(Clone, Debug)]
@@ -108,6 +109,7 @@ struct Position {
     pinned: bool,
     extras: bool,
     folder_seen: HashSet<i64>,
+    story_offset: String,
 }
 impl Default for Position {
     fn default() -> Self {
@@ -122,6 +124,7 @@ impl Default for Position {
             pinned: false,
             extras: false,
             folder_seen: HashSet::new(),
+            story_offset: String::new(),
         }
     }
 }

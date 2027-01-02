@@ -117,6 +117,7 @@ pub(super) fn primary(v: &Value) -> Option<&'static str> {
         "aliases",
         "photos",
         "stories",
+        "viewers",
         "rows",
         "items",
         "topics",
@@ -212,6 +213,7 @@ impl Projection<'_> {
                 "account_errors",
                 "account_retry_after_sec",
                 "skipped_accounts",
+                "partial",
             ] {
                 if nonempty(&meta[k]) {
                     data[k] = meta[k].clone()

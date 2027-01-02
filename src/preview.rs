@@ -4,7 +4,7 @@ mod archive;
 mod grid;
 mod motion;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use anyhow::{Context, Result, ensure};
 pub(crate) use motion::{validate_video, video};

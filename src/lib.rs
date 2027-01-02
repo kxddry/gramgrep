@@ -223,6 +223,9 @@ impl App {
 
     async fn for_account(&self, request: &Request) -> Result<Output> {
         let label = request.account().unwrap_or(&self.config.default_account);
+        if let Request::People(args) = request {
+            args.validate_story()?;
+        }
         if let Request::Messages(args) = request
             && args.cursor.is_some()
         {

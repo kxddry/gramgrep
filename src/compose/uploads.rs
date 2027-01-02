@@ -17,6 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_ACTIVE: usize = 8;
 const MAX_ALBUM_SIZE: usize = 10;
+const MAX_STORY_BYTES: usize = 30 * 1024 * 1024;
+const PORTRAIT: &str = "INVALID_ARGUMENT: publish a vertical photo or video";
 const IDLE: Duration = Duration::from_secs(300);
 const INVALID: &str = "INVALID_UPLOAD: expired, in use, consumed or changed upload";
 
@@ -61,6 +63,57 @@ pub(super) fn paths(a: &Send) -> Result<&[String]> {
         );
     }
     Ok(paths)
+}
+
+pub(super) fn story_media(args: &Send) -> Result<()> {
+    let [path] = paths(args)? else {
+        bail!("INVALID_ARGUMENT: stories require one file_path");
+    };
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    ensure!(
+        match args.file_mode.unwrap_or(FileMode::Auto) {
+            FileMode::Auto =>
+                args.voice_note == Some(true)
+                    || matches!(
+                        mime.as_ref(),
+                        "image/jpeg" | "image/png" | "video/mp4" | "video/quicktime"
+                    ),
+            FileMode::Video => true,
+            FileMode::Document => false,
+        },
+        "INVALID_ARGUMENT: use a JPEG, PNG or MP4/MOV video for stories, or voice_note for a reply"
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StoryMedia {
+    Reply,
+    Publish,
+}
+
+fn story_photo(file: &mut File, intent: StoryMedia) -> Result<()> {
+    use image::{ImageDecoder, ImageFormat, ImageReader, metadata::Orientation};
+    use std::io::BufReader;
+    let reader = ImageReader::new(BufReader::new(file)).with_guessed_format()?;
+    const INVALID_PHOTO: &str = "INVALID_ARGUMENT: expected a JPEG or PNG photo";
+    ensure!(
+        matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)),
+        INVALID_PHOTO
+    );
+    let mut decoder = reader.into_decoder().context(INVALID_PHOTO)?;
+    if intent == StoryMedia::Publish {
+        let (w, h) = decoder.dimensions();
+        let rotated = matches!(
+            decoder.orientation().context(INVALID_PHOTO)?,
+            Orientation::Rotate90
+                | Orientation::Rotate270
+                | Orientation::Rotate90FlipH
+                | Orientation::Rotate270FlipH
+        );
+        ensure!(if rotated { w > h } else { h > w }, PORTRAIT);
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -280,6 +333,11 @@ pub(super) async fn prepare(
         "FILE_SEND_DISABLED: explicit send capability required"
     );
     let mut digest = request_digest(account, target, a)?;
+    let story = if a.story_audience.is_some() {
+        Some(StoryMedia::Publish)
+    } else {
+        a.reply_story_id.map(|_| StoryMedia::Reply)
+    };
     let mut files = vec![];
     for path in paths {
         let file = crate::transfer::upload(&app.config, path)?;
@@ -291,6 +349,10 @@ pub(super) async fn prepare(
         let stamp = identity(&file)?;
         digest.update(stamp);
         let size = file.metadata()?.len().try_into()?;
+        ensure!(
+            story != Some(StoryMedia::Publish) || size <= MAX_STORY_BYTES,
+            "INVALID_ARGUMENT: story exceeds 30 MB"
+        );
         files.push(Source {
             file,
             name,
@@ -311,7 +373,7 @@ pub(super) async fn prepare(
         let voice = a.voice_note.unwrap_or_default();
         let shared = progress.clone();
         let task = tokio::spawn(async move {
-            stage(&worker, target.peer, files, mode, voice, shared)
+            stage(&worker, target.peer, files, mode, voice, story, shared)
                 .await
                 .map_err(|error| worker.observe(error))
         });
@@ -371,6 +433,7 @@ async fn stage(
     mut files: Vec<Source>,
     mode: FileMode,
     voice: bool,
+    story: Option<StoryMedia>,
     progress: Shared,
 ) -> Result<Staged> {
     let account = &worker.account;
@@ -385,7 +448,16 @@ async fn stage(
                 total: src.size,
             };
             let _permit = worker.decoder.acquire().await?;
-            src.video = Some(probe::video(&mut src.file).await?);
+            let video = probe::video(&mut src.file).await?;
+            ensure!(
+                story != Some(StoryMedia::Publish) || video.attr.h > video.attr.w,
+                PORTRAIT
+            );
+            src.video = Some(video);
+        } else if let Some(intent) = story
+            && !voice
+        {
+            story_photo(&mut src.file, intent)?;
         }
     }
     for (i, src) in files.iter_mut().enumerate() {
@@ -423,7 +495,7 @@ async fn stage(
             staged.videos.push(v.report(i + 1));
         } else if voice {
             let _permit = worker.decoder.acquire().await?;
-            attributes.push(probe::voice(&mut src.file).await.into());
+            attributes.push(probe::voice(&mut src.file, story.is_some()).await?.into());
             mime_type = "audio/ogg".into();
         }
         src.file.seek(SeekFrom::Start(0))?;
@@ -581,6 +653,29 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn story_photo_uses_content_and_display_dimensions() -> Result<()> {
+        use image::{ImageFormat, RgbImage};
+        for (width, height) in [(16, 32), (32, 16), (32, 32)] {
+            for format in [ImageFormat::Png, ImageFormat::Jpeg] {
+                let mut file = tempfile::tempfile()?;
+                RgbImage::new(width, height).write_to(&mut file, format)?;
+                file.rewind()?;
+                assert_eq!(
+                    story_photo(&mut file, StoryMedia::Publish).is_ok(),
+                    height > width
+                );
+                file.rewind()?;
+                story_photo(&mut file, StoryMedia::Reply)?;
+            }
+        }
+        let mut file = tempfile::tempfile()?;
+        std::io::Write::write_all(&mut file, b"unrelated content")?;
+        file.rewind()?;
+        assert!(story_photo(&mut file, StoryMedia::Reply).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn validate_album_and_voice() -> Result<()> {
         for a in [
             json!({"chat":7,"file_paths":["a"]}),
@@ -645,6 +740,14 @@ mod tests {
             },
             Send {
                 clear_draft: Some(true),
+                ..resumed.clone()
+            },
+            Send {
+                story_audience: Some(crate::catalog::StoryAudience::Everyone),
+                ..resumed.clone()
+            },
+            Send {
+                reply_story_id: Some(7),
                 ..resumed.clone()
             },
         ] {

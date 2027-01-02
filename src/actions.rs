@@ -248,7 +248,7 @@ fn cache(result: Result<()>) {
     }
 }
 
-fn updates(response: &e::Updates) -> &[e::Update] {
+pub(crate) fn updates(response: &e::Updates) -> &[e::Update] {
     match response {
         e::Updates::Updates(u) => &u.updates,
         e::Updates::Combined(u) => &u.updates,

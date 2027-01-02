@@ -49,6 +49,27 @@ fn projection() {
 }
 
 #[test]
+fn story_viewers_keep_partial_when_projected_or_filtered_to_no_rows() -> Result<()> {
+    for (kind, expected) in [
+        ("view", json!([{"peer_id":21}])),
+        ("public_repost", json!([])),
+    ] {
+        let mut out = Output::new(json!({"owner_id":10,"story_id":31,"viewers":[
+            {"kind":"view","peer_id":21,"reaction":"💚"},
+            {"kind":"public_forward","peer_id":-42,"message_id":7}
+        ]}))
+        .with_meta(json!({"partial":true,"next_cursor":"direct calls only"}));
+        Projection::new(&json!({"kind":kind}), Some(&["peer_id".into()]))?
+            .apply(&mut out, false)?;
+        assert_eq!(
+            out.data,
+            json!({"owner_id":10,"story_id":31,"viewers":expected,"partial":true})
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn read_only() {
     for (t, a) in [
         ("draft", "save"),

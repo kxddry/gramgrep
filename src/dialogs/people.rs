@@ -1,5 +1,33 @@
 use super::*;
-use crate::catalog::Stories;
+use crate::{catalog::Stories, record::story_audience};
+
+mod viewers;
+
+impl People {
+    pub(crate) fn validate_story(&self) -> Result<()> {
+        if self.action != Some(Person::StoryViewers) {
+            ensure!(
+                self.story_id.is_none(),
+                "INVALID_ARGUMENT: story_id requires story_viewers"
+            );
+            return Ok(());
+        }
+        crate::actions::optional_id(self.story_id)?
+            .context("INVALID_ARGUMENT: story_viewers requires story_id")?;
+        let query = self.query();
+        ensure!(
+            self.account
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty() && s != "all")
+                && (query.is_empty()
+                    || query.eq_ignore_ascii_case("me")
+                    || query.eq_ignore_ascii_case("self"))
+                && self.story_scope.is_none(),
+            "INVALID_ARGUMENT: story_viewers requires one explicit account, query=me or omitted and no story_scope"
+        );
+        Ok(())
+    }
+}
 
 pub(super) async fn full(app: &App, ac: &Account, p: PeerRef, c: &mut Value) -> Result<()> {
     match c["type"].as_str() {
@@ -70,11 +98,40 @@ fn matches(c: &Value, q: &str) -> bool {
             .any(|k| c[k].as_str().is_some_and(|s| s.to_lowercase().contains(q)))
         || q.parse::<i64>().is_ok_and(|n| c["id"] == n)
 }
-fn add_stories(rows: &mut Vec<Value>, cid: i64, items: Vec<e::StoryItem>) {
+
+fn story_reaction(r: Option<&e::Reaction>) -> Option<String> {
+    r.filter(|r| !matches!(r, e::Reaction::Empty))
+        .map(record::reaction)
+}
+
+fn add_stories(rows: &mut Vec<Value>, cid: i64, own: bool, items: Vec<e::StoryItem>) {
     for s in items {
-        if let e::StoryItem::Item(x) = s {
-            rows.push(json!({"peer_id":cid,"id":x.id,"date_utc":iso(x.date),"expire_date_utc":iso(x.expire_date),"caption":x.caption.map(|v|record::text(&v)),"pinned":x.pinned,"public":x.public,"views":x.views.map(|e::StoryViews::Views(v)|v.views_count)}));
+        let x = match s {
+            e::StoryItem::Item(x) => x,
+            e::StoryItem::Skipped(x) if own => {
+                rows.push(json!({"peer_id":cid,"id":x.id,"skipped":true,"date_utc":iso(x.date),"expire_date_utc":iso(x.expire_date)}));
+                continue;
+            }
+            _ => continue,
+        };
+        let views = x.views.as_ref().map(|e::StoryViews::Views(v)| v);
+        let mut row = json!({
+            "peer_id":cid, "id":x.id, "date_utc":iso(x.date), "expire_date_utc":iso(x.expire_date),
+            "caption":x.caption.as_deref().map(record::text), "pinned":x.pinned, "public":x.public,
+            "views":views.map(|v| v.views_count)
+        });
+        if own {
+            if let Some(v) = views {
+                row["has_viewers"] = json!(v.has_viewers);
+            }
+            if let Some(audience) = story_audience(&x) {
+                row["story_audience"] = json!(audience);
+            }
         }
+        if let Some(reaction) = story_reaction(x.sent_reaction.as_ref()) {
+            row["sent_reaction"] = json!(reaction);
+        }
+        rows.push(row);
     }
 }
 fn list(
@@ -95,7 +152,7 @@ fn list(
 pub(crate) fn aliases(app: &App, label: &str, a: &People) -> Result<Output> {
     ensure!(
         a.cursor.is_none(),
-        "INVALID_CURSOR: cursor requires contacts"
+        "INVALID_CURSOR: cursor requires contacts or story_viewers"
     );
     let query = a.query().to_lowercase();
     let rows = app.mirror.aliases(label)?;
@@ -224,7 +281,7 @@ async fn feed(app: &App, ac: &Account, max: usize) -> Result<Output> {
         for e::PeerStories::Stories(x) in r.peer_stories {
             let cid = pid(&x.peer);
             if app.config.allows(cid, None) {
-                add_stories(&mut rows, cid, x.stories);
+                add_stories(&mut rows, cid, cid == ac.user_id, x.stories);
             }
         }
     }
@@ -256,8 +313,8 @@ async fn resolve(app: &App, ac: &Account, action: Person, q: &str) -> Result<(Pe
 pub(crate) async fn people(app: &App, ac: &Account, a: &People) -> Result<Output> {
     let act = a.action.unwrap_or(Person::Resolve);
     ensure!(
-        act == Person::Contacts || a.cursor.is_none(),
-        "INVALID_CURSOR: cursor requires contacts"
+        matches!(act, Person::Contacts | Person::StoryViewers) || a.cursor.is_none(),
+        "INVALID_CURSOR: cursor requires contacts or story_viewers"
     );
     ensure!(
         act == Person::Aliases || a.account.as_deref() != Some("all"),
@@ -269,6 +326,13 @@ pub(crate) async fn people(app: &App, ac: &Account, a: &People) -> Result<Output
     match act {
         Person::Aliases => aliases(app, &ac.label, a),
         Person::Contacts => contacts(app, ac, a).await,
+        Person::StoryViewers => {
+            viewers::list(app, ac, a, |request| async move {
+                let e::stories::StoryViewsList::List(page) = ac.client.invoke(&request).await?;
+                Ok(page)
+            })
+            .await
+        }
         Person::Stories if story == Stories::Feed => feed(app, ac, max).await,
         Person::Profile | Person::Resolve => {
             let (p, cid) = resolve(app, ac, act, q).await?;
@@ -341,13 +405,7 @@ pub(crate) async fn people(app: &App, ac: &Account, a: &People) -> Result<Output
             let (p, cid) = resolve(app, ac, act, q).await?;
             let mut rows = vec![];
             let (items, total) = if story == Stories::Active {
-                let e::stories::PeerStories::Stories(r) = ac
-                    .client
-                    .invoke(&f::stories::GetPeerStories { peer: p.into() })
-                    .await?;
-                let e::PeerStories::Stories(x) = r.stories;
-                ensure!(pid(&x.peer) == cid, "PEER_MISMATCH: unexpected stories");
-                (x.stories, 0)
+                (session::active_stories(ac, p).await?, 0)
             } else {
                 let limit = (max + 1).min(200) as i32;
                 let e::stories::Stories::Stories(x) = if story == Stories::Pinned {
@@ -370,7 +428,7 @@ pub(crate) async fn people(app: &App, ac: &Account, a: &People) -> Result<Output
                 (x.stories, x.count as usize)
             };
             let n = items.len();
-            add_stories(&mut rows, cid, items);
+            add_stories(&mut rows, cid, cid == ac.user_id, items);
             Ok(list(
                 json!({"story_scope":story}),
                 "stories",
@@ -386,6 +444,74 @@ pub(crate) async fn people(app: &App, ac: &Account, a: &People) -> Result<Output
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_story_ids_survive_skips_and_viewer_details_stay_private() {
+        let mut item = record::tests::story(7, 42, 99);
+        item.contacts = true;
+        item.sent_reaction = Some(
+            t::ReactionEmoji {
+                emoticon: "💚".into(),
+            }
+            .into(),
+        );
+        item.views = Some(
+            t::StoryViews {
+                has_viewers: false,
+                views_count: 7,
+                forwards_count: None,
+                reactions_count: None,
+                reactions: None,
+                recent_viewers: Some(vec![98]),
+            }
+            .into(),
+        );
+        let items = vec![
+            item.into(),
+            t::StoryItemSkipped {
+                id: 8,
+                date: 50,
+                expire_date: 100,
+                close_friends: false,
+                live: false,
+            }
+            .into(),
+            t::StoryItemDeleted { id: 9 }.into(),
+        ];
+        let mut rows = vec![];
+        add_stories(&mut rows, 10, true, items.clone());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], 7);
+        assert_eq!(rows[0]["story_audience"], "contacts");
+        assert_eq!(rows[0]["has_viewers"], false);
+        assert_eq!(rows[0]["views"], 7);
+        assert!(rows[0].get("recent_viewers").is_none());
+        assert_eq!(rows[1]["id"], 8);
+        assert_eq!(rows[1]["skipped"], true);
+        rows.clear();
+        add_stories(&mut rows, 21, false, items);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["sent_reaction"], "💚");
+        assert!(rows[0].get("story_audience").is_none());
+        assert!(rows[0].get("has_viewers").is_none());
+        assert!(story_reaction(Some(&e::Reaction::Empty)).is_none());
+    }
+
+    #[test]
+    fn story_audience_requires_an_unambiguous_flag() {
+        let mut item = record::tests::story(7, 42, 99);
+        assert_eq!(story_audience(&item), None);
+        item.public = true;
+        assert_eq!(story_audience(&item), Some("everyone"));
+        item.close_friends = true;
+        assert_eq!(story_audience(&item), None);
+        item.public = false;
+        assert_eq!(story_audience(&item), Some("close_friends"));
+        item.close_friends = false;
+        item.selected_contacts = true;
+        assert_eq!(story_audience(&item), Some("selected_contacts"));
+    }
+
     #[test]
     fn contact_query_matches_names_and_exact_numeric_id() {
         let c = json!({"id":1234,"title":"Алиса","username":"Alice","phone":"555"});

@@ -129,7 +129,7 @@ impl Entry<'_> {
             cid: Some(self.target.cid),
         }
         .begin()?;
-        crate::audit::scheduled_deadline(self.unconfirmed());
+        crate::audit::on_dispatch_timeout(self.unconfirmed());
         let result = invoke.await.map_err(|err| {
             let error = if self.action == Action::SendScheduledNow {
                 delivery::send_error(err)

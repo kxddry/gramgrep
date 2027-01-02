@@ -16,12 +16,21 @@ fn rejected(err: &InvocationError) -> bool {
 }
 
 pub(crate) fn send_error(err: InvocationError) -> anyhow::Error {
+    send_error_or(err, || {
+        with_detail(anyhow::anyhow!(UNKNOWN), json!({"delivery":"unknown"}))
+    })
+}
+
+pub(crate) fn send_error_or(
+    err: InvocationError,
+    unconfirmed: impl FnOnce() -> anyhow::Error,
+) -> anyhow::Error {
     if err.is("CHAT_FORWARDS_RESTRICTED") {
         anyhow::anyhow!(RESTRICTED)
     } else if rejected(&err) {
         err.into()
     } else {
-        with_detail(anyhow::anyhow!(UNKNOWN), json!({"delivery":"unknown"}))
+        unconfirmed()
     }
 }
 

@@ -1,4 +1,12 @@
 use super::*;
+
+#[test]
+fn story_ids_are_local_to_the_verified_owner() {
+    let peer = PeerId::user(5).unwrap().to_ambient_ref();
+    let owner = |user_id| grammers_client::tl::types::PeerUser { user_id }.into();
+    assert!(verify_story_owner(peer, &owner(5)).is_ok());
+    assert!(verify_story_owner(peer, &owner(6)).is_err());
+}
 use grammers_client::tl::types as t;
 use grammers_session::{
     Session,

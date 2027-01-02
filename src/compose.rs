@@ -20,6 +20,7 @@ use std::{
 };
 
 mod probe;
+mod publish;
 mod stories;
 mod uploads;
 pub(crate) use uploads::{ObservedUploadRpc, Uploads};
@@ -573,7 +574,6 @@ fn reactions(a: &Send) -> Result<(Vec<e::Reaction>, Vec<String>)> {
             && a.quote_offset.is_none()
             && a.parse_mode.is_none()
             && a.reply_to.is_none()
-            && a.reply_story_id.is_none()
             && a.schedule_at.is_none()
             && a.upload_id.is_none()
             && a.silent != Some(true)
@@ -590,6 +590,17 @@ fn reactions(a: &Send) -> Result<(Vec<e::Reaction>, Vec<String>)> {
         Some(Either::First(s)) => std::slice::from_ref(s),
         Some(Either::Second(values)) => values.as_slice(),
     };
+    if a.reply_story_id.is_some() {
+        ensure!(
+            a.big.is_none()
+                && if a.remove_reaction == Some(true) {
+                    a.reaction.is_none()
+                } else {
+                    values.len() == 1
+                },
+            "INVALID_ARGUMENT: use one story reaction or remove_reaction=true without big"
+        );
+    }
     ensure!(
         if values.is_empty() {
             a.big != Some(true)
@@ -635,14 +646,23 @@ fn reactions(a: &Send) -> Result<(Vec<e::Reaction>, Vec<String>)> {
     }
     Ok((result, labels))
 }
-async fn react(app: &App, account: &Account, a: &Send, topic: Option<i32>) -> Result<Output> {
+
+async fn send_target(app: &App, account: &Account, args: &Send) -> Result<Target> {
+    ensure!(
+        args.reply_story_id.is_none() || app.enabled("people"),
+        "TOOL_DISABLED: reply_story_id requires people"
+    );
+    Target::resolve(app, account, &args.chat, optional_id(args.topic_id)?).await
+}
+
+async fn react(app: &App, account: &Account, a: &Send) -> Result<Output> {
     let msg_id = optional_id(a.msg_id)?.context("INVALID_ARGUMENT: reaction requires msg_id")?;
     let (reaction, labels) = reactions(a)?;
     let removed = labels.is_empty();
     let big = a.big.unwrap_or_default();
-    let target = Target::resolve(app, account, &a.chat, topic).await?;
+    let target = send_target(app, account, a).await?;
     let p = target.peer;
-    let msg = verified(app, account, p, msg_id, topic).await?;
+    let msg = verified(app, account, p, msg_id, target.topic).await?;
     let topic = target.message_topic(&msg);
     app.charge(&account.label, "write", Some(cid(p)))?;
     app.audit(
@@ -885,9 +905,15 @@ async fn clear_after_send(app: &App, account: &Account, target: Target, budget: 
 
 pub(crate) async fn send(app: &App, account: &Account, args: &Send) -> Result<Output> {
     let started = Instant::now();
-    let topic = optional_id(args.topic_id)?;
+    if args.story_audience.is_some() {
+        publish::validate(app, account, args)?;
+    }
+    let story = stories::validate(&account.label, args)?;
     if args.reaction.is_some() || args.remove_reaction == Some(true) {
-        return react(app, account, args, topic).await;
+        return match story {
+            Some(id) => stories::react(app, account, args, id).await,
+            None => react(app, account, args).await,
+        };
     }
     ensure!(
         args.msg_id.is_none() && args.big != Some(true),
@@ -907,15 +933,20 @@ pub(crate) async fn send(app: &App, account: &Account, args: &Send) -> Result<Ou
     );
     let when = args.schedule_at.as_deref().map(schedule).transpose()?;
     validate_schedule(when, Utc::now().timestamp())?;
-    let story = stories::validate(args)?;
-    let mut target = Target::resolve(app, account, &args.chat, topic).await?;
-    let reply = match story {
-        Some(id) => Some(stories::header(app, account, target.peer, id).await?),
-        None => reply_header(app, account, reply, &mut target).await?,
-    };
+    let mut target = send_target(app, account, args).await?;
+    if args.story_audience.is_some() {
+        ensure!(
+            target.cid == account.user_id,
+            "PEER_MISMATCH: expected own account"
+        );
+        if args.upload_id.is_none() {
+            publish::check_slot(app, account).await?;
+        }
+    }
+    let reply = reply_header(app, account, reply, &mut target).await?;
     let (p, chat) = (target.peer, target.cid);
     let action = match paths.len() {
-        0 if story.is_some() => "reply_story",
+        _ if story.is_some() => "reply_story",
         0 => "send_message",
         1 => "send_file",
         _ => "send_album",
@@ -923,6 +954,11 @@ pub(crate) async fn send(app: &App, account: &Account, args: &Send) -> Result<Ou
     let (staged, _lease) = if paths.is_empty() {
         (uploads::Staged::default(), None)
     } else {
+        if let Some(id) = story
+            && args.upload_id.is_none()
+        {
+            stories::active(app, account, p, id).await?;
+        }
         let prepared = app
             .audited(async {
                 app.audit("send", &account.label, chat, "upload")?;
@@ -933,6 +969,20 @@ pub(crate) async fn send(app: &App, account: &Account, args: &Send) -> Result<Ou
             uploads::Preparation::Ready(files, lease) => (files, Some(lease)),
             uploads::Preparation::Uploading(progress) => return Ok(Output::new(progress)),
         }
+    };
+    if args.story_audience.is_some() {
+        let [media] = staged
+            .media
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("UPLOAD_FAILED: expected exactly one story attachment"))?;
+        return app
+            .audited(publish::publish(app, account, target, args, media, body))
+            .await;
+    }
+    // The story may have expired or been deleted while uploading.
+    let reply = match story {
+        Some(id) => Some(stories::active(app, account, p, id).await?.into()),
+        None => reply,
     };
     let mut data = app
         .audited(async {
@@ -1110,7 +1160,7 @@ mod tests {
         assert!(immediate["schedule_at"].is_null() && immediate["warning"].is_string());
     }
 
-    async fn offline() -> Result<(tempfile::TempDir, App, Account)> {
+    pub(super) async fn offline() -> Result<(tempfile::TempDir, App, Account)> {
         let dir = tempfile::tempdir()?;
         let cfg = crate::Config::from_values(
             [("TELEGRAM_EXPOSED_TOOLS".into(), "send,draft".into())].into(),
@@ -1248,6 +1298,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publication_cannot_silently_change_destinations_or_mix_actions() -> Result<()> {
+        let (_dir, app, account) = offline().await?;
+        let request = json!({"account":"default","chat":"me","file_path":"photo.jpg","story_audience":"contacts"});
+        let parsed: Send = serde_json::from_value(request.clone())?;
+        publish::validate(&app, &account, &parsed)?;
+        for (field, value) in [
+            ("account", Value::Null),
+            ("chat", json!(7)),
+            ("chat", json!("@someuser")),
+            ("reply_story_id", json!(6)),
+            ("msg_id", json!(6)),
+            ("reply_to", json!(6)),
+            ("topic_id", json!(7)),
+            ("schedule_at", json!("2030-01-01")),
+            ("file_path", Value::Null),
+            ("file_path", json!("note.ogg")),
+            ("file_mode", json!("document")),
+            ("file_paths", json!(["a.jpg", "b.jpg"])),
+            ("voice_note", json!(true)),
+            ("reaction", json!("👍")),
+            ("remove_reaction", json!(true)),
+            ("clear_draft", json!(true)),
+            ("quote", json!("quote")),
+            ("silent", json!(true)),
+        ] {
+            let mut input = request.clone();
+            input[field] = value;
+            let args = serde_json::from_value(input)?;
+            let err = send(&app, &account, &args).await.err().unwrap();
+            assert_eq!(
+                crate::failure(&err)["error"]["code"],
+                "INVALID_ARGUMENT",
+                "{field}"
+            );
+        }
+        let dir = tempfile::tempdir()?;
+        let cfg = crate::Config::from_profile_str(
+            "TELEGRAM_EXPOSED_TOOLS=all\nTELEGRAM_ALLOWED_CHAT_IDS=7",
+            &dir.path().join("offline.env"),
+        )?;
+        let restricted = App::start(cfg, true).await?;
+        let err = send(&restricted, &account, &parsed).await.err().unwrap();
+        assert_eq!(crate::failure(&err)["error"]["code"], "ACCESS_DENIED");
+        for client in [&app, &restricted] {
+            assert!(!client.config.data_dir.join("audit.jsonl").exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn invalid_writes_fail_before_resolving_an_uncached_chat() -> Result<()> {
         let (_dir, app, account) = offline().await?;
         for raw in [
@@ -1263,6 +1363,14 @@ mod tests {
             json!({"chat":8,"reaction":"👍","msg_id":4,"file_path":"a"}),
             json!({"chat":8,"reaction":"👍","msg_id":4,"clear_draft":true}),
             json!({"chat":8,"voice_note":true,"file_path":"clip.mp4"}),
+            json!({"chat":8,"reply_story_id":4,"reaction":"👍"}),
+            json!({"account":"default","chat":8,"reply_story_id":0,"remove_reaction":true}),
+            json!({"account":"default","chat":8,"reply_story_id":4,"msg_id":4,"reaction":"👍"}),
+            json!({"account":"default","chat":8,"reply_story_id":4,"big":true,"reaction":"👍"}),
+            json!({"account":"default","chat":8,"reply_story_id":4,"reaction":"👍","text":"x"}),
+            json!({"account":"default","chat":8,"reply_story_id":4,"reaction":"👍","file_path":"a.jpg"}),
+            json!({"account":"default","chat":8,"reply_story_id":4,"file_mode":"document","file_path":"a.jpg"}),
+            json!({"account":"default","chat":8,"reply_story_id":4,"file_paths":["a.jpg","b.jpg"]}),
         ] {
             let args = serde_json::from_value(raw)?;
             let err = send(&app, &account, &args).await.err().unwrap();
@@ -1286,6 +1394,32 @@ mod tests {
             assert_eq!(
                 crate::failure(&err)["error"]["code"],
                 "INVALID_ARGUMENT",
+                "{args:?}"
+            );
+        }
+        assert!(!app.config.data_dir.join("audit.jsonl").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn story_replies_and_reactions_require_people_before_upload_or_write() -> Result<()> {
+        let (_dir, app, account) = offline().await?;
+        for mut raw in [
+            json!({"text":"hello"}),
+            json!({"file_path":"photo.jpg"}),
+            json!({"file_path":"note.ogg","voice_note":true}),
+            json!({"file_path":"clip.mp4"}),
+            json!({"reaction":"👍"}),
+            json!({"remove_reaction":true}),
+        ] {
+            raw["account"] = json!(account.label);
+            raw["chat"] = json!(8);
+            raw["reply_story_id"] = json!(27);
+            let args = serde_json::from_value(raw)?;
+            let err = send(&app, &account, &args).await.err().unwrap();
+            assert_eq!(
+                crate::failure(&err)["error"]["code"],
+                "TOOL_DISABLED",
                 "{args:?}"
             );
         }

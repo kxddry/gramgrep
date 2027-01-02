@@ -44,6 +44,22 @@ fn flag(row: &mut Value, key: &str, enabled: bool) {
     }
 }
 
+pub(crate) fn story_audience(item: &t::StoryItem) -> Option<&'static str> {
+    use crate::catalog::StoryAudience;
+    match (
+        item.public,
+        item.contacts,
+        item.close_friends,
+        item.selected_contacts,
+    ) {
+        (true, false, false, false) => Some(StoryAudience::Everyone.as_str()),
+        (false, true, false, false) => Some(StoryAudience::Contacts.as_str()),
+        (false, false, true, false) => Some(StoryAudience::CloseFriends.as_str()),
+        (false, false, false, true) => Some("selected_contacts"),
+        _ => None,
+    }
+}
+
 pub(crate) fn signed(peer: &e::Peer) -> i64 {
     PeerId::from(peer.clone()).bot_api_dialog_id_unchecked()
 }

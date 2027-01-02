@@ -20,13 +20,12 @@ enum Stage {
     Preparing,
     Sending,
     Changing,
-    Scheduled(anyhow::Error),
+    Unconfirmed(anyhow::Error),
 }
 
-// For queue mutations an ambiguous timeout needs both the original queue
-// identity and the operation. Neither is a live message ID.
-pub(crate) fn scheduled_deadline(error: anyhow::Error) {
-    let _ = DISPATCH_STAGE.try_with(|current| current.set(Stage::Scheduled(error)));
+// Match the recovery advice for an interrupted RPC and a local timeout.
+pub(crate) fn on_dispatch_timeout(error: anyhow::Error) {
+    let _ = DISPATCH_STAGE.try_with(|current| current.set(Stage::Unconfirmed(error)));
 }
 
 // An RPC may already have reached Telegram when its future is cancelled.
@@ -39,7 +38,7 @@ pub(crate) async fn with_deadline<T>(
         tokio::time::timeout(budget, call).await.map_err(|elapsed| {
             let error = anyhow::Error::new(elapsed);
             match DISPATCH_STAGE.with(|stage| stage.replace(Stage::Preparing)) {
-                Stage::Scheduled(unconfirmed) => unconfirmed,
+                Stage::Unconfirmed(unconfirmed) => unconfirmed,
                 Stage::Sending => crate::actions::with_detail(
                     error.context("SEND_UNCONFIRMED: delivery timed out, check Telegram before retrying"),
                     json!({"delivery":"unknown"}),

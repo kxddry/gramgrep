@@ -152,7 +152,7 @@ fn check_schema(tool: &Tool, name: &str, args: &Value) -> &'static [&'static str
                 &fields[key]["items"]["enum"],
                 value.as_array().unwrap().as_slice(),
             ),
-            "action" | "kind" | "scope" | "parse_mode" | "chat_type" => {
+            "action" | "kind" | "scope" | "parse_mode" | "chat_type" | "story_audience" => {
                 (&fields[key]["enum"], std::slice::from_ref(value))
             }
             _ => continue,
@@ -211,6 +211,11 @@ async fn queue_and_story_operations_are_discoverable_and_never_batch_writes() ->
                 "send",
                 json!({"account":"work","chat":42,"reply_story_id":8,"text":"hello"}),
             ),
+            ("send", json!({"account":"work","chat":42,"reply_story_id":8,"reaction":"🔥"})),
+            ("send", json!({"account":"work","chat":42,"reply_story_id":8,"remove_reaction":true})),
+            ("send", json!({"account":"work","chat":42,"reply_story_id":8,"file_path":"reply.jpg"})),
+            ("send", json!({"account":"work","chat":42,"reply_story_id":8,"file_path":"voice.ogg","voice_note":true})),
+            ("send", json!({"account":"work","chat":"me","file_path":"portrait.jpg","story_audience":"close_friends"})),
         ] {
             let tool = tools
                 .iter()
@@ -220,6 +225,54 @@ async fn queue_and_story_operations_are_discoverable_and_never_batch_writes() ->
             call(client, name, &args, Some("ACCOUNT_OFFLINE")).await?;
             let steps = json!({"steps":[{"id":"try_write","tool":name,"args":args}]});
             call(client, "batch", &steps, Some("BATCH_TOOL_FORBIDDEN")).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn story_viewers_use_an_explicit_account_and_own_story_id() -> Result<()> {
+    offline("read-only", "", async |client| {
+        let tools = client.list_all_tools().await?;
+        let people = tools.iter().find(|t| t.name == "test_people").unwrap();
+        let mut args = json!({"action":"story_viewers","account":"work","story_id":9});
+        check_schema(people, "people", &args);
+        call(client, "people", &args, Some("ACCOUNT_OFFLINE")).await?;
+        for (field, invalid) in [
+            ("account", json!("all")),
+            ("account", Value::Null),
+            ("story_id", json!(0)),
+            ("query", json!("@someone")),
+            ("action", json!("aliases")),
+        ] {
+            let mut bad = args.clone();
+            bad[field] = invalid;
+            call(client, "people", &bad, Some("INVALID_ARGUMENT")).await?;
+        }
+        args["query"] = json!("me");
+        call(client, "people", &args, Some("ACCOUNT_OFFLINE")).await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn publication_has_no_implicit_audience_or_saved_message_fallback() -> Result<()> {
+    offline("all", "", async |client| {
+        let tools = client.list_all_tools().await?;
+        let send = tools.iter().find(|t| t.name == "test_send").unwrap();
+        let plain = json!({"chat":"me","account":"work","file_path":"photo.jpg"});
+        call(client, "send", &plain, Some("ACCOUNT_OFFLINE")).await?;
+        for audience in ["contacts", "close_friends", "everyone"] {
+            let mut args = plain.clone();
+            args["story_audience"] = json!(audience);
+            check_schema(send, "send", &args);
+        }
+        for bad in [Value::Null, json!(""), json!("public"), json!(1)] {
+            let mut args = plain.clone();
+            args["story_audience"] = bad;
+            call(client, "send", &args, Some("INVALID_ARGUMENT")).await?;
         }
         Ok(())
     })

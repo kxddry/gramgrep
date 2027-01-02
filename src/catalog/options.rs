@@ -80,6 +80,7 @@ options! {
         CommonChats => "common_chats",
         Photos => "photos",
         Stories => "stories",
+        StoryViewers => "story_viewers",
     }
     Stories {
         Active => "active",
@@ -116,6 +117,11 @@ options! {
         Auto => "auto",
         Video => "video",
         Document => "document",
+    }
+    StoryAudience {
+        CloseFriends => "close_friends",
+        Contacts => "contacts",
+        Everyone => "everyone",
     }
     Action {
         ClickButton => "click_button",

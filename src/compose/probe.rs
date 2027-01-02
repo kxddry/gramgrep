@@ -253,7 +253,10 @@ fn pack(levels: &[f64]) -> Vec<u8> {
     }
     packed
 }
-pub(super) async fn voice(file: &mut File) -> t::DocumentAttributeAudio {
+pub(super) async fn voice(
+    file: &mut File,
+    require_opus: bool,
+) -> Result<t::DocumentAttributeAudio> {
     let mut attr = t::DocumentAttributeAudio {
         voice: true,
         duration: 0,
@@ -261,31 +264,30 @@ pub(super) async fn voice(file: &mut File) -> t::DocumentAttributeAudio {
         performer: None,
         waveform: None,
     };
-    let Ok(bytes) = run(
-        file,
-        "ffprobe",
-        "ogg",
-        "fd",
-        &[
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-        ],
-    )
-    .await
-    else {
-        return attr;
+    let args = [
+        "-select_streams",
+        "a:0",
+        "-show_entries",
+        "stream=codec_name,duration",
+        "-of",
+        "json",
+    ];
+    let response = run(file, "ffprobe", "ogg", "fd", &args).await;
+    let bytes = match response {
+        Ok(bytes) => bytes,
+        Err(_) if !require_opus => return Ok(attr),
+        Err(_) => run(file, "ffprobe", "ogg", "pipe", &args)
+            .await
+            .context("VOICE_UNAVAILABLE: use an Ogg/Opus recording and check ffprobe")?,
     };
-    let Some(sec) = String::from_utf8_lossy(&bytes)
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|s| *s > 0. && *s <= 3600.)
-    else {
-        return attr;
+    let metadata: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let stream = &metadata["streams"][0];
+    ensure!(
+        !require_opus || stream["codec_name"] == "opus",
+        "INVALID_ARGUMENT: a voice reply requires an Ogg/Opus recording"
+    );
+    let Some(sec) = number(&stream["duration"]).filter(|s| *s > 0. && *s <= 3600.) else {
+        return Ok(attr);
     };
     attr.duration = (sec.round() as i32).max(1);
     let samples = (sec * 8000. / 100.).ceil();
@@ -324,13 +326,41 @@ pub(super) async fn voice(file: &mut File) -> t::DocumentAttributeAudio {
             attr.waveform = Some(pack(&levels))
         }
     }
-    attr
+    Ok(attr)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
+    #[tokio::test]
+    async fn story_voice_replies_require_opus_but_regular_notes_keep_their_fallback() -> Result<()>
+    {
+        use crate::preview::tests::{generate, installed};
+        if !installed() {
+            return Ok(());
+        }
+        let bytes = generate(
+            "note.ogg",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:a",
+                "libopus",
+            ],
+        )
+        .await?;
+        let mut file = tempfile::tempfile()?;
+        std::io::Write::write_all(&mut file, &bytes)?;
+        assert!(voice(&mut file, true).await?.voice);
+        file.set_len(0)?;
+        assert!(voice(&mut file, true).await.is_err());
+        assert_eq!(voice(&mut file, false).await?.duration, 0);
+        Ok(())
+    }
+
     #[test]
     fn validate_boxes_before_advertising_streaming() {
         assert!(fast_start(&mut Cursor::new(b"\0\0\0\x08ftyp\0\0\0\x08moov")).unwrap());

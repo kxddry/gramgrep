@@ -343,6 +343,24 @@ async fn numeric(app: &App, account: &Account, id: PeerId) -> Result<PeerRef> {
     Ok(PeerRef { id, auth })
 }
 
+pub(crate) async fn active_stories(account: &Account, peer: PeerRef) -> Result<Vec<e::StoryItem>> {
+    let e::stories::PeerStories::Stories(page) = account
+        .client
+        .invoke(&f::stories::GetPeerStories { peer: peer.into() })
+        .await?;
+    let e::PeerStories::Stories(stories) = page.stories;
+    verify_story_owner(peer, &stories.peer)?;
+    Ok(stories.stories)
+}
+
+fn verify_story_owner(peer: PeerRef, owner: &e::Peer) -> Result<()> {
+    ensure!(
+        PeerId::from(owner) == peer.id,
+        "PEER_MISMATCH: unexpected story owner"
+    );
+    Ok(())
+}
+
 /// Resolves only the peer. The caller must authorize the actual topic or
 /// require whole-chat access before exposing content or dispatching a write.
 pub(crate) async fn resolve(app: &App, account: &Account, chat: &Peer) -> Result<PeerRef> {

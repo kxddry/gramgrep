@@ -16,6 +16,18 @@ pub(crate) fn fixture(peer: e::Peer, id: i32) -> t::Message {
     t::Message::from_bytes(&bytes).unwrap()
 }
 
+pub(crate) fn story(id: i32, date: i32, expire: i32) -> t::StoryItem {
+    let bytes = [
+        0u32.to_bytes(),
+        id.to_bytes(),
+        date.to_bytes(),
+        expire.to_bytes(),
+        e::MessageMedia::Empty.to_bytes(),
+    ]
+    .concat();
+    t::StoryItem::from_bytes(&bytes).unwrap()
+}
+
 fn message() -> t::Message {
     fixture(t::PeerChannel { channel_id: 81 }.into(), 7)
 }

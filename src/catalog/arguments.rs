@@ -207,6 +207,9 @@ pub(crate) struct People {
     pub(crate) query: Option<String>,
     pub(crate) account: Option<String>,
     pub(crate) story_scope: Option<Stories>,
+    /// For story_viewers, use your own stories[].id and an explicit account.
+    pub(crate) story_id: Option<i32>,
+    /// meta.next_cursor for contacts or the same story_viewers request.
     pub(crate) cursor: Option<String>,
     pub(crate) limit: Option<u32>,
 }
@@ -310,6 +313,14 @@ pub(crate) struct Send {
     pub(crate) quote: Option<String>,
     pub(crate) quote_offset: Option<i32>,
     pub(crate) reply_story_id: Option<i32>,
+    /// Publish one story as chat="me". Use only the expressly approved audience.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "StoryAudience")]
+    pub(crate) story_audience: Option<StoryAudience>,
     pub(crate) link_preview: Option<bool>,
     pub(crate) account: Option<String>,
     pub(crate) parse_mode: Option<Parse>,
